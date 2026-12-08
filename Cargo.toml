@@ -1,6 +1,6 @@
 [package]
 name = "apex-dentalcraft"
-version = "0.3.0-alpha"
+version = "0.6.6"
 edition = "2021"
 description = "Apex DentalCraft — Native Rust/OpenGL dental CAD/CAM suite and 3D mesh viewer, offline and portable"
 
@@ -27,6 +27,8 @@ serde_json = "1"
 rfd = "0.15"
 chrono = { version = "0.4", features = ["serde"] }
 bytemuck = { version = "1", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sevenz-rust = "0.6"
 
 [profile.release]
 opt-level = 3

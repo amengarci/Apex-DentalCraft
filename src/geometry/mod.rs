@@ -4,5 +4,6 @@ pub mod gizmo;
 pub mod margin;
 pub mod mesh;
 pub mod mesh_ops;
+pub mod occlusion;
 pub mod sculpt;
 pub mod smart_tools;

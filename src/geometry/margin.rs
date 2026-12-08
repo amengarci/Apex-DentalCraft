@@ -356,6 +356,100 @@ impl MarginLineController {
         self.recompute_spline(180);
     }
 
+    /// Semi-automatic 1-click margin detector for open labial/incisal Veneer preparations:
+    /// casts radial profiles along `-insertion_axis` and stops strictly at the labial chamfer,
+    /// interproximal contact line, or incisal edge before wrapping onto the lingual face.
+    pub fn auto_detect_veneer_margin_from_labial(
+        &mut self,
+        seed_point: Vec3,
+        insertion_axis: Vec3,
+        n_control_nodes: usize,
+        search_radius_mm: f32,
+    ) {
+        let Some(collider) = &self.collider else {
+            return;
+        };
+        let (u, v, a) = build_orthonormal_basis(insertion_axis);
+        let seed = collider.project_point(seed_point);
+        let h_seed = seed.dot(a);
+
+        let n_rad = 36usize;
+        let r_min = 0.85_f32;
+        let r_max = search_radius_mm.max(2.6);
+        let radii: Vec<f32> = (0..n_rad)
+            .map(|i| r_min + (r_max - r_min) * (i as f32) / ((n_rad - 1) as f32))
+            .collect();
+        let dr = (r_max - r_min) / (n_rad - 1) as f32;
+
+        let mut detected = Vec::with_capacity(n_control_nodes);
+        for k in 0..n_control_nodes {
+            let theta = 2.0 * PI * (k as f32) / (n_control_nodes as f32);
+            let radial_dir = theta.cos() * u + theta.sin() * v;
+
+            let mut profile_pts = Vec::with_capacity(n_rad);
+            let mut profile_h = Vec::with_capacity(n_rad);
+            let mut valid_labial = Vec::with_capacity(n_rad);
+
+            for &r in &radii {
+                let ray_start = seed + radial_dir * r + a * 6.0;
+                if let Some((_, hit, hit_n_opp)) = collider.cast_ray_with_normal(ray_start, -a, 14.0) {
+                    // `hit_n_opp` opposes `-a`, so `hit_n_opp · a >= 0`; small dot means grazing silhouette edge
+                    let cos_inc = hit_n_opp.dot(a);
+                    profile_h.push(hit.dot(a));
+                    profile_pts.push(hit);
+                    valid_labial.push(cos_inc >= 0.16 && (h_seed - hit.dot(a)) < 4.5);
+                } else {
+                    let prev = profile_pts.last().copied().unwrap_or(seed);
+                    profile_h.push(prev.dot(a) - 0.3);
+                    profile_pts.push(prev);
+                    valid_labial.push(false);
+                }
+            }
+
+            // Last index before grazing past the incisal/proximal silhouette onto lingual
+            let mut horizon_limit = n_rad - 2;
+            for i in 2..(n_rad - 1) {
+                if !valid_labial[i] {
+                    horizon_limit = (i - 1).max(1);
+                    break;
+                }
+            }
+
+            let mut d2h = vec![0.0_f32; n_rad];
+            for i in 1..(n_rad - 1) {
+                d2h[i] = (profile_h[i + 1] - 2.0 * profile_h[i] + profile_h[i - 1]) / (dr * dr);
+            }
+            let max_abs = d2h.iter().map(|val| val.abs()).fold(1e-6_f32, f32::max);
+
+            let mut best_i = (horizon_limit as f32 * 0.78).round() as usize;
+            best_i = best_i.clamp(1, horizon_limit);
+            let mut best_score = f32::NEG_INFINITY;
+            for i in 1..=horizon_limit {
+                let drop = h_seed - profile_h[i];
+                if drop >= -0.35 && drop <= 4.2 {
+                    let curv_bonus = self.sample_curvature_near(profile_pts[i]);
+                    let score = 0.55 * (d2h[i].abs() / max_abs) + 0.45 * curv_bonus;
+                    if score > best_score {
+                        best_score = score;
+                        best_i = i;
+                    }
+                }
+            }
+            detected.push(profile_pts[best_i]);
+        }
+
+        let mut smoothed = Vec::with_capacity(n_control_nodes);
+        for k in 0..n_control_nodes {
+            let prev = detected[(k + n_control_nodes - 1) % n_control_nodes];
+            let curr = detected[k];
+            let next = detected[(k + 1) % n_control_nodes];
+            let avg = prev * 0.2 + curr * 0.6 + next * 0.2;
+            smoothed.push(self.project_to_surface(avg));
+        }
+        self.control_points = smoothed;
+        self.recompute_spline(180);
+    }
+
     fn sample_curvature_near(&self, pt: Vec3) -> f32 {
         let Some(mesh) = &self.target_mesh else {
             return 0.0;
@@ -459,6 +553,98 @@ pub fn build_uv_sphere(center: Vec3, radius: f32, stacks: usize, slices: usize) 
     }
     for j in 0..slices {
         indices.push([south, ring(stacks - 1, j + 1), ring(stacks - 1, j)]);
+    }
+    TriMeshData::new(positions, indices)
+}
+
+/// Builds a 3D directional arrow mesh anchored at `origin` pointing along `axis` (with origin sphere,
+/// cylindrical shaft, and closed conical arrowhead) for insertion-axis visualization in the 3D viewport.
+pub fn build_insertion_arrow_mesh(
+    origin: Vec3,
+    axis: Vec3,
+    length_mm: f32,
+    shaft_radius_mm: f32,
+) -> TriMeshData {
+    let dir = axis.normalize_or_zero();
+    let dir = if dir.length_squared() > 1e-6 { dir } else { Vec3::Z };
+    let len = length_mm.max(2.0);
+    let r_shaft = shaft_radius_mm.clamp(0.05, 0.50);
+    let r_cone = r_shaft * 2.85;
+    let neck = origin + dir * (len * 0.74);
+    let tip = origin + dir * len;
+
+    let mut arrow = build_uv_sphere(origin, r_shaft * 1.55, 8, 12);
+    arrow.merge_in_place(&build_tube_mesh(&[origin, neck], r_shaft, false, 12));
+
+    let slices = 16usize;
+    let (u, v, _) = build_orthonormal_basis(dir);
+    let mut cone_pos = Vec::with_capacity(slices + 2);
+    cone_pos.push(tip);
+    cone_pos.push(neck);
+    for s in 0..slices {
+        let ang = 2.0 * PI * (s as f32) / (slices as f32);
+        cone_pos.push(neck + (ang.cos() * u + ang.sin() * v) * r_cone);
+    }
+    let mut cone_idx = Vec::with_capacity(slices * 2);
+    for s in 0..slices {
+        let cur = (2 + s) as u32;
+        let nxt = (2 + ((s + 1) % slices)) as u32;
+        // Side triangle facing outward + forward
+        cone_idx.push([0, cur, nxt]);
+        // Base cap triangle facing -dir
+        cone_idx.push([1, nxt, cur]);
+    }
+    arrow.merge_in_place(&TriMeshData::new(cone_pos, cone_idx));
+    arrow
+}
+
+/// Builds a closed outward-oriented cylinder mesh between `p_start` and `p_end` with `radius` (mm).
+pub fn build_closed_cylinder_mesh(
+    p_start: Vec3,
+    p_end: Vec3,
+    radius: f32,
+    sides: usize,
+) -> TriMeshData {
+    let diff = p_end - p_start;
+    let len = diff.length();
+    if len < 1e-4 {
+        return TriMeshData::default();
+    }
+    let dir = diff / len;
+    let r = radius.clamp(0.20, 8.0);
+    let sides = sides.max(12);
+    let (u, v, _) = build_orthonormal_basis(dir);
+
+    let mut positions = Vec::with_capacity(sides * 2 + 2);
+    for s in 0..sides {
+        let ang = 2.0 * PI * (s as f32) / (sides as f32);
+        let rad = (ang.cos() * u + ang.sin() * v) * r;
+        positions.push(p_start + rad);
+    }
+    for s in 0..sides {
+        let ang = 2.0 * PI * (s as f32) / (sides as f32);
+        let rad = (ang.cos() * u + ang.sin() * v) * r;
+        positions.push(p_end + rad);
+    }
+    let bot_ctr = positions.len() as u32;
+    positions.push(p_start);
+    let top_ctr = positions.len() as u32;
+    positions.push(p_end);
+
+    let mut indices = Vec::with_capacity(sides * 4);
+    for s in 0..sides {
+        let ns = (s + 1) % sides;
+        let b0 = s as u32;
+        let b1 = ns as u32;
+        let t0 = (sides + s) as u32;
+        let t1 = (sides + ns) as u32;
+        // Side wall outward
+        indices.push([b0, b1, t1]);
+        indices.push([b0, t1, t0]);
+        // Bottom cap (-dir)
+        indices.push([bot_ctr, b1, b0]);
+        // Top cap (+dir)
+        indices.push([top_ctr, t0, t1]);
     }
     TriMeshData::new(positions, indices)
 }

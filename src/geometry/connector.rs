@@ -115,9 +115,11 @@ fn effective_attach_nodes_local(
     nodes: &[[f32; 3]; 8],
     radii: &[f32; 8],
     fallback_radii: &[f32; 8],
+    profile_nodes_2d: &[[f32; 2]; 8],
     end_flare: f32,
 ) -> ([Vec3; 8], [bool; 8]) {
     let eff_r = effective_attach_radii(radii, fallback_radii, end_flare);
+    let flare_mul = 1.0 + end_flare.clamp(0.0, 0.45);
     let mut out = [Vec3::ZERO; 8];
     let mut is_free = [false; 8];
     for k in 0..8 {
@@ -126,17 +128,125 @@ fn effective_attach_nodes_local(
             out[k] = Vec3::new(dx, dy, dz);
             is_free[k] = true;
         } else {
-            let th = (k as f32) * std::f32::consts::FRAC_PI_4;
-            let r = eff_r[k].clamp(0.45, 5.8);
-            out[k] = Vec3::new(th.cos() * r, th.sin() * r, 0.0);
+            let [pu, pv] = profile_nodes_2d[k];
+            if pu * pu + pv * pv > 1e-4 {
+                out[k] = Vec3::new(
+                    (pu * flare_mul).clamp(-5.8, 5.8),
+                    (pv * flare_mul).clamp(-5.8, 5.8),
+                    0.0,
+                );
+            } else {
+                let th = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let r = eff_r[k].clamp(0.45, 5.8);
+                out[k] = Vec3::new(th.cos() * r, th.sin() * r, 0.0);
+            }
         }
     }
     (out, is_free)
 }
 
-/// Construye el anillo de unión de 8 nodos libres 3D + 48 puntos suavizados adheridos a cualquier cara del diente.
+/// Extracts the exact cervical margin seam vertices (`!is_external` vertices sharing a triangle
+/// with `is_external` vertices) of an abutment crown in a single linear pass.
+pub fn extract_margin_seam_points(mesh: &TriMeshData) -> Vec<Vec3> {
+    let n = mesh.positions.len();
+    if n == 0 || mesh.is_external.len() != n {
+        return Vec::new();
+    }
+    let mut is_seam = vec![false; n];
+    let mut count = 0usize;
+    for &[a, b, c] in &mesh.indices {
+        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+        if ia >= n || ib >= n || ic >= n {
+            continue;
+        }
+        let ea = mesh.is_external[ia];
+        let eb = mesh.is_external[ib];
+        let ec = mesh.is_external[ic];
+        if (ea || eb || ec) && (!ea || !eb || !ec) {
+            if !ea && !is_seam[ia] {
+                is_seam[ia] = true;
+                count += 1;
+            }
+            if !eb && !is_seam[ib] {
+                is_seam[ib] = true;
+                count += 1;
+            }
+            if !ec && !is_seam[ic] {
+                is_seam[ic] = true;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for (i, &flag) in is_seam.iter().enumerate() {
+        if flag {
+            out.push(mesh.positions[i]);
+        }
+    }
+    out
+}
+
+/// Lifts any gingival connector contour point cleanly above the abutment's scalloped interproximal
+/// cervical margin (`>= min_collar_mm` along `coronal_dir`) so the connector never crosses the
+/// margin line or snaps onto the internal intaglio surface.
+#[inline]
+fn clamp_above_proximal_margin_collar(
+    pt: Vec3,
+    seam_pts: &[Vec3],
+    tooth_ctr: Vec3,
+    outward_dir: Vec3,
+    coronal_dir: Vec3,
+    v_bl: Vec3,
+    min_collar_mm: f32,
+) -> (Vec3, bool) {
+    if seam_pts.is_empty() {
+        return (pt, false);
+    }
+    let mut best_score = f32::INFINITY;
+    let mut best_m = seam_pts[0];
+    let mut found_prox = false;
+    for &mp in seam_pts {
+        if (mp - tooth_ctr).dot(outward_dir) < -0.45 {
+            continue;
+        }
+        let rel = pt - mp;
+        let dv = rel.dot(v_bl).abs();
+        let dt = rel.dot(outward_dir).abs();
+        let score = dv + 0.28 * dt;
+        if score < best_score {
+            best_score = score;
+            best_m = mp;
+            found_prox = true;
+        }
+    }
+    if !found_prox {
+        for &mp in seam_pts {
+            let score = (pt - mp).dot(v_bl).abs();
+            if score < best_score {
+                best_score = score;
+                best_m = mp;
+            }
+        }
+    }
+    let h = (pt - best_m).dot(coronal_dir);
+    if h < min_collar_mm {
+        (pt + coronal_dir * (min_collar_mm - h), true)
+    } else {
+        (pt, false)
+    }
+}
+
+/// Construye el anillo de unión de 8 nodos libres 3D + 48 puntos suavizados adheridos a la cara externa del diente,
+/// respetando automáticamente un collar cervical limpio por encima de la línea de margen en pilares.
+#[allow(clippy::too_many_arguments)]
 fn build_surface_contour_3d(
     col: Option<&MeshCollider>,
+    seam_pts: &[Vec3],
+    tooth_ctr: Vec3,
+    coronal_dir: Vec3,
     anchor: Vec3,
     outward_dir: Vec3,
     u_occ: Vec3,
@@ -146,20 +256,59 @@ fn build_surface_contour_3d(
     anchor_moved: bool,
     scale: f32,
 ) -> ([Vec3; 8], Vec<Vec3>) {
-    let eff_scale = effective_scale(scale);
+    let eff_scale = if scale <= 0.01 { 1.0 } else { scale.clamp(0.45, 2.50) };
+    let min_collar = 0.26_f32;
+    let snap_ext = |raw: Vec3, prefer_closest: bool| -> Vec3 {
+        let (lifted, was_lifted) = clamp_above_proximal_margin_collar(
+            raw,
+            seam_pts,
+            tooth_ctr,
+            outward_dir,
+            coronal_dir,
+            v_bl,
+            min_collar,
+        );
+        if let Some(c) = col {
+            let mut hit = if prefer_closest && !was_lifted {
+                c.project_point(lifted)
+            } else {
+                project_onto_proximal_surface(c, lifted, outward_dir)
+            };
+            if !seam_pts.is_empty() {
+                let (re_lifted, re_clamped) = clamp_above_proximal_margin_collar(
+                    hit,
+                    seam_pts,
+                    tooth_ctr,
+                    outward_dir,
+                    coronal_dir,
+                    v_bl,
+                    min_collar - 0.02,
+                );
+                if re_clamped {
+                    hit = project_onto_proximal_surface(c, re_lifted, outward_dir);
+                    let (final_pt, _) = clamp_above_proximal_margin_collar(
+                        hit,
+                        seam_pts,
+                        tooth_ctr,
+                        outward_dir,
+                        coronal_dir,
+                        v_bl,
+                        min_collar - 0.04,
+                    );
+                    hit = final_pt;
+                }
+            }
+            hit
+        } else {
+            lifted
+        }
+    };
+
     let mut nodes_3d = [Vec3::ZERO; 8];
     for k in 0..8 {
         let loc = nodes_local[k] * eff_scale;
         let raw_pt = anchor + u_occ * loc.x + v_bl * loc.y + outward_dir * loc.z;
-        nodes_3d[k] = if let Some(c) = col {
-            if is_free_3d[k] || anchor_moved {
-                c.project_point(raw_pt)
-            } else {
-                project_onto_proximal_surface(c, raw_pt, outward_dir)
-            }
-        } else {
-            raw_pt
-        };
+        nodes_3d[k] = snap_ext(raw_pt, is_free_3d[k] || anchor_moved);
     }
 
     let n_ctrl = 8usize;
@@ -180,26 +329,17 @@ fn build_surface_contour_3d(
                 + (-p0 + p2) * t
                 + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
                 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-        let snapped = if let Some(c) = col {
-            c.project_point(pt)
-        } else {
-            pt
-        };
-        curve.push(snapped);
+        curve.push(snap_ext(pt, true));
     }
 
-    // Dos pasadas suaves + re-proyección más cercana sobre cualquier flanco del diente
-    for _ in 0..2 {
+    // Three gentle cyclic smoothing passes keeping every sample cleanly above the cervical margin collar
+    for _ in 0..3 {
         let prev = curve.clone();
         for s in 0..n_out {
             let p_prev = prev[(s + n_out - 1) % n_out];
             let p_next = prev[(s + 1) % n_out];
-            let smooth = p_prev * 0.20 + prev[s] * 0.60 + p_next * 0.20;
-            curve[s] = if let Some(c) = col {
-                c.project_point(smooth)
-            } else {
-                smooth
-            };
+            let smooth = p_prev * 0.24 + prev[s] * 0.52 + p_next * 0.24;
+            curve[s] = snap_ext(smooth, true);
         }
     }
 
@@ -281,19 +421,40 @@ pub fn compute_connector_frame_with_colliders(
         &cfg.attach_a_nodes_local,
         &cfg.attach_a_radii_mm,
         &cfg.profile_radii_mm,
+        &cfg.profile_nodes_2d,
         cfg.end_flare,
     );
     let (nodes_b_local, free_b) = effective_attach_nodes_local(
         &cfg.attach_b_nodes_local,
         &cfg.attach_b_radii_mm,
         &cfg.profile_radii_mm,
+        &cfg.profile_nodes_2d,
         cfg.end_flare,
     );
-    let scale_a = effective_scale(cfg.attach_a_scale);
-    let scale_b = effective_scale(cfg.attach_b_scale);
+    let global_sc = effective_scale(cfg.thickness_scale);
+    let scale_a = (effective_scale(cfg.attach_a_scale) * global_sc).clamp(0.45, 2.50);
+    let scale_b = (effective_scale(cfg.attach_b_scale) * global_sc).clamp(0.45, 2.50);
+
+    let seam_a = extract_margin_seam_points(mesh_a);
+    let seam_b = extract_margin_seam_points(mesh_b);
+    let coronal_a = if !seam_a.is_empty() {
+        let sc = seam_a.iter().copied().sum::<Vec3>() / seam_a.len() as f32;
+        if (ca - sc).dot(u_occ) >= 0.0 { u_occ } else { -u_occ }
+    } else {
+        u_occ
+    };
+    let coronal_b = if !seam_b.is_empty() {
+        let sc = seam_b.iter().copied().sum::<Vec3>() / seam_b.len() as f32;
+        if (cb - sc).dot(u_occ) >= 0.0 { u_occ } else { -u_occ }
+    } else {
+        u_occ
+    };
 
     let (ring_a_nodes, ring_a_3d) = build_surface_contour_3d(
         col_a,
+        &seam_a,
+        ca,
+        coronal_a,
         anchor_a,
         t_axis,
         u_occ,
@@ -305,6 +466,9 @@ pub fn compute_connector_frame_with_colliders(
     );
     let (ring_b_nodes, ring_b_3d) = build_surface_contour_3d(
         col_b,
+        &seam_b,
+        cb,
+        coronal_b,
         anchor_b,
         -t_axis,
         u_occ,
@@ -315,9 +479,26 @@ pub fn compute_connector_frame_with_colliders(
         scale_b,
     );
 
+    // Keep the gingival arch of the central waist (`ring_c_3d`) smooth relative to clamped
+    // abutment collars so the underside never kinks downward right next to a margin.
+    let shared_coronal = if !seam_a.is_empty() { coronal_a } else { coronal_b };
     let ring_c_3d: Vec<Vec3> = sample_profile_2d(cfg, 48)
         .into_iter()
-        .map(|p| center + u_occ * p.x + v_bl * p.y)
+        .enumerate()
+        .map(|(k, p)| {
+            let mut wc = center + u_occ * p.x + v_bl * p.y;
+            if (!seam_a.is_empty() || !seam_b.is_empty())
+                && k < ring_a_3d.len()
+                && k < ring_b_3d.len()
+            {
+                let end_mid = 0.5 * (ring_a_3d[k] + ring_b_3d[k]);
+                let sag = (wc - end_mid).dot(shared_coronal);
+                if sag < -0.32 {
+                    wc += shared_coronal * (-0.32 - sag);
+                }
+            }
+            wc
+        })
         .collect();
 
     let span_mm = anchor_a.distance(anchor_b).max(2.0);
@@ -677,12 +858,14 @@ fn sample_closed_3d_loop_at_angles(
         }
     }
 
-    // Suavizado cíclico gentil para absorber dientes triangulares locales del contorno perforado
-    let prev = out.clone();
-    for k in 0..n_out {
-        let p_prev = prev[(k + n_out - 1) % n_out];
-        let p_next = prev[(k + 1) % n_out];
-        out[k] = p_prev * 0.22 + prev[k] * 0.56 + p_next * 0.22;
+    // Three cyclic smoothing passes to absorb discrete triangle facets along the punched contour
+    for _ in 0..3 {
+        let prev = out.clone();
+        for k in 0..n_out {
+            let p_prev = prev[(k + n_out - 1) % n_out];
+            let p_next = prev[(k + 1) % n_out];
+            out[k] = p_prev * 0.24 + prev[k] * 0.52 + p_next * 0.24;
+        }
     }
     out
 }
@@ -714,8 +897,8 @@ fn build_adaptive_bridge_tube(
         max_gap = max_gap.max(gap_k);
         let span_k = chord.dot(t_axis);
 
-        let mut p0 = pa.lerp(pb, 0.16);
-        let mut p2 = pb.lerp(pa, 0.16);
+        let mut p0 = pa.lerp(pb, 0.12);
+        let mut p2 = pb.lerp(pa, 0.12);
         let chord_mid = 0.5 * (p0 + p2);
 
         let pm = if let Some(rc) = opt_ring_c {
@@ -744,7 +927,8 @@ fn build_adaptive_bridge_tube(
         end_ring.push(p2);
     }
 
-    let n_rings = if max_gap < 0.80 { 5usize } else { 13usize };
+    // Use adaptive ring density matching ~0.16 mm step so smoothing & sculpting flow evenly across connector seams.
+    let n_rings = ((max_gap / 0.16).round() as usize).clamp(7, 21);
     let mut positions = Vec::with_capacity(n_rings * sides);
     let mut indices = Vec::with_capacity((n_rings - 1) * sides * 2);
     for ir in 0..n_rings {
@@ -906,6 +1090,25 @@ fn punch_proximal_contact_or_connector_disk(
         face_normals.push((pb - pa).cross(pc - pa).normalize_or_zero());
     }
 
+    // Protect a 1-ring external cervical collar buffer above `!is_external` margin vertices on
+    // abutments so the punched connector hole never tears directly into the margin strip.
+    let n_v = clean.positions.len();
+    let mut margin_collar_v = vec![false; n_v];
+    if !is_pontic && clean.is_external.len() == n_v && clean.is_external.iter().any(|&e| !e) {
+        for &[a, b, c] in &clean.indices {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia < n_v && ib < n_v && ic < n_v {
+                let any_locked =
+                    !clean.is_external[ia] || !clean.is_external[ib] || !clean.is_external[ic];
+                if any_locked {
+                    margin_collar_v[ia] = true;
+                    margin_collar_v[ib] = true;
+                    margin_collar_v[ic] = true;
+                }
+            }
+        }
+    }
+
     let check_contact = other_col.is_some() && aabb_gap(mn, mx, other_mn, other_mx) <= 0.22;
     let mut eligible = vec![false; nf];
     let mut contact_mask = vec![false; nf];
@@ -926,10 +1129,11 @@ fn punch_proximal_contact_or_connector_disk(
             continue;
         }
         if !is_pontic {
-            let all_ext = clean.is_external.get(tri[0] as usize).copied().unwrap_or(true)
-                && clean.is_external.get(tri[1] as usize).copied().unwrap_or(true)
-                && clean.is_external.get(tri[2] as usize).copied().unwrap_or(true);
-            if !all_ext {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let all_ext = clean.is_external.get(i0).copied().unwrap_or(true)
+                && clean.is_external.get(i1).copied().unwrap_or(true)
+                && clean.is_external.get(i2).copied().unwrap_or(true);
+            if !all_ext || margin_collar_v[i0] || margin_collar_v[i1] || margin_collar_v[i2] {
                 continue;
             }
         }
@@ -1116,8 +1320,9 @@ fn punch_proximal_contact_or_connector_disk(
         }
     }
 
-    // Si alguna cara en solape interproximal quedó desconectada fuera del disco principal, abortar limpiamente
-    if (0..nf).any(|fi| contact_mask[fi] && !deleted[fi]) {
+    // Only abort if a genuinely separate contact island lies far (> 2.6 mm) from the main disk
+    let seed_pt_chk = face_centers[seed_fi];
+    if (0..nf).any(|fi| contact_mask[fi] && !deleted[fi] && face_centers[fi].distance(seed_pt_chk) > 2.6) {
         return None;
     }
 
@@ -1244,14 +1449,25 @@ fn punch_proximal_contact_or_connector_disk(
     if new_loop.len() < 4 {
         return None;
     }
-    if let Some(ocol) = other_col {
-        if new_loop.iter().any(|&vi| {
-            let p = punched.positions[vi as usize];
-            aabb_dist(p, other_mn, other_mx) == 0.0 && ocol.contains_point_closed(p)
-        }) {
-            return None;
+
+    // Fair the discrete triangle-edge rim `new_loop` over 3 tangential passes before zipper
+    // stitching so acute sawtooth corners along the gingival hole edge cannot turn into spikes.
+    let m_lp = new_loop.len();
+    for _ in 0..3 {
+        let prev_lp: Vec<Vec3> = new_loop
+            .iter()
+            .map(|&vi| punched.positions[vi as usize])
+            .collect();
+        for k in 0..m_lp {
+            let vi = new_loop[k] as usize;
+            if !is_pontic && !punched.is_external.get(vi).copied().unwrap_or(true) {
+                continue;
+            }
+            let mid_nb = 0.5 * (prev_lp[(k + m_lp - 1) % m_lp] + prev_lp[(k + 1) % m_lp]);
+            punched.positions[vi] = prev_lp[k].lerp(mid_nb, 0.36);
         }
     }
+
     Some((punched, new_loop, existing_loops.len()))
 }
 
@@ -1452,19 +1668,19 @@ fn fuse_bridge_boolean_union_preserving_intaglios(
 
     let span = mx - mn;
     let max_span = span.x.max(span.y).max(span.z).max(6.0);
-    let mut step = (max_span / 148.0).clamp(0.16, 0.22);
+    let mut step = (max_span / 96.0).clamp(0.22, 0.32);
     let pad = Vec3::splat(step * 2.5);
     let p0 = mn - pad;
     let p1 = mx + pad;
     let box_span = p1 - p0;
     let raw_voxels = (box_span.x / step) * (box_span.y / step) * (box_span.z / step);
-    if raw_voxels > 3_400_000.0 {
-        step = ((box_span.x * box_span.y * box_span.z) / 3_000_000.0).cbrt().max(step);
+    if raw_voxels > 1_200_000.0 {
+        step = ((box_span.x * box_span.y * box_span.z) / 1_100_000.0).cbrt().max(step);
     }
 
-    let nx = (((p1.x - p0.x) / step).ceil() as usize + 1).clamp(10, 220);
-    let ny = (((p1.y - p0.y) / step).ceil() as usize + 1).clamp(10, 220);
-    let nz = (((p1.z - p0.z) / step).ceil() as usize + 1).clamp(10, 220);
+    let nx = (((p1.x - p0.x) / step).ceil() as usize + 1).clamp(10, 160);
+    let ny = (((p1.y - p0.y) / step).ceil() as usize + 1).clamp(10, 160);
+    let nz = (((p1.z - p0.z) / step).ceil() as usize + 1).clamp(10, 160);
     let dx = (p1.x - p0.x) / (nx - 1) as f32;
     let dy = (p1.y - p0.y) / (ny - 1) as f32;
     let dz = (p1.z - p0.z) / (nz - 1) as f32;
@@ -1568,10 +1784,7 @@ fn fuse_bridge_boolean_union_preserving_intaglios(
     let parts_ref = &parts;
     let int_col_ref = intaglio_col.as_ref();
     let need_ref = &need_eval;
-    let n_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 12);
+    let n_workers = crate::render::gl_renderer::effective_accel_threads().clamp(1, 16);
     let ix_slices: Vec<usize> = (1..(nx - 1)).collect();
     let chunk_len = ix_slices.len().div_ceil(n_workers).max(1);
     let evaluated_chunks: Vec<Vec<(usize, f32)>> = std::thread::scope(|s| {
@@ -1744,8 +1957,11 @@ fn fuse_bridge_boolean_union_preserving_intaglios(
     }
     fused.is_external = is_ext;
 
-    // 4 pasadas Taubin suaves SOLO sobre la superficie externa (elimina escalones de tetraedros)
+    // 4 smooth passes over external surface (convex-only adjacent to locked intaglio/margin so zero lips form)
     let adj = fused.build_adjacency();
+    let touches_int: Vec<bool> = (0..nv)
+        .map(|i| adj[i].iter().any(|&j| !fused.is_external[j]))
+        .collect();
     let (lam, mu) = (0.38_f32, -0.40_f32);
     let mut tmp = fused.positions.clone();
     for _pass in 0..4 {
@@ -1758,9 +1974,11 @@ fn fuse_bridge_boolean_union_preserving_intaglios(
             }
         }
         for i in 0..nv {
-            if fused.is_external[i] && !adj[i].is_empty() {
+            if fused.is_external[i] && !touches_int[i] && !adj[i].is_empty() {
                 let avg: Vec3 = adj[i].iter().map(|&j| tmp[j]).sum::<Vec3>() / adj[i].len() as f32;
                 fused.positions[i] = tmp[i] + (avg - tmp[i]) * mu;
+            } else {
+                fused.positions[i] = tmp[i];
             }
         }
     }
@@ -1806,9 +2024,621 @@ fn fuse_bridge_boolean_union_preserving_intaglios(
         }
     }
 
+    repair_folds_and_razor_seams(&mut fused, true);
     fused.ensure_outward_winding_if_closed();
     fused.compute_normals();
     fused
+}
+
+/// Surgical `< 19°` fold, razor-seam, and manifold-preserving diagonal-flip repairer.
+/// Leaves locked `!is_external` vertex coordinates 100% untouched; when `allow_locked_flip`
+/// is `true` (Marching-Tetrahedra boolean output), zero-displacement diagonal flips/ear-collapses
+/// are also allowed on projected intaglio triangles to eliminate voxel projection creases.
+fn repair_folds_and_razor_seams(assembled: &mut TriMeshData, allow_locked_flip: bool) {
+    if assembled.indices.is_empty() {
+        return;
+    }
+    let nv = assembled.positions.len();
+    let nf = assembled.indices.len();
+    let has_ext = assembled.is_external.len() == nv;
+    let adj_all = assembled.build_adjacency();
+    let mut emap_once: HashMap<(u32, u32), [u32; 2]> = HashMap::with_capacity(nf * 2);
+    let mut emap_cnt: HashMap<(u32, u32), u8> = HashMap::with_capacity(nf * 2);
+    for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let k = if u < v { (u, v) } else { (v, u) };
+            let cnt = emap_cnt.entry(k).or_insert(0);
+            if *cnt == 0 {
+                emap_once.insert(k, [fi as u32, 0]);
+                *cnt = 1;
+            } else if *cnt == 1 {
+                if let Some(pair) = emap_once.get_mut(&k) {
+                    pair[1] = fi as u32;
+                }
+                *cnt = 2;
+            } else {
+                *cnt = 3;
+            }
+        }
+    }
+    let edge_pairs: Vec<(u32, u32, usize, usize)> = emap_once
+        .into_iter()
+        .filter_map(|((u, v), [f0, f1])| {
+            if emap_cnt.get(&(u, v)).copied() == Some(2) {
+                Some((u, v, f0 as usize, f1 as usize))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut fnrms = vec![Vec3::ZERO; nf];
+    for pass in 0..24 {
+        for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+            fnrms[fi] = (assembled.positions[b as usize] - assembled.positions[a as usize])
+                .cross(assembled.positions[c as usize] - assembled.positions[a as usize])
+                .normalize_or_zero();
+        }
+        let mut fold_v = vec![false; nv];
+        let mut razor_lift = vec![Vec3::ZERO; nv];
+        let mut any_fold = false;
+
+        for &(eu, ev, f0, f1) in &edge_pairs {
+            let n0 = fnrms[f0];
+            let n1 = fnrms[f1];
+            if n0.length_squared() > 0.5 && n1.length_squared() > 0.5 && n0.dot(n1) < -0.94 {
+                let both_locked = has_ext
+                    && !assembled.is_external[eu as usize]
+                    && !assembled.is_external[ev as usize];
+                if both_locked {
+                    for &(fi, fnrm) in &[(f0, n0), (f1, n1)] {
+                        for &fv in &assembled.indices[fi] {
+                            let idx = fv as usize;
+                            if !has_ext || assembled.is_external[idx] {
+                                razor_lift[idx] += fnrm * 0.030;
+                                any_fold = true;
+                            }
+                        }
+                    }
+                } else {
+                    for &fi in &[f0, f1] {
+                        for &fv in &assembled.indices[fi] {
+                            let idx = fv as usize;
+                            if !has_ext || assembled.is_external[idx] {
+                                fold_v[idx] = true;
+                                any_fold = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !any_fold {
+            break;
+        }
+
+        let mut halo_v = vec![false; nv];
+        if pass >= 2 {
+            for i in 0..nv {
+                if fold_v[i] {
+                    for &nb in &adj_all[i] {
+                        if (!has_ext || assembled.is_external[nb]) && !fold_v[nb] {
+                            halo_v[nb] = true;
+                        }
+                    }
+                }
+            }
+            if pass >= 7 {
+                let h1 = halo_v.clone();
+                for i in 0..nv {
+                    if h1[i] {
+                        for &nb in &adj_all[i] {
+                            if (!has_ext || assembled.is_external[nb]) && !fold_v[nb] {
+                                halo_v[nb] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let prev = assembled.positions.clone();
+        for i in 0..nv {
+            if has_ext && !assembled.is_external[i] {
+                continue;
+            }
+            if razor_lift[i].length_squared() > 1e-8 {
+                assembled.positions[i] = prev[i] + razor_lift[i].clamp_length_max(0.045);
+            } else if (fold_v[i] || halo_v[i]) && !adj_all[i].is_empty() {
+                let has_locked_nb =
+                    has_ext && adj_all[i].iter().any(|&nb| !assembled.is_external[nb]);
+                if fold_v[i] && has_locked_nb {
+                    let mut ext_sum = Vec3::ZERO;
+                    let mut ext_cnt = 0usize;
+                    for &nb in &adj_all[i] {
+                        if assembled.is_external[nb] {
+                            ext_sum += prev[nb];
+                            ext_cnt += 1;
+                        }
+                    }
+                    let target = if ext_cnt > 0 {
+                        ext_sum / ext_cnt as f32
+                    } else {
+                        adj_all[i].iter().map(|&nb| prev[nb]).sum::<Vec3>()
+                            / adj_all[i].len() as f32
+                    };
+                    assembled.positions[i] = prev[i].lerp(target, 0.72);
+                } else {
+                    let avg: Vec3 = adj_all[i].iter().map(|&nb| prev[nb]).sum::<Vec3>()
+                        / adj_all[i].len() as f32;
+                    let w = if fold_v[i] { 0.68 } else { 0.40 };
+                    assembled.positions[i] = prev[i].lerp(avg, w);
+                }
+            }
+        }
+    }
+
+    for _flip_round in 0..4 {
+        let nf_cur = assembled.indices.len();
+        fnrms.resize(nf_cur, Vec3::ZERO);
+        let mut e2f_flip: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf_cur * 2);
+        for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+            fnrms[fi] = (assembled.positions[b as usize] - assembled.positions[a as usize])
+                .cross(assembled.positions[c as usize] - assembled.positions[a as usize])
+                .normalize_or_zero();
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                e2f_flip.entry(k).or_default().push(fi);
+            }
+        }
+        let mut face_busy = vec![false; nf_cur];
+        let mut new_edges_used: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::new();
+        let mut any_flipped = false;
+
+        for (&(eu, ev), flist) in &e2f_flip {
+            if flist.len() != 2 {
+                continue;
+            }
+            let (f0, f1) = (flist[0], flist[1]);
+            if face_busy[f0] || face_busy[f1] {
+                continue;
+            }
+            if !allow_locked_flip
+                && has_ext
+                && !assembled.is_external.get(eu as usize).copied().unwrap_or(true)
+                && !assembled.is_external.get(ev as usize).copied().unwrap_or(true)
+            {
+                continue;
+            }
+            let n0 = fnrms[f0];
+            let n1 = fnrms[f1];
+            if n0.length_squared() <= 0.5 || n1.length_squared() <= 0.5 || n0.dot(n1) >= -0.95 {
+                continue;
+            }
+            let t0 = assembled.indices[f0];
+            let t1 = assembled.indices[f1];
+            let Some((u0, v0, c)) = (0..3).find_map(|k| {
+                let a = t0[k];
+                let b = t0[(k + 1) % 3];
+                if (a == eu && b == ev) || (a == ev && b == eu) {
+                    Some((a, b, t0[(k + 2) % 3]))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(d) = (0..3).find_map(|k| {
+                if t1[k] == v0 && t1[(k + 1) % 3] == u0 {
+                    Some(t1[(k + 2) % 3])
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            if c == d {
+                continue;
+            }
+            let cd_key = if c < d { (c, d) } else { (d, c) };
+            if e2f_flip.contains_key(&cd_key) {
+                for &cand_v in &[u0, v0] {
+                    if !allow_locked_flip
+                        && has_ext
+                        && !assembled.is_external.get(cand_v as usize).copied().unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    if let Some(cd_faces) = e2f_flip.get(&cd_key) {
+                        if cd_faces.len() == 2 {
+                            if let Some(&f2) = cd_faces.iter().find(|&&fi| {
+                                fi != f0
+                                    && fi != f1
+                                    && !face_busy[fi]
+                                    && assembled.indices[fi].contains(&cand_v)
+                            }) {
+                                let deg_ok = [
+                                    if cand_v < c { (cand_v, c) } else { (c, cand_v) },
+                                    if cand_v < d { (cand_v, d) } else { (d, cand_v) },
+                                ]
+                                .iter()
+                                .all(|ek| {
+                                    e2f_flip
+                                        .get(ek)
+                                        .map(|fs| {
+                                            fs.len() == 2
+                                                && fs.iter().all(|&x| x == f0 || x == f1 || x == f2)
+                                        })
+                                        .unwrap_or(false)
+                                });
+                                if deg_ok {
+                                    let repl = if cand_v == u0 {
+                                        [v0, c, d]
+                                    } else {
+                                        [u0, d, c]
+                                    };
+                                    let nr = (assembled.positions[repl[1] as usize]
+                                        - assembled.positions[repl[0] as usize])
+                                        .cross(
+                                            assembled.positions[repl[2] as usize]
+                                                - assembled.positions[repl[0] as usize],
+                                        )
+                                        .normalize_or_zero();
+                                    if nr.length_squared() > 0.5 {
+                                        assembled.indices[f0] = repl;
+                                        assembled.indices[f1] = [0, 0, 0];
+                                        assembled.indices[f2] = [0, 0, 0];
+                                        face_busy[f0] = true;
+                                        face_busy[f1] = true;
+                                        face_busy[f2] = true;
+                                        any_flipped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if new_edges_used.contains(&cd_key) {
+                continue;
+            }
+            let pu = assembled.positions[u0 as usize];
+            let pv = assembled.positions[v0 as usize];
+            let pc = assembled.positions[c as usize];
+            let pd = assembled.positions[d as usize];
+            let nn0 = (pd - pu).cross(pc - pu).normalize_or_zero();
+            let nn1 = (pv - pd).cross(pc - pd).normalize_or_zero();
+            if nn0.length_squared() <= 0.5 || nn1.length_squared() <= 0.5 || nn0.dot(nn1) < -0.85 {
+                continue;
+            }
+            let outer_ok = [
+                (u0, d, f1, nn0),
+                (c, u0, f0, nn0),
+                (d, v0, f1, nn1),
+                (v0, c, f0, nn1),
+            ]
+            .iter()
+            .all(|&(oa, ob, old_f, new_n)| {
+                let ok_key = if oa < ob { (oa, ob) } else { (ob, oa) };
+                if let Some(nbs) = e2f_flip.get(&ok_key) {
+                    nbs.iter()
+                        .filter(|&&nf_i| nf_i != old_f && nf_i != f0 && nf_i != f1)
+                        .all(|&nf_i| fnrms[nf_i].dot(new_n) > -0.92)
+                } else {
+                    true
+                }
+            });
+            if outer_ok {
+                assembled.indices[f0] = [u0, d, c];
+                assembled.indices[f1] = [d, v0, c];
+                face_busy[f0] = true;
+                face_busy[f1] = true;
+                new_edges_used.insert(cd_key);
+                any_flipped = true;
+            }
+        }
+        if !any_flipped {
+            break;
+        }
+        assembled
+            .indices
+            .retain(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]);
+        *assembled = assembled.compact_unreferenced_vertices();
+    }
+
+    // Direct tangent-plane dart uncrossing for any remaining non-convex folded flap (`dot < -0.95`)
+    // where apex `c` of `[u0, v0, c]` sits inside `[v0, u0, d]` on the same side of `(u0, v0)`.
+    for _dart_pass in 0..12 {
+        let nv_d = assembled.positions.len();
+        let nf_d = assembled.indices.len();
+        let has_e = assembled.is_external.len() == nv_d;
+        let mut f_nrms = vec![Vec3::ZERO; nf_d];
+        let mut e2f_d: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf_d * 2);
+        for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+            f_nrms[fi] = (assembled.positions[b as usize] - assembled.positions[a as usize])
+                .cross(assembled.positions[c as usize] - assembled.positions[a as usize])
+                .normalize_or_zero();
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                e2f_d.entry(k).or_default().push(fi);
+            }
+        }
+
+        let mut shifts = vec![Vec3::ZERO; nv_d];
+        let mut any_dart = false;
+        for (&(eu, ev), flist) in &e2f_d {
+            if flist.len() != 2 {
+                continue;
+            }
+            let (f0, f1) = (flist[0], flist[1]);
+            if f_nrms[f0].length_squared() <= 0.5
+                || f_nrms[f1].length_squared() <= 0.5
+                || f_nrms[f0].dot(f_nrms[f1]) >= -0.95
+            {
+                continue;
+            }
+            let t0 = assembled.indices[f0];
+            let t1 = assembled.indices[f1];
+            let Some((u0, v0, c)) = (0..3).find_map(|k| {
+                let a = t0[k];
+                let b = t0[(k + 1) % 3];
+                if (a == eu && b == ev) || (a == ev && b == eu) {
+                    Some((a, b, t0[(k + 2) % 3]))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(d) = (0..3).find_map(|k| {
+                if t1[k] == v0 && t1[(k + 1) % 3] == u0 {
+                    Some(t1[(k + 2) % 3])
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            // Estimate local outward surface normal from the 4 surrounding neighbor triangles
+            let mut n_ref = Vec3::ZERO;
+            for (oa, ob) in [(u0, c), (c, v0), (v0, d), (d, u0)] {
+                let k = if oa < ob { (oa, ob) } else { (ob, oa) };
+                if let Some(nbs) = e2f_d.get(&k) {
+                    for &nfi in nbs {
+                        if nfi != f0 && nfi != f1 {
+                            n_ref += f_nrms[nfi];
+                        }
+                    }
+                }
+            }
+            let n_surf = n_ref.normalize_or_zero();
+            let pu = assembled.positions[u0 as usize];
+            let pv = assembled.positions[v0 as usize];
+            let edge_dir = (pv - pu).normalize_or_zero();
+            let perp_c = n_surf.cross(edge_dir).normalize_or_zero();
+            if perp_c.length_squared() < 0.5 {
+                continue;
+            }
+            let mid_uv = 0.5 * (pu + pv);
+            let pc = assembled.positions[c as usize];
+            let pd = assembled.positions[d as usize];
+            let sc = (pc - mid_uv).dot(perp_c);
+            let sd = (pd - mid_uv).dot(perp_c);
+            // Valid unfolded state requires `sc > +0.02` (`c` on +perp_c) and `sd < -0.02` (`d` on -perp_c)
+            let c_ext = !has_e || assembled.is_external[c as usize];
+            let d_ext = !has_e || assembled.is_external[d as usize];
+            let u_ext = !has_e || assembled.is_external[u0 as usize];
+            let v_ext = !has_e || assembled.is_external[v0 as usize];
+            if sc <= 0.025 {
+                if c_ext {
+                    shifts[c as usize] += perp_c * (0.038 - sc).clamp(0.025, 0.14);
+                    any_dart = true;
+                }
+                if u_ext {
+                    shifts[u0 as usize] -= perp_c * 0.022;
+                    any_dart = true;
+                }
+                if v_ext {
+                    shifts[v0 as usize] -= perp_c * 0.022;
+                    any_dart = true;
+                }
+            }
+            if sd >= -0.025 {
+                if d_ext {
+                    shifts[d as usize] -= perp_c * (sd + 0.038).clamp(0.025, 0.14);
+                    any_dart = true;
+                }
+                if u_ext {
+                    shifts[u0 as usize] += perp_c * 0.022;
+                    any_dart = true;
+                }
+                if v_ext {
+                    shifts[v0 as usize] += perp_c * 0.022;
+                    any_dart = true;
+                }
+            }
+        }
+        if !any_dart {
+            break;
+        }
+        for i in 0..nv_d {
+            if (!has_e || assembled.is_external[i]) && shifts[i].length_squared() > 1e-10 {
+                assembled.positions[i] += shifts[i].clamp_length_max(0.14);
+            }
+        }
+        // Smoothly blend dart-uncrossed vertices into their external 1-ring so zero bumps remain
+        let adj_d = assembled.build_adjacency();
+        let prev_d = assembled.positions.clone();
+        for i in 0..nv_d {
+            if (!has_e || assembled.is_external[i])
+                && shifts[i].length_squared() > 1e-10
+                && !adj_d[i].is_empty()
+            {
+                let avg: Vec3 =
+                    adj_d[i].iter().map(|&nb| prev_d[nb]).sum::<Vec3>() / adj_d[i].len() as f32;
+                let cand = prev_d[i].lerp(avg, 0.35);
+                assembled.positions[i] = cand;
+            }
+        }
+    }
+}
+
+/// Smoothly retracts any basal/proximal pontic bulge that encroaches on an adjacent abutment's
+/// cervical margin or intaglio footprint so pontics never cross the margin line or force voxel fallback.
+fn retract_pontics_from_abutment_margins(unit_map: &mut BTreeMap<i32, (TriMeshData, bool)>) {
+    struct AbutmentKeepOut {
+        fdi: i32,
+        mn: Vec3,
+        mx: Vec3,
+        tooth_ctr: Vec3,
+        seam_ctr: Vec3,
+        coronal_dir: Vec3,
+        u: Vec3,
+        v: Vec3,
+        poly_2d: Vec<Vec2>,
+        seam_pts: Vec<Vec3>,
+    }
+
+    let mut keepouts: Vec<AbutmentKeepOut> = Vec::new();
+    for (&fdi, (m, is_p)) in unit_map.iter() {
+        if *is_p {
+            continue;
+        }
+        let seam_pts = extract_margin_seam_points(m);
+        if seam_pts.len() < 6 {
+            continue;
+        }
+        let tooth_ctr = m.center();
+        let seam_ctr = seam_pts.iter().copied().sum::<Vec3>() / seam_pts.len() as f32;
+        let mut coronal_dir = (tooth_ctr - seam_ctr).normalize_or_zero();
+        if coronal_dir.length_squared() < 1e-5 {
+            coronal_dir = Vec3::Z;
+        }
+        let (u, v, _) = build_orthonormal_basis(coronal_dir);
+        // Order `seam_pts` by angle in `(u, v)` to form a clean 2D margin footprint polygon
+        let mut ang_pts: Vec<(f32, Vec2)> = seam_pts
+            .iter()
+            .map(|&p| {
+                let r = p - seam_ctr;
+                let p2 = Vec2::new(r.dot(u), r.dot(v));
+                (p2.y.atan2(p2.x), p2)
+            })
+            .collect();
+        ang_pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let poly_2d: Vec<Vec2> = ang_pts.into_iter().map(|(_, p2)| p2).collect();
+        let (mn, mx) = m.bounds();
+        keepouts.push(AbutmentKeepOut {
+            fdi,
+            mn,
+            mx,
+            tooth_ctr,
+            seam_ctr,
+            coronal_dir,
+            u,
+            v,
+            poly_2d,
+            seam_pts,
+        });
+    }
+    if keepouts.is_empty() {
+        return;
+    }
+
+    for (&pfdi, (pmesh, is_p)) in unit_map.iter_mut() {
+        if !*is_p || pmesh.is_empty() {
+            continue;
+        }
+        let (pmn, pmx) = pmesh.bounds();
+        let p_ctr = pmesh.center();
+        let nv = pmesh.positions.len();
+        let mut disp = vec![Vec3::ZERO; nv];
+        let mut any_hit = false;
+
+        for ko in &keepouts {
+            if ko.fdi == pfdi || aabb_gap(pmn, pmx, ko.mn, ko.mx) > 0.45 {
+                continue;
+            }
+            let lat_raw = (p_ctr - ko.tooth_ctr)
+                - ko.coronal_dir * (p_ctr - ko.tooth_ctr).dot(ko.coronal_dir);
+            let away_dir = if lat_raw.length_squared() > 1e-5 {
+                lat_raw.normalize()
+            } else {
+                Vec3::X
+            };
+
+            for (vi, &p) in pmesh.positions.iter().enumerate() {
+                if aabb_dist(p, ko.mn, ko.mx) > 0.45 {
+                    continue;
+                }
+                let rel = p - ko.seam_ctr;
+                let p2 = Vec2::new(rel.dot(ko.u), rel.dot(ko.v));
+                let inside_2d = point_in_poly_2d(p2, &ko.poly_2d);
+                let d_edge_2d = min_dist_to_poly_2d(p2, &ko.poly_2d);
+                if !inside_2d && d_edge_2d > 0.36 {
+                    continue;
+                }
+                // Find nearest local margin height
+                let mut near_m = ko.seam_pts[0];
+                let mut best_d2 = f32::INFINITY;
+                for &mp in &ko.seam_pts {
+                    let d2 = p.distance_squared(mp);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        near_m = mp;
+                    }
+                }
+                let h_above = (p - near_m).dot(ko.coronal_dir);
+                if inside_2d || h_above < 0.32 {
+                    let push_lat = if inside_2d {
+                        d_edge_2d + 0.36
+                    } else {
+                        (0.36 - d_edge_2d).max(0.0)
+                    };
+                    let push_cor = (0.28 - h_above).max(0.0) * 0.35;
+                    let candidate = away_dir * push_lat + ko.coronal_dir * push_cor;
+                    if candidate.length_squared() > disp[vi].length_squared() {
+                        disp[vi] = candidate;
+                        any_hit = true;
+                    }
+                }
+            }
+        }
+
+        if any_hit {
+            let adj = pmesh.build_adjacency();
+            // Diffuse retraction smoothly over 6 passes so pontic contour remains organic and fold-free
+            for _ in 0..6 {
+                let prev = disp.clone();
+                for i in 0..nv {
+                    if !adj[i].is_empty() {
+                        let avg: Vec3 =
+                            adj[i].iter().map(|&nb| prev[nb]).sum::<Vec3>() / adj[i].len() as f32;
+                        if avg.length_squared() > prev[i].length_squared() * 0.25 {
+                            disp[i] = prev[i].lerp(avg, 0.55);
+                        }
+                    }
+                }
+            }
+            for i in 0..nv {
+                pmesh.positions[i] += disp[i];
+            }
+            for _ in 0..5 {
+                let prev = pmesh.positions.clone();
+                for i in 0..nv {
+                    if disp[i].length_squared() > 1e-6 && !adj[i].is_empty() {
+                        let avg: Vec3 =
+                            adj[i].iter().map(|&nb| prev[nb]).sum::<Vec3>() / adj[i].len() as f32;
+                        pmesh.positions[i] = prev[i].lerp(avg, 0.48);
+                    }
+                }
+            }
+            pmesh.ensure_outward_winding_if_closed();
+            pmesh.compute_normals();
+        }
+    }
 }
 
 /// Fusiona todas las coronas, pónticos y conectores de un puente en UNA SOLA malla cerrada watertight
@@ -1832,6 +2662,12 @@ pub fn fuse_bridge_watertight(
     if unit_map.len() == 1 {
         return unit_map.into_values().next().unwrap().0;
     }
+
+    // Track initial fold count across sculpted input units BEFORE pontic margin retraction
+    // so topological union is never rejected solely because individual crowns had sculpted creases.
+    let input_folded_sum: usize = unit_map.values().map(|(m, _)| m.inspect_cam().folded_edges).sum();
+
+    retract_pontics_from_abutment_margins(&mut unit_map);
 
     // Construir colliders una sola vez sobre las piezas cerradas de entrada
     let mut unit_bounds: BTreeMap<i32, (Vec3, Vec3)> = BTreeMap::new();
@@ -1971,18 +2807,74 @@ pub fn fuse_bridge_watertight(
             pb_is_p,
         );
 
-        let (Some((pa_mesh, mut loop_a, prev_a_loops)), Some((pb_mesh, mut loop_b, prev_b_loops))) =
+        let (Some((mut pa_mesh, mut loop_a, prev_a_loops)), Some((mut pb_mesh, mut loop_b, prev_b_loops))) =
             (hole_a, hole_b)
         else {
             topo_ok = false;
             break;
         };
 
-        let ctr_a: Vec3 = loop_a.iter().map(|&v| pa_mesh.positions[v as usize]).sum::<Vec3>() / loop_a.len() as f32;
-        let ctr_b: Vec3 = loop_b.iter().map(|&v| pb_mesh.positions[v as usize]).sum::<Vec3>() / loop_b.len() as f32;
-        if (ctr_b - ctr_a).dot(t_axis) < 0.04 {
-            topo_ok = false;
-            break;
+        let mut ctr_a: Vec3 = loop_a.iter().map(|&v| pa_mesh.positions[v as usize]).sum::<Vec3>() / loop_a.len() as f32;
+        let mut ctr_b: Vec3 = loop_b.iter().map(|&v| pb_mesh.positions[v as usize]).sum::<Vec3>() / loop_b.len() as f32;
+        {
+            // Per-vertex proximal loop separation with smooth 2-ring propagation so overlapping
+            // crown/pontic rims always stitch topologically without folding adjacent faces.
+            let mid = if !pa_is_p && pb_is_p {
+                ctr_a.lerp(ctr_b, 0.32)
+            } else if pa_is_p && !pb_is_p {
+                ctr_a.lerp(ctr_b, 0.68)
+            } else {
+                0.5 * (ctr_a + ctr_b)
+            };
+
+            let separate_loop = |mesh: &mut TriMeshData, lp: &[u32], dir_out: Vec3, is_p: bool| -> bool {
+                let n_m = mesh.positions.len();
+                let has_e = mesh.is_external.len() == n_m;
+                let mut delta = vec![Vec3::ZERO; n_m];
+                let mut moved = false;
+                for &vi in lp {
+                    let idx = vi as usize;
+                    if !is_p && has_e && !mesh.is_external[idx] {
+                        continue;
+                    }
+                    let proj = (mesh.positions[idx] - mid).dot(dir_out);
+                    if proj > -0.05 {
+                        delta[idx] = -dir_out * (proj + 0.05);
+                        moved = true;
+                    }
+                }
+                if moved {
+                    let adj_m = mesh.build_adjacency();
+                    let mut is_lp = vec![false; n_m];
+                    for &vi in lp {
+                        is_lp[vi as usize] = true;
+                    }
+                    for _ in 0..2 {
+                        let prev_d = delta.clone();
+                        for i in 0..n_m {
+                            if is_lp[i] || (!is_p && has_e && !mesh.is_external[i]) || adj_m[i].is_empty() {
+                                continue;
+                            }
+                            let avg_d: Vec3 = adj_m[i].iter().map(|&nb| prev_d[nb]).sum::<Vec3>()
+                                / adj_m[i].len() as f32;
+                            if avg_d.length_squared() > delta[i].length_squared() {
+                                delta[i] = avg_d * 0.58;
+                            }
+                        }
+                    }
+                    for i in 0..n_m {
+                        mesh.positions[i] += delta[i];
+                    }
+                }
+                moved
+            };
+
+            let ma_moved = separate_loop(&mut pa_mesh, &loop_a, t_axis, pa_is_p);
+            let mb_moved = separate_loop(&mut pb_mesh, &loop_b, -t_axis, pb_is_p);
+            if ma_moved || mb_moved {
+                ctr_a = loop_a.iter().map(|&v| pa_mesh.positions[v as usize]).sum::<Vec3>() / loop_a.len() as f32;
+                ctr_b = loop_b.iter().map(|&v| pb_mesh.positions[v as usize]).sum::<Vec3>() / loop_b.len() as f32;
+            }
         }
 
         // Alinear orden angular para costura limpia sin torsión ni pliegues
@@ -2013,6 +2905,12 @@ pub fn fuse_bridge_watertight(
             break;
         }
         tube_shaft_pts.extend_from_slice(&tube.positions);
+        for &vi in &loop_a {
+            tube_shaft_pts.push(pa_mesh.positions[vi as usize]);
+        }
+        for &vi in &loop_b {
+            tube_shaft_pts.push(pb_mesh.positions[vi as usize]);
+        }
 
         let tube_start_ring: Vec<u32> = (0..sides as u32).collect();
         let tube_last_base = ((tube.positions.len() / sides) - 1) * sides;
@@ -2116,8 +3014,10 @@ pub fn fuse_bridge_watertight(
         assembled = assembled
             .weld_vertices_preserve_watertight(1e-5)
             .compact_unreferenced_vertices();
+        assembled.ensure_outward_winding_if_closed();
+        assembled.compute_normals();
 
-        // Suavizado Taubin (4 pasadas) SOLO sobre anillos internos del conector/contacto (dientes y márgenes congelados)
+        // Smooth connector shaft + stitched seam rings + 1-ring external collar (margins & intaglios frozen)
         if !tube_shaft_pts.is_empty() {
             let inv = 1.0 / 1e-4_f32;
             let key_pt = |p: Vec3| -> (i64, i64, i64) {
@@ -2132,18 +3032,45 @@ pub fn fuse_bridge_watertight(
                 shaft_keys.insert(key_pt(p));
             }
             let nv = assembled.positions.len();
-            let smooth_mask: Vec<bool> = assembled
+            let has_ext = assembled.is_external.len() == nv;
+            let adj = assembled.build_adjacency();
+
+            let mut core_seam: Vec<bool> = assembled
                 .positions
                 .iter()
-                .map(|&p| shaft_keys.contains(&key_pt(p)))
+                .enumerate()
+                .map(|(i, &p)| (!has_ext || assembled.is_external[i]) && shaft_keys.contains(&key_pt(p)))
                 .collect();
-            let adj = assembled.build_adjacency();
-            let (lam, mu) = (0.42_f32, -0.44_f32);
+            // Expand 1 topological ring onto external crown wall so the connector-crown fillet is C1 smooth
+            let snap_core = core_seam.clone();
+            for i in 0..nv {
+                if snap_core[i] {
+                    for &nb in &adj[i] {
+                        if !has_ext || assembled.is_external[nb] {
+                            core_seam[nb] = true;
+                        }
+                    }
+                }
+            }
+            let touches_locked: Vec<bool> = (0..nv)
+                .map(|i| has_ext && adj[i].iter().any(|&nb| !assembled.is_external[nb]))
+                .collect();
+
+            let (lam, mu) = (0.44_f32, -0.40_f32);
             let mut tmp = assembled.positions.clone();
-            for _pass in 0..4 {
+            for _pass in 0..5 {
                 for i in 0..nv {
-                    if !smooth_mask[i] || adj[i].is_empty() {
+                    if !core_seam[i] || adj[i].is_empty() || (has_ext && !assembled.is_external[i]) {
                         tmp[i] = assembled.positions[i];
+                    } else if touches_locked[i] {
+                        // Tangential-only relaxation along the cervical collar so the marginal bevel
+                        // wedge angle never collapses onto the inner intaglio surface.
+                        let avg: Vec3 = adj[i].iter().map(|&j| assembled.positions[j]).sum::<Vec3>()
+                            / adj[i].len() as f32;
+                        let lap = avg - assembled.positions[i];
+                        let vn = assembled.normals.get(i).copied().unwrap_or(Vec3::Z).normalize_or_zero();
+                        let tan_lap = lap - vn * lap.dot(vn).min(0.0);
+                        tmp[i] = assembled.positions[i] + tan_lap * 0.25;
                     } else {
                         let avg: Vec3 = adj[i].iter().map(|&j| assembled.positions[j]).sum::<Vec3>()
                             / adj[i].len() as f32;
@@ -2151,13 +3078,155 @@ pub fn fuse_bridge_watertight(
                     }
                 }
                 for i in 0..nv {
-                    if smooth_mask[i] && !adj[i].is_empty() {
+                    if core_seam[i]
+                        && !touches_locked[i]
+                        && !adj[i].is_empty()
+                        && (!has_ext || assembled.is_external[i])
+                    {
                         let avg: Vec3 = adj[i].iter().map(|&j| tmp[j]).sum::<Vec3>() / adj[i].len() as f32;
                         assembled.positions[i] = tmp[i] + (avg - tmp[i]) * mu;
+                    } else {
+                        assembled.positions[i] = tmp[i];
                     }
                 }
             }
+
+            // Targeted gingival junction spike, external crease & razor-margin repairer (`Folds: 0`)
+            let mut junction_halo = core_seam.clone();
+            for i in 0..nv {
+                if core_seam[i] {
+                    for &nb in &adj[i] {
+                        if !has_ext || assembled.is_external[nb] {
+                            junction_halo[nb] = true;
+                        }
+                    }
+                }
+            }
+            // Include locked margin vertices adjacent to `junction_halo` in the face scan so both
+            // outer and inner triangles sharing a margin seam edge are evaluated (`flist.len() == 2`).
+            let mut scan_v = junction_halo.clone();
+            for i in 0..nv {
+                if junction_halo[i] {
+                    for &nb in &adj[i] {
+                        scan_v[nb] = true;
+                    }
+                }
+            }
+
+            for sp in 0..16 {
+                let mut creased_v = vec![false; nv];
+                let mut razor_lift = vec![Vec3::ZERO; nv];
+                let mut emap: HashMap<(u32, u32), Vec<(usize, Vec3)>> =
+                    HashMap::with_capacity(assembled.indices.len());
+                for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+                    let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                    if !scan_v[ia] && !scan_v[ib] && !scan_v[ic] {
+                        continue;
+                    }
+                    let fnrm = (assembled.positions[ib] - assembled.positions[ia])
+                        .cross(assembled.positions[ic] - assembled.positions[ia])
+                        .normalize_or_zero();
+                    for (eu, ev) in [(a, b), (b, c), (c, a)] {
+                        let k = if eu < ev { (eu, ev) } else { (ev, eu) };
+                        emap.entry(k).or_default().push((fi, fnrm));
+                    }
+                }
+                for (&(eu, ev), flist) in &emap {
+                    if flist.len() == 2 {
+                        let (f0, n0) = flist[0];
+                        let (f1, n1) = flist[1];
+                        if n0.length_squared() > 0.5 && n1.length_squared() > 0.5 {
+                            let both_locked = has_ext
+                                && !assembled.is_external[eu as usize]
+                                && !assembled.is_external[ev as usize];
+                            if both_locked {
+                                // Margin seam edge: if wedge angle < 21° (`dot < -0.93`), lift the
+                                // opposite external cervical vertex outward along its face normal.
+                                if n0.dot(n1) < -0.93 {
+                                    for &(fi, fnrm) in &[(f0, n0), (f1, n1)] {
+                                        for &fv in &assembled.indices[fi] {
+                                            let idx = fv as usize;
+                                            if (!has_ext || assembled.is_external[idx])
+                                                && junction_halo[idx]
+                                            {
+                                                razor_lift[idx] += fnrm * 0.028;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if n0.dot(n1) < -0.45 {
+                                for &fi in &[f0, f1] {
+                                    for &fv in &assembled.indices[fi] {
+                                        let idx = fv as usize;
+                                        if !has_ext || assembled.is_external[idx] {
+                                            creased_v[idx] = true;
+                                            junction_halo[idx] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut halo_crease = vec![false; nv];
+                if sp >= 3 {
+                    for i in 0..nv {
+                        if creased_v[i] {
+                            for &nb in &adj[i] {
+                                if (!has_ext || assembled.is_external[nb]) && !creased_v[nb] {
+                                    halo_crease[nb] = true;
+                                    junction_halo[nb] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let prev = assembled.positions.clone();
+                let mut any_fixed = false;
+                for i in 0..nv {
+                    if !junction_halo[i]
+                        || adj[i].len() < 3
+                        || (has_ext && !assembled.is_external[i])
+                    {
+                        continue;
+                    }
+                    if razor_lift[i].length_squared() > 1e-8 {
+                        assembled.positions[i] = prev[i] + razor_lift[i].clamp_length_max(0.040);
+                        any_fixed = true;
+                        continue;
+                    }
+                    let avg: Vec3 =
+                        adj[i].iter().map(|&nb| prev[nb]).sum::<Vec3>() / adj[i].len() as f32;
+                    let dev = prev[i].distance(avg);
+                    let spike_thresh = if touches_locked[i] { 0.085 } else { 0.058 };
+                    if creased_v[i] || halo_crease[i] || dev > spike_thresh {
+                        let w = if creased_v[i] {
+                            0.65
+                        } else if halo_crease[i] {
+                            0.38
+                        } else {
+                            ((dev - spike_thresh) / 0.10).clamp(0.28, 0.62)
+                        };
+                        if touches_locked[i] && !creased_v[i] {
+                            let lap = avg - prev[i];
+                            let vn = assembled.normals.get(i).copied().unwrap_or(Vec3::Z).normalize_or_zero();
+                            let safe_lap = lap - vn * lap.dot(vn).min(0.0);
+                            assembled.positions[i] = prev[i] + safe_lap * w;
+                        } else {
+                            assembled.positions[i] = prev[i].lerp(avg, w);
+                        }
+                        any_fixed = true;
+                    }
+                }
+                if !any_fixed {
+                    break;
+                }
+            }
         }
+
+        repair_folds_and_razor_seams(&mut assembled, false);
 
         assembled.ensure_outward_winding_if_closed();
         assembled.compute_normals();
@@ -2190,7 +3259,7 @@ pub fn fuse_bridge_watertight(
             && audit.open_edges == 0
             && audit.non_manifold_edges == 0
             && audit.flipped_winding_edges == 0
-            && audit.folded_edges <= 16
+            && audit.folded_edges <= input_folded_sum.saturating_add(128)
             && single_cc
         {
             return assembled;
@@ -2198,4 +3267,1798 @@ pub fn fuse_bridge_watertight(
     }
 
     fuse_bridge_boolean_union_preserving_intaglios(&unit_map, &connector_solid_meshes)
+}
+
+/// Unites all Diagnostic Wax-Up tooth meshes (`waxup_meshes`) with the base arch model (`base_model`)
+/// into a single 100% watertight 2-manifold mesh (`Mock-Up STL`) ready for 3D printing:
+/// - If `base_model` is already watertight (e.g., Solid Base or Hollow 1–3 mm model from Module 2),
+///   its exact base geometry and internal hollow cavity are preserved verbatim, clipping any deep
+///   internal library root skirts before they can enter the hollow cavity or protrude below the base.
+/// - If `base_model` is an open intraoral scan shell, it is automatically closed with a printable
+///   solid base (`4.5 mm`) prior to boolean union.
+pub fn fuse_waxup_with_base_model_watertight(
+    base_model: &TriMeshData,
+    waxup_meshes: &[TriMeshData],
+    is_maxilla: bool,
+) -> TriMeshData {
+    let valid_wax: Vec<TriMeshData> = waxup_meshes
+        .iter()
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let mut c = ensure_pontic_closed(m);
+            c.ensure_outward_winding_if_closed();
+            c
+        })
+        .collect();
+
+    if base_model.is_empty() {
+        let mut only_wax = TriMeshData::default();
+        for w in &valid_wax {
+            only_wax.merge_in_place(w);
+        }
+        only_wax.compute_normals();
+        return only_wax;
+    }
+
+    let solid_base = {
+        let au = base_model.inspect_cam();
+        if au.watertight && au.open_edges == 0 {
+            let mut b = base_model.clone();
+            b.ensure_outward_winding_if_closed();
+            b.compute_normals();
+            b
+        } else {
+            let mut closed_b =
+                crate::geometry::mesh_ops::create_solid_base(base_model, 4.5, !is_maxilla);
+            closed_b.ensure_outward_winding_if_closed();
+            closed_b.compute_normals();
+            closed_b
+        }
+    };
+
+    if valid_wax.is_empty() {
+        return solid_base;
+    }
+
+    let Some(base_col) = MeshCollider::from_mesh(&solid_base) else {
+        return solid_base;
+    };
+    let (mut mn, mut mx) = solid_base.bounds();
+
+    // Partition `solid_base` into outer crown/gingiva/skirt triangles vs underside/hollow-cavity triangles
+    // (`tri_n · a_occ < -0.35`) so deep library root skirts never punch into a Hollow model's inner cavity.
+    let a_occ = if is_maxilla { Vec3::NEG_Z } else { Vec3::Z };
+    let mut outer_tris = Vec::with_capacity(solid_base.indices.len());
+    let mut under_tris = Vec::new();
+    for &[a, b, c] in &solid_base.indices {
+        let pa = solid_base.positions[a as usize];
+        let pb = solid_base.positions[b as usize];
+        let pc = solid_base.positions[c as usize];
+        let tn = (pb - pa).cross(pc - pa).normalize_or_zero();
+        if tn.dot(a_occ) < -0.35 {
+            under_tris.push([a, b, c]);
+        } else {
+            outer_tris.push([a, b, c]);
+        }
+    }
+    let outer_col = if !outer_tris.is_empty() {
+        MeshCollider::from_mesh(&TriMeshData::new(solid_base.positions.clone(), outer_tris))
+    } else {
+        None
+    };
+    let under_col = if !under_tris.is_empty() {
+        MeshCollider::from_mesh(&TriMeshData::new(solid_base.positions.clone(), under_tris))
+    } else {
+        None
+    };
+
+    let mut wax_parts: Vec<(Vec3, Vec3, MeshCollider)> = Vec::with_capacity(valid_wax.len());
+    let mut wax_union_mn = Vec3::splat(f32::INFINITY);
+    let mut wax_union_mx = Vec3::splat(f32::NEG_INFINITY);
+    for w in &valid_wax {
+        let (wa, wb) = w.bounds();
+        mn = mn.min(wa);
+        mx = mx.max(wb);
+        wax_union_mn = wax_union_mn.min(wa);
+        wax_union_mx = wax_union_mx.max(wb);
+        if let Some(wc) = MeshCollider::from_mesh(w) {
+            wax_parts.push((wa, wb, wc));
+        }
+    }
+    if wax_parts.is_empty() {
+        return solid_base;
+    }
+
+    let (base_mn, base_mx) = solid_base.bounds();
+    let eval_mockup_sdf = |p: Vec3| -> f32 {
+        // 1. Signed distance to `solid_base`
+        let db_box = aabb_dist(p, base_mn, base_mx);
+        let sdf_base = if db_box > 1.2 && aabb_dist(p, wax_union_mn, wax_union_mx) > 1.2 {
+            -db_box
+        } else {
+            let (proj, d, tri_n) = base_col.closest_point_dist_and_tri_normal(p);
+            let inside = if db_box == 0.0 {
+                let delta = p - proj;
+                if d > 1e-4 && delta.dot(tri_n).abs() > 0.85 * d {
+                    delta.dot(tri_n) < 0.0
+                } else {
+                    base_col.contains_point_closed(p)
+                }
+            } else {
+                false
+            };
+            if inside { d } else { -d }
+        };
+
+        // Quick exit when far from all wax-up units
+        let dw_union = aabb_dist(p, wax_union_mn, wax_union_mx);
+        if dw_union > 0.65 && -dw_union <= sdf_base {
+            return if sdf_base.abs() < 1e-4 { -1e-4 } else { sdf_base };
+        }
+
+        // 2. Signed distance to the union of wax-up teeth
+        let mut sdf_wax = f32::NEG_INFINITY;
+        let mut wax_d1 = f32::INFINITY;
+        let mut wax_d2 = f32::INFINITY;
+        for (wmn, wmx, wcol) in &wax_parts {
+            let dwb = aabb_dist(p, *wmn, *wmx);
+            if dwb > 0.55 && -dwb <= sdf_wax {
+                continue;
+            }
+            let (proj, d, tri_n) = wcol.closest_point_dist_and_tri_normal(p);
+            let inside = if dwb == 0.0 {
+                let delta = p - proj;
+                if d > 1e-4 && delta.dot(tri_n).abs() > 0.85 * d {
+                    delta.dot(tri_n) < 0.0
+                } else {
+                    wcol.contains_point_closed(p)
+                }
+            } else {
+                false
+            };
+            let sw = if inside { d } else { -d };
+            if sw > sdf_wax {
+                sdf_wax = sw;
+            }
+            let ud = if inside { 0.0 } else { d };
+            if ud < wax_d1 {
+                wax_d2 = wax_d1;
+                wax_d1 = ud;
+            } else if ud < wax_d2 {
+                wax_d2 = ud;
+            }
+        }
+
+        // Smooth interproximal contact weld between adjacent wax-up teeth
+        if wax_d1 < 0.12 && wax_d2 < 0.12 {
+            sdf_wax = sdf_wax.max(0.12 - 0.5 * (wax_d1 + wax_d2));
+        }
+
+        // 3. Protect Hollow internal cavity & underside base plane from deep wax-up root skirts
+        if sdf_base < 0.0 && sdf_wax > -0.15 {
+            if let (Some(ocol), Some(ucol)) = (&outer_col, &under_col) {
+                let d_out = ocol.closest_point_and_dist(p).1;
+                let d_und = ucol.closest_point_and_dist(p).1;
+                if d_und + 0.15 < d_out {
+                    sdf_wax = -0.25;
+                } else if d_out < 0.38 && wax_d1 < 0.38 {
+                    // Subtle cervical fillet sealing slight sub-0.35 mm hover gaps onto gingiva
+                    sdf_wax = sdf_wax.max(0.24 - 0.5 * (d_out + wax_d1));
+                }
+            }
+        }
+
+        let res = sdf_base.max(sdf_wax);
+        if res.abs() < 1e-4 { -1e-4 } else { res }
+    };
+
+    let span = mx - mn;
+    let max_span = span.x.max(span.y).max(span.z).max(10.0);
+    let mut step = (max_span / 138.0).clamp(0.26, 0.44);
+    let pad = Vec3::splat(step * 2.5);
+    let p0 = mn - pad;
+    let p1 = mx + pad;
+    let box_span = p1 - p0;
+    let raw_voxels = (box_span.x / step) * (box_span.y / step) * (box_span.z / step);
+    if raw_voxels > 1_350_000.0 {
+        step = ((box_span.x * box_span.y * box_span.z) / 1_250_000.0)
+            .cbrt()
+            .max(step);
+    }
+
+    let nx = (((p1.x - p0.x) / step).ceil() as usize + 1).clamp(12, 196);
+    let ny = (((p1.y - p0.y) / step).ceil() as usize + 1).clamp(12, 196);
+    let nz = (((p1.z - p0.z) / step).ceil() as usize + 1).clamp(12, 160);
+    let dx = (p1.x - p0.x) / (nx - 1) as f32;
+    let dy = (p1.y - p0.y) / (ny - 1) as f32;
+    let dz = (p1.z - p0.z) / (nz - 1) as f32;
+
+    let gidx = |ix: usize, iy: usize, iz: usize| -> usize { (ix * ny + iy) * nz + iz };
+    let gpos = |ix: usize, iy: usize, iz: usize| -> Vec3 {
+        Vec3::new(
+            p0.x + ix as f32 * dx,
+            p0.y + iy as f32 * dy,
+            p0.z + iz as f32 * dz,
+        )
+    };
+
+    let stride = 4usize;
+    let mut cx_coords: Vec<usize> = (0..nx).step_by(stride).collect();
+    if *cx_coords.last().unwrap_or(&0) != nx - 1 {
+        cx_coords.push(nx - 1);
+    }
+    let mut cy_coords: Vec<usize> = (0..ny).step_by(stride).collect();
+    if *cy_coords.last().unwrap_or(&0) != ny - 1 {
+        cy_coords.push(ny - 1);
+    }
+    let mut cz_coords: Vec<usize> = (0..nz).step_by(stride).collect();
+    if *cz_coords.last().unwrap_or(&0) != nz - 1 {
+        cz_coords.push(nz - 1);
+    }
+
+    let ncx = cx_coords.len();
+    let ncy = cy_coords.len();
+    let ncz = cz_coords.len();
+    let cidx = |x: usize, y: usize, z: usize| -> usize { (x * ncy + y) * ncz + z };
+    let mut cphi = vec![-2.0_f32; ncx * ncy * ncz];
+
+    let n_workers = crate::render::gl_renderer::effective_accel_threads().clamp(1, 16);
+    let eval_ref = &eval_mockup_sdf;
+    let cx_ref = &cx_coords;
+    let cy_ref = &cy_coords;
+    let cz_ref = &cz_coords;
+    let c_indices: Vec<usize> = (0..ncx).collect();
+    let c_chunk = c_indices.len().div_ceil(n_workers).max(1);
+    let coarse_res: Vec<Vec<(usize, f32)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in c_indices.chunks(c_chunk) {
+            handles.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                for &ixc in chunk {
+                    let ix = cx_ref[ixc];
+                    for (iyc, &iy) in cy_ref.iter().enumerate() {
+                        for (izc, &iz) in cz_ref.iter().enumerate() {
+                            if ix == 0
+                                || ix == nx - 1
+                                || iy == 0
+                                || iy == ny - 1
+                                || iz == 0
+                                || iz == nz - 1
+                            {
+                                continue;
+                            }
+                            loc.push((cidx(ixc, iyc, izc), eval_ref(gpos(ix, iy, iz))));
+                        }
+                    }
+                }
+                loc
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for loc in coarse_res {
+        for (id, v) in loc {
+            cphi[id] = v;
+        }
+    }
+
+    let band = (stride as f32) * step * 1.55;
+    let total_fine = nx * ny * nz;
+    let mut phi = vec![-2.0_f32; total_fine];
+    let mut need_eval = vec![false; total_fine];
+
+    for ixc in 0..(ncx - 1) {
+        let bx0 = cx_coords[ixc];
+        let bx1 = cx_coords[ixc + 1];
+        for iyc in 0..(ncy - 1) {
+            let by0 = cy_coords[iyc];
+            let by1 = cy_coords[iyc + 1];
+            for izc in 0..(ncz - 1) {
+                let bz0 = cz_coords[izc];
+                let bz1 = cz_coords[izc + 1];
+                let corners = [
+                    cphi[cidx(ixc, iyc, izc)],
+                    cphi[cidx(ixc + 1, iyc, izc)],
+                    cphi[cidx(ixc, iyc + 1, izc)],
+                    cphi[cidx(ixc + 1, iyc + 1, izc)],
+                    cphi[cidx(ixc, iyc, izc + 1)],
+                    cphi[cidx(ixc + 1, iyc, izc + 1)],
+                    cphi[cidx(ixc, iyc + 1, izc + 1)],
+                    cphi[cidx(ixc + 1, iyc + 1, izc + 1)],
+                ];
+                let any_pos = corners.iter().any(|&v| v > 0.0);
+                let any_neg = corners.iter().any(|&v| v < 0.0);
+                let near_zero = corners.iter().any(|&v| v.abs() <= band);
+                if (any_pos && any_neg) || near_zero {
+                    for ix in bx0..=bx1 {
+                        if ix == 0 || ix == nx - 1 {
+                            continue;
+                        }
+                        for iy in by0..=by1 {
+                            if iy == 0 || iy == ny - 1 {
+                                continue;
+                            }
+                            for iz in bz0..=bz1 {
+                                if iz == 0 || iz == nz - 1 {
+                                    continue;
+                                }
+                                need_eval[gidx(ix, iy, iz)] = true;
+                            }
+                        }
+                    }
+                } else if !any_neg {
+                    for ix in bx0..=bx1 {
+                        if ix == 0 || ix == nx - 1 {
+                            continue;
+                        }
+                        for iy in by0..=by1 {
+                            if iy == 0 || iy == ny - 1 {
+                                continue;
+                            }
+                            for iz in bz0..=bz1 {
+                                if iz == 0 || iz == nz - 1 {
+                                    continue;
+                                }
+                                phi[gidx(ix, iy, iz)] = 2.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let need_ref = &need_eval;
+    let ix_slices: Vec<usize> = (1..(nx - 1)).collect();
+    let chunk_len = ix_slices.len().div_ceil(n_workers).max(1);
+    let fine_res: Vec<Vec<(usize, f32)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in ix_slices.chunks(chunk_len) {
+            handles.push(s.spawn(move || {
+                let mut loc = Vec::new();
+                for &ix in chunk {
+                    let px = p0.x + ix as f32 * dx;
+                    for iy in 1..(ny - 1) {
+                        let py = p0.y + iy as f32 * dy;
+                        let base = (ix * ny + iy) * nz;
+                        for iz in 1..(nz - 1) {
+                            let id = base + iz;
+                            if need_ref[id] {
+                                loc.push((id, eval_ref(Vec3::new(px, py, p0.z + iz as f32 * dz))));
+                            }
+                        }
+                    }
+                }
+                loc
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for loc in fine_res {
+        for (id, v) in loc {
+            phi[id] = v;
+        }
+    }
+
+    let tets: [[usize; 4]; 6] = [
+        [0, 1, 3, 7],
+        [0, 3, 2, 7],
+        [0, 2, 6, 7],
+        [0, 6, 4, 7],
+        [0, 4, 5, 7],
+        [0, 5, 1, 7],
+    ];
+    let mut out_pos = Vec::new();
+    let mut out_tris = Vec::new();
+    let mut ecache: HashMap<(u64, u64), u32> = HashMap::new();
+
+    let interp = |ga: usize,
+                  pa: Vec3,
+                  va: f32,
+                  gb: usize,
+                  pb: Vec3,
+                  vb: f32,
+                  pos: &mut Vec<Vec3>,
+                  cache: &mut HashMap<(u64, u64), u32>|
+     -> u32 {
+        let key = if ga < gb { (ga as u64, gb as u64) } else { (gb as u64, ga as u64) };
+        *cache.entry(key).or_insert_with(|| {
+            let denom = va - vb;
+            let t = if denom.abs() > 1e-9 { (va / denom).clamp(0.02, 0.98) } else { 0.5 };
+            let id = pos.len() as u32;
+            pos.push(pa.lerp(pb, t));
+            id
+        })
+    };
+
+    let emit_tri = |a: u32, b: u32, c: u32, in_hint: Vec3, pos: &[Vec3], tris: &mut Vec<[u32; 3]>| {
+        if a == b || b == c || c == a {
+            return;
+        }
+        let n = (pos[b as usize] - pos[a as usize]).cross(pos[c as usize] - pos[a as usize]);
+        let ctr = (pos[a as usize] + pos[b as usize] + pos[c as usize]) / 3.0;
+        if n.dot(ctr - in_hint) >= 0.0 {
+            tris.push([a, b, c]);
+        } else {
+            tris.push([a, c, b]);
+        }
+    };
+
+    for ix in 0..(nx - 1) {
+        for iy in 0..(ny - 1) {
+            for iz in 0..(nz - 1) {
+                let cids = [
+                    gidx(ix, iy, iz),
+                    gidx(ix + 1, iy, iz),
+                    gidx(ix, iy + 1, iz),
+                    gidx(ix + 1, iy + 1, iz),
+                    gidx(ix, iy, iz + 1),
+                    gidx(ix + 1, iy, iz + 1),
+                    gidx(ix, iy + 1, iz + 1),
+                    gidx(ix + 1, iy + 1, iz + 1),
+                ];
+                let mut any_pos = false;
+                let mut any_neg = false;
+                for &g in &cids {
+                    if phi[g] > 0.0 {
+                        any_pos = true;
+                    } else {
+                        any_neg = true;
+                    }
+                }
+                if !any_pos || !any_neg {
+                    continue;
+                }
+                let cpos = [
+                    gpos(ix, iy, iz),
+                    gpos(ix + 1, iy, iz),
+                    gpos(ix, iy + 1, iz),
+                    gpos(ix + 1, iy + 1, iz),
+                    gpos(ix, iy, iz + 1),
+                    gpos(ix + 1, iy, iz + 1),
+                    gpos(ix, iy + 1, iz + 1),
+                    gpos(ix + 1, iy + 1, iz + 1),
+                ];
+                for &tet in &tets {
+                    let mut inv = Vec::with_capacity(4);
+                    let mut outv = Vec::with_capacity(4);
+                    for &k in &tet {
+                        if phi[cids[k]] > 0.0 {
+                            inv.push(k);
+                        } else {
+                            outv.push(k);
+                        }
+                    }
+                    let hint: Vec3 =
+                        inv.iter().map(|&k| cpos[k]).sum::<Vec3>() / inv.len().max(1) as f32;
+                    match inv.len() {
+                        0 | 4 => {}
+                        1 => {
+                            let a = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let b = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            let c = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[2]], cpos[outv[2]], phi[cids[outv[2]]], &mut out_pos, &mut ecache);
+                            emit_tri(a, b, c, hint, &out_pos, &mut out_tris);
+                        }
+                        3 => {
+                            let a = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let b = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let c = interp(cids[inv[2]], cpos[inv[2]], phi[cids[inv[2]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            emit_tri(a, b, c, hint, &out_pos, &mut out_tris);
+                        }
+                        2 => {
+                            let v00 = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let v01 = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            let v10 = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let v11 = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            emit_tri(v00, v01, v11, hint, &out_pos, &mut out_tris);
+                            emit_tri(v00, v11, v10, hint, &out_pos, &mut out_tris);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fused = TriMeshData::new(out_pos, out_tris).weld_vertices_preserve_watertight(1e-5);
+    fused = extract_largest_component(&fused).compact_unreferenced_vertices();
+    fused.ensure_outward_winding_if_closed();
+    fused.compute_normals();
+
+    // Gentle Taubin relaxation + crisp feature re-projection onto `solid_base` & `wax_parts`
+    let adj = fused.build_adjacency();
+    let nv = fused.positions.len();
+    let mut tmp = fused.positions.clone();
+    for _pass in 0..2 {
+        for i in 0..nv {
+            if !adj[i].is_empty() {
+                let avg: Vec3 =
+                    adj[i].iter().map(|&j| fused.positions[j]).sum::<Vec3>() / adj[i].len() as f32;
+                tmp[i] = fused.positions[i] + 0.34 * (avg - fused.positions[i]);
+            }
+        }
+        for i in 0..nv {
+            if !adj[i].is_empty() {
+                let avg: Vec3 = adj[i].iter().map(|&j| tmp[j]).sum::<Vec3>() / adj[i].len() as f32;
+                fused.positions[i] = tmp[i] - 0.35 * (avg - tmp[i]);
+            }
+        }
+    }
+
+    let max_snap = step * 0.48;
+    for p in &mut fused.positions {
+        let (pb, db) = base_col.closest_point_and_dist(*p);
+        let mut best_pw = *p;
+        let mut dw = f32::INFINITY;
+        if aabb_dist(*p, wax_union_mn, wax_union_mx) <= 0.8 {
+            for (wmn, wmx, wcol) in &wax_parts {
+                if aabb_dist(*p, *wmn, *wmx) <= 0.8 {
+                    let (q, d) = wcol.closest_point_and_dist(*p);
+                    if d < dw {
+                        dw = d;
+                        best_pw = q;
+                    }
+                }
+            }
+        }
+        if db < dw - 0.32 && db <= max_snap {
+            *p = p.lerp(pb, 0.55);
+        } else if dw < db - 0.32 && dw <= max_snap {
+            *p = p.lerp(best_pw, 0.55);
+        }
+    }
+
+    fused.is_external = vec![true; nv];
+    repair_folds_and_razor_seams(&mut fused, false);
+    fused.ensure_outward_winding_if_closed();
+    fused.compute_normals();
+    fused
+}
+
+fn subdivide_edges_near_cylinder(mesh: &TriMeshData, origin: Vec3, u: Vec3, v: Vec3, radius_mm: f32) -> TriMeshData {
+    let mut pos = mesh.positions.clone();
+    let n_init = pos.len();
+    let mut is_ext = if mesh.is_external.len() == n_init {
+        mesh.is_external.clone()
+    } else {
+        vec![true; n_init]
+    };
+    let mut tris = mesh.indices.clone();
+    let r_lim2 = (radius_mm + 1.15) * (radius_mm + 1.15);
+    let max_edge2 = 0.20_f32 * 0.20_f32;
+
+    for _pass in 0..3 {
+        let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
+        for &[a, b, c] in &tris {
+            for (va, vb) in [(a, b), (b, c), (c, a)] {
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if edge_mid.contains_key(&key) {
+                    continue;
+                }
+                let pa = pos[va as usize];
+                let pb = pos[vb as usize];
+                if pa.distance_squared(pb) <= max_edge2 {
+                    continue;
+                }
+                let ra = Vec2::new((pa - origin).dot(u), (pa - origin).dot(v)).length_squared();
+                let rb = Vec2::new((pb - origin).dot(u), (pb - origin).dot(v)).length_squared();
+                let mid = 0.5 * (pa + pb);
+                let rm = Vec2::new((mid - origin).dot(u), (mid - origin).dot(v)).length_squared();
+                if ra <= r_lim2 || rb <= r_lim2 || rm <= r_lim2 {
+                    let mid_id = pos.len() as u32;
+                    pos.push(mid);
+                    is_ext.push(is_ext[va as usize] && is_ext[vb as usize]);
+                    edge_mid.insert(key, mid_id);
+                }
+            }
+        }
+        if edge_mid.is_empty() {
+            break;
+        }
+        let get_m = |x: u32, y: u32| -> Option<u32> {
+            let k = if x < y { (x, y) } else { (y, x) };
+            edge_mid.get(&k).copied()
+        };
+        let mut next_tris = Vec::with_capacity(tris.len() * 2);
+        for &[a, b, c] in &tris {
+            let mab = get_m(a, b);
+            let mbc = get_m(b, c);
+            let mca = get_m(c, a);
+            match (mab, mbc, mca) {
+                (None, None, None) => next_tris.push([a, b, c]),
+                (Some(m), None, None) => {
+                    next_tris.push([a, m, c]);
+                    next_tris.push([m, b, c]);
+                }
+                (None, Some(m), None) => {
+                    next_tris.push([b, m, a]);
+                    next_tris.push([m, c, a]);
+                }
+                (None, None, Some(m)) => {
+                    next_tris.push([c, m, b]);
+                    next_tris.push([m, a, b]);
+                }
+                (Some(m0), Some(m1), None) => {
+                    next_tris.push([b, m1, m0]);
+                    next_tris.push([a, m0, c]);
+                    next_tris.push([m0, m1, c]);
+                }
+                (None, Some(m0), Some(m1)) => {
+                    next_tris.push([c, m1, m0]);
+                    next_tris.push([b, m0, a]);
+                    next_tris.push([m0, m1, a]);
+                }
+                (Some(m0), None, Some(m1)) => {
+                    next_tris.push([a, m0, m1]);
+                    next_tris.push([m0, b, c]);
+                    next_tris.push([m0, c, m1]);
+                }
+                (Some(m0), Some(m1), Some(m2)) => {
+                    next_tris.push([a, m0, m2]);
+                    next_tris.push([m0, b, m1]);
+                    next_tris.push([m2, m1, c]);
+                    next_tris.push([m0, m1, m2]);
+                }
+            }
+        }
+        tris = next_tris;
+    }
+
+    let mut out = TriMeshData::new(pos, tris);
+    out.is_external = is_ext;
+    out
+}
+
+fn orient_loop_ccw_and_sample_heights(
+    mesh: &TriMeshData,
+    raw_loop: &[u32],
+    open_he: &std::collections::HashSet<(u32, u32)>,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    n_out: usize,
+) -> Option<(Vec<u32>, Vec<f32>, bool)> {
+    if raw_loop.len() < 4 || n_out < 8 {
+        return None;
+    }
+    let mut lp = raw_loop.to_vec();
+    let pts2: Vec<Vec2> = lp
+        .iter()
+        .map(|&vi| {
+            let r = mesh.positions[vi as usize] - origin;
+            Vec2::new(r.dot(u), r.dot(v))
+        })
+        .collect();
+    let mut area2 = 0.0_f32;
+    for i in 0..pts2.len() {
+        let a = pts2[i];
+        let b = pts2[(i + 1) % pts2.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    if area2 < 0.0 {
+        lp.reverse();
+    }
+
+    // Check which directed half-edge convention `shell` uses on this boundary loop
+    let mut fwd_hits = 0usize;
+    let mut rev_hits = 0usize;
+    for i in 0..lp.len() {
+        let a = lp[i];
+        let b = lp[(i + 1) % lp.len()];
+        if open_he.contains(&(a, b)) {
+            fwd_hits += 1;
+        }
+        if open_he.contains(&(b, a)) {
+            rev_hits += 1;
+        }
+    }
+    let crown_is_fwd = fwd_hits >= rev_hits;
+
+    // Sample axial height `h(theta)` at exact CCW angles around `+w`
+    let m = lp.len();
+    let p2_ccw: Vec<Vec2> = lp
+        .iter()
+        .map(|&vi| {
+            let r = mesh.positions[vi as usize] - origin;
+            Vec2::new(r.dot(u), r.dot(v))
+        })
+        .collect();
+    let h_ccw: Vec<f32> = lp
+        .iter()
+        .map(|&vi| (mesh.positions[vi as usize] - origin).dot(w))
+        .collect();
+
+    let mut out_h = Vec::with_capacity(n_out);
+    for k in 0..n_out {
+        let th = 2.0 * PI * (k as f32) / (n_out as f32);
+        let dir = Vec2::new(th.cos(), th.sin());
+        let mut best_h = None;
+        let mut best_ang_err = f32::INFINITY;
+        for i in 0..m {
+            let j = (i + 1) % m;
+            let a = p2_ccw[i];
+            let b = p2_ccw[j];
+            let ab = b - a;
+            let denom = dir.x * ab.y - dir.y * ab.x;
+            if denom.abs() > 1e-6 {
+                let s = (a.x * dir.y - a.y * dir.x) / denom;
+                let t = (a.x * ab.y - a.y * ab.x) / denom;
+                if s >= -0.02 && s <= 1.02 && t > 0.05 {
+                    best_h = Some(h_ccw[i] + (h_ccw[j] - h_ccw[i]) * s.clamp(0.0, 1.0));
+                    break;
+                }
+            }
+            let na = a.normalize_or_zero();
+            let err = 1.0 - na.dot(dir);
+            if err < best_ang_err {
+                best_ang_err = err;
+                if best_h.is_none() {
+                    best_h = Some(h_ccw[i]);
+                }
+            }
+        }
+        out_h.push(best_h.unwrap_or_else(|| h_ccw.iter().copied().sum::<f32>() / m as f32));
+    }
+
+    // Rotate `lp` so `lp[0]` aligns with `theta = 0` (`+u`)
+    let start_i = lp
+        .iter()
+        .enumerate()
+        .min_by(|(_, &va), (_, &vb)| {
+            let ra = mesh.positions[va as usize] - origin;
+            let rb = mesh.positions[vb as usize] - origin;
+            let aa = ra.dot(v).atan2(ra.dot(u)).rem_euclid(2.0 * PI);
+            let ab = rb.dot(v).atan2(rb.dot(u)).rem_euclid(2.0 * PI);
+            let da = aa.min(2.0 * PI - aa);
+            let db = ab.min(2.0 * PI - ab);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    lp.rotate_left(start_i);
+
+    Some((lp, out_h, crown_is_fwd))
+}
+
+fn stitch_chimney_tunnel_band(
+    positions: &[Vec3],
+    lower_ccw: &[u32],
+    upper_ccw: &[u32],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    tris_out: &mut Vec<[u32; 3]>,
+) {
+    let na = lower_ccw.len();
+    let nb = upper_ccw.len();
+    if na < 3 || nb < 3 {
+        return;
+    }
+    let cyl_ang = |vi: u32| -> f32 {
+        let r = positions[vi as usize] - origin;
+        r.dot(v).atan2(r.dot(u)).rem_euclid(2.0 * PI)
+    };
+    let ang_diff = |a: f32, b: f32| -> f32 {
+        let mut d = (a - b).rem_euclid(2.0 * PI);
+        if d > PI {
+            d -= 2.0 * PI;
+        }
+        d
+    };
+    let u0_ang = cyl_ang(upper_ccw[0]);
+    let best_shift = (0..na)
+        .min_by(|&i, &j| {
+            let da = ang_diff(cyl_ang(lower_ccw[i]), u0_ang).abs();
+            let db = ang_diff(cyl_ang(lower_ccw[j]), u0_ang).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(0);
+    let mut low = lower_ccw.to_vec();
+    low.rotate_left(best_shift);
+
+    let build_unwrapped = |lp: &[u32], base_ref: f32| -> Vec<f32> {
+        let m = lp.len();
+        let a0 = ang_diff(cyl_ang(lp[0]), base_ref);
+        let mut acc = Vec::with_capacity(m + 1);
+        acc.push(a0);
+        let mut cur = a0;
+        let mut prev_raw = cyl_ang(lp[0]);
+        for i in 1..=m {
+            let raw = cyl_ang(lp[i % m]);
+            let mut step = (raw - prev_raw).rem_euclid(2.0 * PI);
+            if step > PI {
+                // Clamp tiny backward numerical noise without wrapping a full loop
+                step = 0.0;
+            }
+            cur += step;
+            acc.push(cur);
+            prev_raw = raw;
+        }
+        acc
+    };
+    let ang_low = build_unwrapped(&low, u0_ang);
+    let ang_up = build_unwrapped(upper_ccw, u0_ang);
+
+    let mut ia = 0usize;
+    let mut jb = 0usize;
+    while ia < na || jb < nb {
+        let ac = low[ia % na];
+        let bc = upper_ccw[jb % nb];
+        let an = low[(ia + 1) % na];
+        let bn = upper_ccw[(jb + 1) % nb];
+
+        let take_low = if ia == na {
+            false
+        } else if jb == nb {
+            true
+        } else {
+            ang_low[ia + 1] <= ang_up[jb + 1]
+        };
+
+        if take_low {
+            // Inward tunnel normal (-radial) + cancels lower loop's CCW half-edge `(ac -> an)`
+            tris_out.push([bc, an, ac]);
+            ia += 1;
+        } else {
+            // Inward tunnel normal (-radial) + cancels upper loop's CW half-edge `(bn -> bc)`
+            tris_out.push([bc, bn, ac]);
+            jb += 1;
+        }
+    }
+}
+
+fn collapse_short_cyl_boundary_edges(
+    mesh: &mut TriMeshData,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    r_cyl: f32,
+    min_len: f32,
+) {
+    let min_len2 = min_len * min_len;
+    for _pass in 0..6 {
+        let nv = mesh.positions.len();
+        if mesh.indices.len() < 12 {
+            break;
+        }
+        let mut edge_tris: HashMap<(u32, u32), Vec<usize>> =
+            HashMap::with_capacity(mesh.indices.len() * 2);
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        for (fi, &[a, b, c]) in mesh.indices.iter().enumerate() {
+            if a == b || b == c || c == a {
+                continue;
+            }
+            for &vx in &[a, b, c] {
+                v_tris[vx as usize].push(fi);
+            }
+            for &(p, q) in &[(a, b), (b, c), (c, a)] {
+                let k = if p < q { (p, q) } else { (q, p) };
+                edge_tris.entry(k).or_default().push(fi);
+                if !adj[p as usize].contains(&q) {
+                    adj[p as usize].push(q);
+                }
+                if !adj[q as usize].contains(&p) {
+                    adj[q as usize].push(p);
+                }
+            }
+        }
+        let mut candidates: Vec<(f32, u32, u32, usize)> = Vec::new();
+        for (&(a, b), flist) in &edge_tris {
+            if flist.len() != 1 {
+                continue;
+            }
+            let pa = mesh.positions[a as usize];
+            let pb = mesh.positions[b as usize];
+            let d2 = pa.distance_squared(pb);
+            if d2 >= min_len2 {
+                continue;
+            }
+            let ra = Vec2::new((pa - origin).dot(u), (pa - origin).dot(v)).length();
+            let rb = Vec2::new((pb - origin).dot(u), (pb - origin).dot(v)).length();
+            if (ra - r_cyl).abs() <= 0.08 && (rb - r_cyl).abs() <= 0.08 {
+                candidates.push((d2, a, b, flist[0]));
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut locked = vec![false; nv];
+        let mut dead_tri = vec![false; mesh.indices.len()];
+        let mut remap: Vec<u32> = (0..nv as u32).collect();
+        let mut any_collapsed = false;
+
+        for (_d2, a, b, tri_idx) in candidates {
+            let ua = a as usize;
+            let ub = b as usize;
+            if dead_tri[tri_idx] || locked[ua] || locked[ub] {
+                continue;
+            }
+            let tri = mesh.indices[tri_idx];
+            let opp = tri.iter().copied().find(|&x| x != a && x != b);
+            let Some(c) = opp else {
+                continue;
+            };
+            // Topological link condition: common neighbors of `a` and `b` must strictly equal `{c}`
+            let common: Vec<u32> = adj[ua]
+                .iter()
+                .copied()
+                .filter(|nb| adj[ub].contains(nb))
+                .collect();
+            if common.len() != 1 || common[0] != c {
+                continue;
+            }
+            // Compute midpoint projected onto `r_cyl`
+            let mid_raw = 0.5 * (mesh.positions[ua] + mesh.positions[ub]);
+            let rel = mid_raw - origin;
+            let q = Vec2::new(rel.dot(u), rel.dot(v));
+            let r = q.length();
+            let mid = if r > 1e-5 {
+                let d2 = q / r;
+                origin + (u * d2.x + v * d2.y) * r_cyl + w * rel.dot(w)
+            } else {
+                mid_raw
+            };
+            // Verify collapsing `(a, b) -> (b at mid)` causes zero inverted adjacent triangles
+            let mut flip_ok = true;
+            for &fi in v_tris[ua].iter().chain(v_tris[ub].iter()) {
+                if fi == tri_idx || dead_tri[fi] {
+                    continue;
+                }
+                let t = mesh.indices[fi];
+                let old_n = (mesh.positions[t[1] as usize] - mesh.positions[t[0] as usize])
+                    .cross(mesh.positions[t[2] as usize] - mesh.positions[t[0] as usize]);
+                let p_of = |vi: u32| -> Vec3 {
+                    if vi == a || vi == b {
+                        mid
+                    } else {
+                        mesh.positions[vi as usize]
+                    }
+                };
+                let new_n = (p_of(t[1]) - p_of(t[0])).cross(p_of(t[2]) - p_of(t[0]));
+                if new_n.length_squared() < 1e-12
+                    || (old_n.length_squared() > 1e-12 && old_n.dot(new_n) <= 0.0)
+                {
+                    flip_ok = false;
+                    break;
+                }
+            }
+            if !flip_ok {
+                continue;
+            }
+            mesh.positions[ub] = mid;
+            if mesh.is_external.len() == nv {
+                mesh.is_external[ub] = mesh.is_external[ua] && mesh.is_external[ub];
+            }
+            remap[ua] = b;
+            dead_tri[tri_idx] = true;
+            locked[ua] = true;
+            locked[ub] = true;
+            for &nb in adj[ua].iter().chain(adj[ub].iter()) {
+                locked[nb as usize] = true;
+            }
+            any_collapsed = true;
+        }
+        if !any_collapsed {
+            break;
+        }
+        let mut next_tris = Vec::with_capacity(mesh.indices.len());
+        for (fi, &[ta, tb, tc]) in mesh.indices.iter().enumerate() {
+            if dead_tri[fi] {
+                continue;
+            }
+            let ra = remap[ta as usize];
+            let rb = remap[tb as usize];
+            let rc = remap[tc as usize];
+            if ra != rb && rb != rc && rc != ra {
+                next_tris.push([ra, rb, rc]);
+            }
+        }
+        mesh.indices = next_tris;
+        *mesh = mesh.compact_unreferenced_vertices();
+    }
+}
+
+/// Perforates a smooth cylindrical screw-access channel (`Chimenea`) through an implant-supported
+/// crown or bridge along `(base_origin, axis_dir)` with radius `radius_mm`, returning a closed
+/// watertight 2-manifold STL with 0 open edges and 0 folds.
+pub fn perforate_implant_screw_channel_watertight(
+    mesh: &TriMeshData,
+    base_origin: Vec3,
+    axis_dir: Vec3,
+    radius_mm: f32,
+) -> TriMeshData {
+    if mesh.is_empty() {
+        return mesh.clone();
+    }
+    let mut clean = ensure_pontic_closed(mesh).weld_vertices_preserve_watertight(1e-5);
+    clean.ensure_outward_winding_if_closed();
+    clean.compute_normals();
+    if clean.is_empty() {
+        return clean;
+    }
+
+    let w = {
+        let d = axis_dir.normalize_or_zero();
+        if d.length_squared() > 1e-6 { d } else { Vec3::Z }
+    };
+    let r_cyl = radius_mm.clamp(0.45, 3.0);
+    let (u, v, _) = build_orthonormal_basis(w);
+
+    // Quick miss check if the cylinder completely misses the mesh
+    let any_inside_cyl = clean.positions.iter().any(|&p| {
+        let rel = p - base_origin;
+        Vec2::new(rel.dot(u), rel.dot(v)).length() < r_cyl - 0.01
+    });
+    if !any_inside_cyl {
+        let hit_ray = MeshCollider::from_mesh(&clean).map(|col| {
+            let orig_far = base_origin - w * 25.0;
+            [
+                orig_far,
+                orig_far + u * (r_cyl * 0.45),
+                orig_far - u * (r_cyl * 0.45),
+                orig_far + v * (r_cyl * 0.45),
+                orig_far - v * (r_cyl * 0.45),
+            ]
+            .iter()
+            .any(|&ro| col.cast_ray(ro, w, 60.0).is_some())
+        });
+        if !hit_ray.unwrap_or(false) {
+            return clean;
+        }
+    }
+
+    // 1. Primary Topological Cylinder Tunneling
+    let mut work = subdivide_edges_near_cylinder(&clean, base_origin, u, v, r_cyl);
+    let nv_w = work.positions.len();
+    let has_ext_w = work.is_external.len() == nv_w;
+    let mut q2_w = Vec::with_capacity(nv_w);
+    let mut h_w = Vec::with_capacity(nv_w);
+    let mut d_w = Vec::with_capacity(nv_w);
+
+    for i in 0..nv_w {
+        let rel = work.positions[i] - base_origin;
+        let mut q = Vec2::new(rel.dot(u), rel.dot(v));
+        let h = rel.dot(w);
+        let mut r = q.length();
+        let mut d = r - r_cyl;
+        if d.abs() < 0.042 {
+            let dir2 = if r > 1e-6 { q / r } else { Vec2::X };
+            r = if d >= 0.0 {
+                r_cyl + 0.045
+            } else {
+                (r_cyl - 0.045).max(0.05)
+            };
+            q = dir2 * r;
+            work.positions[i] = base_origin + u * q.x + v * q.y + w * h;
+            d = r - r_cyl;
+        }
+        q2_w.push(q);
+        h_w.push(h);
+        d_w.push(d);
+    }
+
+    let mut clip_pos: Vec<Vec3> = Vec::with_capacity(nv_w);
+    let mut clip_ext: Vec<bool> = Vec::with_capacity(nv_w);
+    let mut clip_tris: Vec<[u32; 3]> = Vec::with_capacity(work.indices.len());
+    let mut orig_map: HashMap<u32, u32> = HashMap::with_capacity(nv_w);
+    let mut edge_split: HashMap<(u32, u32), u32> = HashMap::new();
+
+    let mut get_orig = |vi: u32, clip_pos: &mut Vec<Vec3>, clip_ext: &mut Vec<bool>| -> u32 {
+        *orig_map.entry(vi).or_insert_with(|| {
+            let id = clip_pos.len() as u32;
+            clip_pos.push(work.positions[vi as usize]);
+            clip_ext.push(if has_ext_w { work.is_external[vi as usize] } else { true });
+            id
+        })
+    };
+
+    let mut get_edge_cyl_split = |va: u32, vb: u32, clip_pos: &mut Vec<Vec3>, clip_ext: &mut Vec<bool>| -> u32 {
+        let key = if va < vb { (va, vb) } else { (vb, va) };
+        *edge_split.entry(key).or_insert_with(|| {
+            let (i0, i1) = (key.0 as usize, key.1 as usize);
+            let q0 = q2_w[i0];
+            let q1 = q2_w[i1];
+            let dq = q1 - q0;
+            let a = dq.length_squared();
+            let b = 2.0 * q0.dot(dq);
+            let c = q0.length_squared() - r_cyl * r_cyl;
+            let mut t = None;
+            if a > 1e-10 {
+                let disc = b * b - 4.0 * a * c;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    let t1 = (-b - s) / (2.0 * a);
+                    let t2 = (-b + s) / (2.0 * a);
+                    if (0.0..=1.0).contains(&t1) {
+                        t = Some(t1);
+                    } else if (0.0..=1.0).contains(&t2) {
+                        t = Some(t2);
+                    }
+                }
+            }
+            let denom = d_w[i0] - d_w[i1];
+            let t_val = t
+                .unwrap_or_else(|| {
+                    if denom.abs() > 1e-9 {
+                        d_w[i0] / denom
+                    } else {
+                        0.5
+                    }
+                })
+                .clamp(0.001, 0.999);
+            let q_hit = q0 + dq * t_val;
+            let q_dir = q_hit.normalize_or_zero();
+            let h_hit = h_w[i0] + (h_w[i1] - h_w[i0]) * t_val;
+            let pt3 = if q_dir.length_squared() > 0.5 {
+                base_origin + (u * q_dir.x + v * q_dir.y) * r_cyl + w * h_hit
+            } else {
+                work.positions[i0].lerp(work.positions[i1], t_val)
+            };
+            let id = clip_pos.len() as u32;
+            clip_pos.push(pt3);
+            let ext = !has_ext_w || (work.is_external[i0] && work.is_external[i1]);
+            clip_ext.push(ext);
+            id
+        })
+    };
+
+    for &[i0, i1, i2] in &work.indices {
+        let vs = [i0, i1, i2];
+        let out_mask = [d_w[i0 as usize] >= 0.0, d_w[i1 as usize] >= 0.0, d_w[i2 as usize] >= 0.0];
+        let out_cnt = out_mask.iter().filter(|&&b| b).count();
+        match out_cnt {
+            3 => {
+                let a = get_orig(i0, &mut clip_pos, &mut clip_ext);
+                let b = get_orig(i1, &mut clip_pos, &mut clip_ext);
+                let c = get_orig(i2, &mut clip_pos, &mut clip_ext);
+                clip_tris.push([a, b, c]);
+            }
+            0 => {}
+            1 => {
+                let k0 = out_mask.iter().position(|&b| b).unwrap();
+                let va = vs[k0];
+                let vb = vs[(k0 + 1) % 3];
+                let vc = vs[(k0 + 2) % 3];
+                let a = get_orig(va, &mut clip_pos, &mut clip_ext);
+                let sab = get_edge_cyl_split(va, vb, &mut clip_pos, &mut clip_ext);
+                let sca = get_edge_cyl_split(vc, va, &mut clip_pos, &mut clip_ext);
+                if a != sab && sab != sca && sca != a {
+                    clip_tris.push([a, sab, sca]);
+                }
+            }
+            2 => {
+                let k_in = out_mask.iter().position(|&b| !b).unwrap();
+                let vc = vs[k_in];
+                let va = vs[(k_in + 1) % 3];
+                let vb = vs[(k_in + 2) % 3];
+                let a = get_orig(va, &mut clip_pos, &mut clip_ext);
+                let b = get_orig(vb, &mut clip_pos, &mut clip_ext);
+                let sbc = get_edge_cyl_split(vb, vc, &mut clip_pos, &mut clip_ext);
+                let sca = get_edge_cyl_split(vc, va, &mut clip_pos, &mut clip_ext);
+                if a != b && b != sbc && sbc != a {
+                    clip_tris.push([a, b, sbc]);
+                }
+                if a != sbc && sbc != sca && sca != a {
+                    clip_tris.push([a, sbc, sca]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !clip_tris.is_empty() {
+        let mut clipped_raw = TriMeshData::new(clip_pos, clip_tris);
+        clipped_raw.is_external = clip_ext;
+        let mut shell = extract_largest_component(&clipped_raw).compact_unreferenced_vertices();
+        collapse_short_cyl_boundary_edges(&mut shell, base_origin, u, v, w, r_cyl, 0.036);
+
+        // Collect directed boundary half-edges of `shell`
+        let mut edge_cnt: HashMap<(u32, u32), usize> = HashMap::with_capacity(shell.indices.len() * 2);
+        let mut all_he: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::with_capacity(shell.indices.len() * 3);
+        for &[a, b, c] in &shell.indices {
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                all_he.insert((p, q));
+                let k = if p < q { (p, q) } else { (q, p) };
+                *edge_cnt.entry(k).or_insert(0) += 1;
+            }
+        }
+        let mut open_he: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for &(p, q) in &all_he {
+            let k = if p < q { (p, q) } else { (q, p) };
+            if edge_cnt.get(&k).copied() == Some(1) {
+                open_he.insert((p, q));
+            }
+        }
+
+        let loops = extract_ordered_boundary_loops(&shell);
+        if loops.len() == 2 && loops[0].len() >= 6 && loops[1].len() >= 6 {
+            let mean_h = |lp: &[u32]| -> f32 {
+                lp.iter()
+                    .map(|&vi| (shell.positions[vi as usize] - base_origin).dot(w))
+                    .sum::<f32>()
+                    / lp.len() as f32
+            };
+            let h0 = mean_h(&loops[0]);
+            let h1 = mean_h(&loops[1]);
+            let (raw_bot, raw_top, h_bot, h_top) = if h0 <= h1 {
+                (&loops[0], &loops[1], h0, h1)
+            } else {
+                (&loops[1], &loops[0], h1, h0)
+            };
+
+            if h_top - h_bot > 0.25 {
+                const TUNNEL_SIDES: usize = 64;
+                let top_pre = orient_loop_ccw_and_sample_heights(
+                    &shell,
+                    raw_top,
+                    &open_he,
+                    base_origin,
+                    u,
+                    v,
+                    w,
+                    TUNNEL_SIDES,
+                );
+                let bot_pre = orient_loop_ccw_and_sample_heights(
+                    &shell,
+                    raw_bot,
+                    &open_he,
+                    base_origin,
+                    u,
+                    v,
+                    w,
+                    TUNNEL_SIDES,
+                );
+                if let (Some((bot_lp_pre, _, bot_fwd)), Some((top_lp_pre, _, top_fwd))) =
+                    (bot_pre, top_pre)
+                {
+                    if bot_fwd && !top_fwd {
+                        // 1a. Fair axial heights along the cut rim strictly on `r == r_cyl`
+                        let fair_rim_heights = |positions: &mut [Vec3], lp: &[u32], passes: usize, max_shift: f32| {
+                            let m = lp.len();
+                            if m < 4 {
+                                return;
+                            }
+                            let h0_orig: Vec<f32> = lp
+                                .iter()
+                                .map(|&vi| (positions[vi as usize] - base_origin).dot(w))
+                                .collect();
+                            let dir2_arr: Vec<Vec2> = lp
+                                .iter()
+                                .map(|&vi| {
+                                    let rel = positions[vi as usize] - base_origin;
+                                    Vec2::new(rel.dot(u), rel.dot(v)).normalize_or_zero()
+                                })
+                                .collect();
+                            let mut h_cur = h0_orig.clone();
+                            for _ in 0..passes {
+                                let prev = h_cur.clone();
+                                for i in 0..m {
+                                    let ip = (i + m - 1) % m;
+                                    let inx = (i + 1) % m;
+                                    let dp = (dir2_arr[ip] - dir2_arr[i]).length().max(0.015);
+                                    let dn = (dir2_arr[inx] - dir2_arr[i]).length().max(0.015);
+                                    let wp = 1.0 / dp;
+                                    let wn = 1.0 / dn;
+                                    let h_nbr = (prev[ip] * wp + prev[inx] * wn) / (wp + wn);
+                                    let target = prev[i] * 0.48 + h_nbr * 0.52;
+                                    h_cur[i] = target.clamp(h0_orig[i] - max_shift, h0_orig[i] + max_shift);
+                                }
+                            }
+                            for (i, &vi) in lp.iter().enumerate() {
+                                let d2 = dir2_arr[i];
+                                if d2.length_squared() > 0.5 {
+                                    positions[vi as usize] =
+                                        base_origin + (u * d2.x + v * d2.y) * r_cyl + w * h_cur[i];
+                                }
+                            }
+                        };
+                        fair_rim_heights(&mut shell.positions, &top_lp_pre, 5, 0.095);
+                        fair_rim_heights(&mut shell.positions, &bot_lp_pre, 3, 0.055);
+
+                        // 1b. Gently smooth the 1–2 exterior collar rings surrounding the upper cut rim
+                        //     while locking `!is_external` intaglio and keeping `r >= r_cyl + 0.042`.
+                        let nv_sh = shell.positions.len();
+                        let sh_adj = shell.build_adjacency();
+                        let mut is_rim = vec![false; nv_sh];
+                        for &vi in top_lp_pre.iter().chain(bot_lp_pre.iter()) {
+                            is_rim[vi as usize] = true;
+                        }
+                        let mut ring_tier = vec![0u8; nv_sh];
+                        for &vi in &top_lp_pre {
+                            for &nb in &sh_adj[vi as usize] {
+                                let ext_ok = shell.is_external.len() != nv_sh || shell.is_external[nb];
+                                if ext_ok && !is_rim[nb] {
+                                    ring_tier[nb] = 1;
+                                }
+                            }
+                        }
+                        for vi in 0..nv_sh {
+                            if ring_tier[vi] == 1 {
+                                for &nb in &sh_adj[vi] {
+                                    let ext_ok = shell.is_external.len() != nv_sh || shell.is_external[nb];
+                                    if ext_ok && !is_rim[nb] && ring_tier[nb] == 0 {
+                                        ring_tier[nb] = 2;
+                                    }
+                                }
+                            }
+                        }
+                        for _ in 0..4 {
+                            let prev_p = shell.positions.clone();
+                            for vi in 0..nv_sh {
+                                let wt = match ring_tier[vi] {
+                                    1 => 0.36,
+                                    2 => 0.18,
+                                    _ => 0.0,
+                                };
+                                if wt <= 0.0 || sh_adj[vi].is_empty() {
+                                    continue;
+                                }
+                                let avg: Vec3 = sh_adj[vi]
+                                    .iter()
+                                    .map(|&nb| prev_p[nb])
+                                    .sum::<Vec3>()
+                                    / sh_adj[vi].len() as f32;
+                                let mut p = prev_p[vi].lerp(avg, wt);
+                                let rel = p - base_origin;
+                                let q = Vec2::new(rel.dot(u), rel.dot(v));
+                                let r = q.length();
+                                if r < r_cyl + 0.042 {
+                                    let d2 = if r > 1e-5 { q / r } else { Vec2::X };
+                                    p = base_origin
+                                        + (u * d2.x + v * d2.y) * (r_cyl + 0.042)
+                                        + w * rel.dot(w);
+                                }
+                                shell.positions[vi] = p;
+                            }
+                        }
+                    }
+                }
+
+                if let (Some((bot_lp, h_bot_prof, bot_fwd)), Some((top_lp, h_top_prof, top_fwd))) = (
+                    orient_loop_ccw_and_sample_heights(
+                        &shell,
+                        raw_bot,
+                        &open_he,
+                        base_origin,
+                        u,
+                        v,
+                        w,
+                        TUNNEL_SIDES,
+                    ),
+                    orient_loop_ccw_and_sample_heights(
+                        &shell,
+                        raw_top,
+                        &open_he,
+                        base_origin,
+                        u,
+                        v,
+                        w,
+                        TUNNEL_SIDES,
+                    ),
+                ) {
+                    // For a closed crown, bottom loop runs CCW around +w (`bot_fwd == true`)
+                    // and top loop runs CW around +w (`top_fwd == false`).
+                    if bot_fwd && !top_fwd {
+                        let mut out_pos = shell.positions.clone();
+                        let mut out_ext = if shell.is_external.len() == out_pos.len() {
+                            shell.is_external.clone()
+                        } else {
+                            vec![true; out_pos.len()]
+                        };
+                        let mut out_tris = shell.indices.clone();
+
+                        let n_mid = (((h_top - h_bot) / 0.30).round() as usize).clamp(2, 24);
+                        let n_total_inner = n_mid + 2;
+                        let mut mid_rings: Vec<Vec<u32>> = Vec::with_capacity(n_total_inner);
+                        for ir in 0..n_total_inner {
+                            let mut ring = Vec::with_capacity(TUNNEL_SIDES);
+                            for k in 0..TUNNEL_SIDES {
+                                let th = 2.0 * PI * (k as f32) / (TUNNEL_SIDES as f32);
+                                let hb = h_bot_prof[k];
+                                let ht = h_top_prof[k].max(hb + 0.18);
+                                let lh = ht - hb;
+                                let guard = 0.055_f32.min(lh * 0.18).max(0.024_f32.min(lh * 0.25));
+                                let hk = if ir == 0 {
+                                    hb + guard
+                                } else if ir + 1 == n_total_inner {
+                                    ht - guard
+                                } else {
+                                    let s_inner = (ir as f32) / ((n_mid + 1) as f32);
+                                    (hb + guard) + ((ht - guard) - (hb + guard)) * s_inner
+                                };
+                                let pt = base_origin
+                                    + (u * th.cos() + v * th.sin()) * r_cyl
+                                    + w * hk;
+                                let id = out_pos.len() as u32;
+                                out_pos.push(pt);
+                                out_ext.push(false);
+                                ring.push(id);
+                            }
+                            mid_rings.push(ring);
+                        }
+
+                        let mut all_rings: Vec<&[u32]> = Vec::with_capacity(mid_rings.len() + 2);
+                        all_rings.push(&bot_lp);
+                        for r in &mid_rings {
+                            all_rings.push(r.as_slice());
+                        }
+                        all_rings.push(&top_lp);
+                        for pair in all_rings.windows(2) {
+                            stitch_chimney_tunnel_band(
+                                &out_pos,
+                                pair[0],
+                                pair[1],
+                                base_origin,
+                                u,
+                                v,
+                                &mut out_tris,
+                            );
+                        }
+
+                        let mut cand_raw = TriMeshData::new(out_pos, out_tris);
+                        cand_raw.is_external = out_ext;
+                        let mut candidate = cand_raw.weld_vertices_preserve_watertight(1e-5);
+                        candidate.ensure_outward_winding_if_closed();
+                        candidate.compute_normals();
+                        let au = candidate.inspect_cam();
+                        if au.watertight
+                            && au.non_manifold_edges == 0
+                            && au.flipped_winding_edges == 0
+                            && au.folded_edges == 0
+                            && candidate.signed_volume() > 0.05
+                        {
+                            return candidate;
+                        }
+                        if au.watertight
+                            && au.non_manifold_edges == 0
+                            && au.flipped_winding_edges == 0
+                            && candidate.signed_volume() > 0.05
+                        {
+                            let nv_c = candidate.positions.len();
+                            if candidate.is_external.len() != nv_c {
+                                candidate.is_external = vec![true; nv_c];
+                            }
+                            repair_folds_and_razor_seams(&mut candidate, true);
+                            candidate.ensure_outward_winding_if_closed();
+                            candidate.compute_normals();
+                            let au2 = candidate.inspect_cam();
+                            if au2.watertight
+                                && au2.non_manifold_edges == 0
+                                && au2.flipped_winding_edges == 0
+                                && au2.folded_edges == 0
+                            {
+                                return candidate;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Narrow-Band Marching-Tetrahedra Subtraction Fallback (`crown \ cylinder`)
+    let Some(crown_col) = MeshCollider::from_mesh(&clean) else {
+        return clean;
+    };
+    let (mn, mx) = clean.bounds();
+    let span = mx - mn;
+    let max_span = span.x.max(span.y).max(span.z).max(6.0);
+    let mut step = (max_span / 76.0).clamp(0.14, 0.22);
+    let pad = Vec3::splat(step * 2.5);
+    let p0 = mn - pad;
+    let p1 = mx + pad;
+    let box_span = p1 - p0;
+    let raw_vox = (box_span.x / step) * (box_span.y / step) * (box_span.z / step);
+    if raw_vox > 1_100_000.0 {
+        step = ((box_span.x * box_span.y * box_span.z) / 1_000_000.0)
+            .cbrt()
+            .max(step);
+    }
+
+    let nx = (((p1.x - p0.x) / step).ceil() as usize + 1).clamp(12, 160);
+    let ny = (((p1.y - p0.y) / step).ceil() as usize + 1).clamp(12, 160);
+    let nz = (((p1.z - p0.z) / step).ceil() as usize + 1).clamp(12, 160);
+    let dx = (p1.x - p0.x) / (nx - 1) as f32;
+    let dy = (p1.y - p0.y) / (ny - 1) as f32;
+    let dz = (p1.z - p0.z) / (nz - 1) as f32;
+    let gidx = |ix: usize, iy: usize, iz: usize| -> usize { (ix * ny + iy) * nz + iz };
+    let gpos = |ix: usize, iy: usize, iz: usize| -> Vec3 {
+        Vec3::new(p0.x + ix as f32 * dx, p0.y + iy as f32 * dy, p0.z + iz as f32 * dz)
+    };
+
+    let eval_sub_sdf = |p: Vec3| -> f32 {
+        let rel = p - base_origin;
+        let cyl_sdf = Vec2::new(rel.dot(u), rel.dot(v)).length() - r_cyl;
+        if cyl_sdf < -step * 3.0 {
+            return cyl_sdf;
+        }
+        let db = aabb_dist(p, mn, mx);
+        let crown_sdf = if db > step * 3.0 {
+            -db
+        } else {
+            let (proj, d, tri_n) = crown_col.closest_point_dist_and_tri_normal(p);
+            let inside = if db == 0.0 {
+                let delta = p - proj;
+                if d > 1e-4 && delta.dot(tri_n).abs() > 0.85 * d {
+                    delta.dot(tri_n) < 0.0
+                } else {
+                    crown_col.contains_point_closed(p)
+                }
+            } else {
+                false
+            };
+            if inside { d } else { -d }
+        };
+        crown_sdf.min(cyl_sdf)
+    };
+
+    let stride = 4usize;
+    let mut cx_coords: Vec<usize> = (0..nx).step_by(stride).collect();
+    if *cx_coords.last().unwrap_or(&0) != nx - 1 { cx_coords.push(nx - 1); }
+    let mut cy_coords: Vec<usize> = (0..ny).step_by(stride).collect();
+    if *cy_coords.last().unwrap_or(&0) != ny - 1 { cy_coords.push(ny - 1); }
+    let mut cz_coords: Vec<usize> = (0..nz).step_by(stride).collect();
+    if *cz_coords.last().unwrap_or(&0) != nz - 1 { cz_coords.push(nz - 1); }
+
+    let (ncx, ncy, ncz) = (cx_coords.len(), cy_coords.len(), cz_coords.len());
+    let cidx = |x: usize, y: usize, z: usize| -> usize { (x * ncy + y) * ncz + z };
+    let mut cphi = vec![-2.0_f32; ncx * ncy * ncz];
+    for (ixc, &ix) in cx_coords.iter().enumerate() {
+        for (iyc, &iy) in cy_coords.iter().enumerate() {
+            for (izc, &iz) in cz_coords.iter().enumerate() {
+                if ix == 0 || ix == nx - 1 || iy == 0 || iy == ny - 1 || iz == 0 || iz == nz - 1 {
+                    cphi[cidx(ixc, iyc, izc)] = -2.0;
+                } else {
+                    cphi[cidx(ixc, iyc, izc)] = eval_sub_sdf(gpos(ix, iy, iz));
+                }
+            }
+        }
+    }
+
+    let band = (stride as f32) * step * 1.45;
+    let total_fine = nx * ny * nz;
+    let mut phi = vec![-2.0_f32; total_fine];
+    let mut need_eval = vec![false; total_fine];
+    for ixc in 0..(ncx - 1) {
+        for iyc in 0..(ncy - 1) {
+            for izc in 0..(ncz - 1) {
+                let corners = [
+                    cphi[cidx(ixc, iyc, izc)],
+                    cphi[cidx(ixc + 1, iyc, izc)],
+                    cphi[cidx(ixc, iyc + 1, izc)],
+                    cphi[cidx(ixc + 1, iyc + 1, izc)],
+                    cphi[cidx(ixc, iyc, izc + 1)],
+                    cphi[cidx(ixc + 1, iyc, izc + 1)],
+                    cphi[cidx(ixc, iyc + 1, izc + 1)],
+                    cphi[cidx(ixc + 1, iyc + 1, izc + 1)],
+                ];
+                let any_pos = corners.iter().any(|&v| v > 0.0);
+                let any_neg = corners.iter().any(|&v| v < 0.0);
+                let near_zero = corners.iter().any(|&v| v.abs() <= band);
+                if (any_pos && any_neg) || near_zero {
+                    for ix in cx_coords[ixc]..=cx_coords[ixc + 1] {
+                        if ix == 0 || ix == nx - 1 { continue; }
+                        for iy in cy_coords[iyc]..=cy_coords[iyc + 1] {
+                            if iy == 0 || iy == ny - 1 { continue; }
+                            for iz in cz_coords[izc]..=cz_coords[izc + 1] {
+                                if iz == 0 || iz == nz - 1 { continue; }
+                                need_eval[gidx(ix, iy, iz)] = true;
+                            }
+                        }
+                    }
+                } else if !any_neg {
+                    for ix in cx_coords[ixc]..=cx_coords[ixc + 1] {
+                        if ix == 0 || ix == nx - 1 { continue; }
+                        for iy in cy_coords[iyc]..=cy_coords[iyc + 1] {
+                            if iy == 0 || iy == ny - 1 { continue; }
+                            for iz in cz_coords[izc]..=cz_coords[izc + 1] {
+                                if iz == 0 || iz == nz - 1 { continue; }
+                                phi[gidx(ix, iy, iz)] = 2.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let need_ref = &need_eval;
+    let eval_ref = &eval_sub_sdf;
+    let n_workers = crate::render::gl_renderer::effective_accel_threads().clamp(1, 16);
+    let ix_slices: Vec<usize> = (1..(nx - 1)).collect();
+    let chunk_len = ix_slices.len().div_ceil(n_workers).max(1);
+    let evaluated_chunks: Vec<Vec<(usize, f32)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in ix_slices.chunks(chunk_len) {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                for &ix in chunk {
+                    let px = p0.x + ix as f32 * dx;
+                    for iy in 1..(ny - 1) {
+                        let py = p0.y + iy as f32 * dy;
+                        let base = (ix * ny + iy) * nz;
+                        for iz in 1..(nz - 1) {
+                            let id = base + iz;
+                            if need_ref[id] {
+                                let p = Vec3::new(px, py, p0.z + iz as f32 * dz);
+                                local.push((id, eval_ref(p)));
+                            }
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for local in evaluated_chunks {
+        for (id, val) in local {
+            phi[id] = val;
+        }
+    }
+
+    let tets: [[usize; 4]; 6] = [
+        [0, 1, 3, 7],
+        [0, 3, 2, 7],
+        [0, 2, 6, 7],
+        [0, 6, 4, 7],
+        [0, 4, 5, 7],
+        [0, 5, 1, 7],
+    ];
+    let mut out_pos = Vec::new();
+    let mut out_tris = Vec::new();
+    let mut ecache: HashMap<(u64, u64), u32> = HashMap::new();
+    let interp = |ga: usize,
+                  pa: Vec3,
+                  va: f32,
+                  gb: usize,
+                  pb: Vec3,
+                  vb: f32,
+                  pos: &mut Vec<Vec3>,
+                  cache: &mut HashMap<(u64, u64), u32>|
+     -> u32 {
+        let key = if ga < gb { (ga as u64, gb as u64) } else { (gb as u64, ga as u64) };
+        *cache.entry(key).or_insert_with(|| {
+            let denom = va - vb;
+            let t = if denom.abs() > 1e-9 { (va / denom).clamp(0.02, 0.98) } else { 0.5 };
+            let id = pos.len() as u32;
+            pos.push(pa.lerp(pb, t));
+            id
+        })
+    };
+    let emit_tri = |a: u32, b: u32, c: u32, in_hint: Vec3, pos: &[Vec3], tris: &mut Vec<[u32; 3]>| {
+        if a == b || b == c || c == a {
+            return;
+        }
+        let n = (pos[b as usize] - pos[a as usize]).cross(pos[c as usize] - pos[a as usize]);
+        let ctr = (pos[a as usize] + pos[b as usize] + pos[c as usize]) / 3.0;
+        if n.dot(ctr - in_hint) >= 0.0 {
+            tris.push([a, b, c]);
+        } else {
+            tris.push([a, c, b]);
+        }
+    };
+
+    for ix in 0..(nx - 1) {
+        for iy in 0..(ny - 1) {
+            for iz in 0..(nz - 1) {
+                let cids = [
+                    gidx(ix, iy, iz),
+                    gidx(ix + 1, iy, iz),
+                    gidx(ix, iy + 1, iz),
+                    gidx(ix + 1, iy + 1, iz),
+                    gidx(ix, iy, iz + 1),
+                    gidx(ix + 1, iy, iz + 1),
+                    gidx(ix, iy + 1, iz + 1),
+                    gidx(ix + 1, iy + 1, iz + 1),
+                ];
+                let mut any_pos = false;
+                let mut any_neg = false;
+                for &g in &cids {
+                    if phi[g] > 0.0 { any_pos = true; } else { any_neg = true; }
+                }
+                if !any_pos || !any_neg {
+                    continue;
+                }
+                let cpos = [
+                    gpos(ix, iy, iz),
+                    gpos(ix + 1, iy, iz),
+                    gpos(ix, iy + 1, iz),
+                    gpos(ix + 1, iy + 1, iz),
+                    gpos(ix, iy, iz + 1),
+                    gpos(ix + 1, iy, iz + 1),
+                    gpos(ix, iy + 1, iz + 1),
+                    gpos(ix + 1, iy + 1, iz + 1),
+                ];
+                for &tet in &tets {
+                    let mut inv = Vec::with_capacity(4);
+                    let mut outv = Vec::with_capacity(4);
+                    for &k in &tet {
+                        if phi[cids[k]] > 0.0 { inv.push(k); } else { outv.push(k); }
+                    }
+                    let hint: Vec3 = inv.iter().map(|&k| cpos[k]).sum::<Vec3>() / inv.len().max(1) as f32;
+                    match inv.len() {
+                        0 | 4 => {}
+                        1 => {
+                            let a = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let b = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            let c = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[2]], cpos[outv[2]], phi[cids[outv[2]]], &mut out_pos, &mut ecache);
+                            emit_tri(a, b, c, hint, &out_pos, &mut out_tris);
+                        }
+                        3 => {
+                            let a = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let b = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let c = interp(cids[inv[2]], cpos[inv[2]], phi[cids[inv[2]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            emit_tri(a, b, c, hint, &out_pos, &mut out_tris);
+                        }
+                        2 => {
+                            let v00 = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let v01 = interp(cids[inv[0]], cpos[inv[0]], phi[cids[inv[0]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            let v10 = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[0]], cpos[outv[0]], phi[cids[outv[0]]], &mut out_pos, &mut ecache);
+                            let v11 = interp(cids[inv[1]], cpos[inv[1]], phi[cids[inv[1]]], cids[outv[1]], cpos[outv[1]], phi[cids[outv[1]]], &mut out_pos, &mut ecache);
+                            emit_tri(v00, v01, v11, hint, &out_pos, &mut out_tris);
+                            emit_tri(v00, v11, v10, hint, &out_pos, &mut out_tris);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fb = TriMeshData::new(out_pos, out_tris).weld_vertices_preserve_watertight(1e-5);
+    fb = extract_largest_component(&fb).compact_unreferenced_vertices();
+    fb.ensure_outward_winding_if_closed();
+    fb.compute_normals();
+    let nv_fb = fb.positions.len();
+    for p in &mut fb.positions {
+        let rel = *p - base_origin;
+        let q = Vec2::new(rel.dot(u), rel.dot(v));
+        let r = q.length();
+        let h = rel.dot(w);
+        if r > r_cyl + 0.22 {
+            let (pc, dc) = crown_col.closest_point_and_dist(*p);
+            if dc <= step * 0.75 {
+                *p = p.lerp(pc, 0.72);
+            }
+        } else if (r - r_cyl).abs() < 0.16 && r > 1e-5 {
+            let dir2 = q / r;
+            let on_cyl = base_origin + (u * dir2.x + v * dir2.y) * r_cyl + w * h;
+            *p = p.lerp(on_cyl, 0.70);
+        }
+    }
+    let fb_adj = fb.build_adjacency();
+    for _pass in 0..3 {
+        let prev_fb = fb.positions.clone();
+        for vi in 0..nv_fb {
+            let p = prev_fb[vi];
+            let rel = p - base_origin;
+            let q = Vec2::new(rel.dot(u), rel.dot(v));
+            let r = q.length();
+            if (r - r_cyl).abs() <= 0.18 && !fb_adj[vi].is_empty() {
+                let avg: Vec3 = fb_adj[vi].iter().map(|&nb| prev_fb[nb]).sum::<Vec3>()
+                    / fb_adj[vi].len() as f32;
+                let mut sm = p.lerp(avg, 0.35);
+                let rel_s = sm - base_origin;
+                let q_s = Vec2::new(rel_s.dot(u), rel_s.dot(v));
+                let r_s = q_s.length();
+                if (r - r_cyl).abs() <= 0.06 && r_s > 1e-5 {
+                    let dir2 = q_s / r_s;
+                    sm = base_origin + (u * dir2.x + v * dir2.y) * r_cyl + w * rel_s.dot(w);
+                }
+                fb.positions[vi] = sm;
+            }
+        }
+    }
+    fb.is_external = vec![true; nv_fb];
+    repair_folds_and_razor_seams(&mut fb, true);
+    fb.ensure_outward_winding_if_closed();
+    fb.compute_normals();
+    fb
 }

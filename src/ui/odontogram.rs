@@ -8,7 +8,7 @@
 
 use crate::core::case_manager::ToothRestorationUnit;
 use crate::core::i18n::{self, tr};
-use crate::theme::{self, AMETHYST, AMETHYST_BRIGHT, CREAM, CREAM_MUTED, CYAN, TEAL};
+use crate::theme::{self, TEAL};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +75,27 @@ impl FdiOdontogramState {
 
     pub fn get_selected_vec(&self) -> Vec<i32> {
         self.selected_teeth.iter().copied().collect()
+    }
+
+    /// Selects a contiguous dental arch span between `from_fdi` and `to_fdi` (e.g. `#13` to `#23`).
+    pub fn select_arch_span(&mut self, from_fdi: i32, to_fdi: i32) {
+        self.selected_teeth.clear();
+        for arch in [&UPPER_ARCH, &LOWER_ARCH] {
+            if let (Some(i1), Some(i2)) = (
+                arch.iter().position(|&t| t == from_fdi),
+                arch.iter().position(|&t| t == to_fdi),
+            ) {
+                let (lo, hi) = (i1.min(i2), i1.max(i2));
+                for &t in &arch[lo..=hi] {
+                    self.selected_teeth.insert(t);
+                }
+                self.selected_tooth = Some(from_fdi);
+                return;
+            }
+        }
+        self.selected_teeth.insert(from_fdi);
+        self.selected_teeth.insert(to_fdi);
+        self.selected_tooth = Some(from_fdi);
     }
 
     /// Alterna un diente con un solo clic (selecciona si no estaba; deselecciona si ya estaba).
@@ -282,33 +303,43 @@ pub fn show_fdi_odontogram(
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let painter = ui.painter_at(rect);
 
-    // Marco y fondo profundo ciruela
+    let light = theme::is_light();
+    let canvas_bg = if light { Color32::from_rgb(0xEF, 0xE6, 0xD2) } else { Color32::from_rgb(0x14, 0x03, 0x1B) };
+    let hint_bg = if light { Color32::from_rgb(0xFB, 0xF7, 0xEE) } else { Color32::from_rgb(0x22, 0x05, 0x2E) };
+    let hint_border = if light { Color32::from_rgb(0xA4, 0x7A, 0xC8) } else { Color32::from_rgb(0x5A, 0x1D, 0x75) };
+    let guide_col = if light { Color32::from_rgb(0xC9, 0xB2, 0xDE) } else { Color32::from_rgb(0x35, 0x0D, 0x47) };
+
+    // Canvas backdrop
     painter.rect(
         rect,
         CornerRadius::same(9),
-        Color32::from_rgb(0x14, 0x03, 0x1B),
-        Stroke::new(1.3_f32, Color32::from_rgb(0x4E, 0x18, 0x64)),
+        canvas_bg,
+        Stroke::new(1.3_f32, theme::border_plum()),
         egui::StrokeKind::Inside,
     );
 
-    // Indicador superior izquierdo
-    let hint_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 7.0), Vec2::new(205.0, 22.0));
+    // Top-left hint badge
+    let hint_rect = Rect::from_min_size(rect.min + Vec2::new(8.0, 7.0), Vec2::new(244.0, 22.0));
     painter.rect(
         hint_rect,
         CornerRadius::same(5),
-        Color32::from_rgb(0x22, 0x05, 0x2E),
-        Stroke::new(1.0_f32, Color32::from_rgb(0x5A, 0x1D, 0x75)),
+        hint_bg,
+        Stroke::new(1.0_f32, hint_border),
         egui::StrokeKind::Inside,
     );
     painter.text(
         hint_rect.center(),
         Align2::CENTER_CENTER,
-        tr("Clic: Seleccionar / Deseleccionar", "Click: Select / Deselect", "Clique: Selecionar / Desmarcar"),
-        FontId::proportional(10.5),
-        CREAM,
+        tr(
+            "Clic: Selec. | Shift+Clic: Rango (#13–#23)",
+            "Click: Select | Shift+Click: Span (#13–#23)",
+            "Clique: Selec. | Shift+Clique: Faixa (#13–#23)",
+        ),
+        FontId::proportional(10.0),
+        theme::text_primary(),
     );
 
-    // Botón superior derecho: Limpiar selección
+    // Top-right clear button
     let clear_rect = if !state.selected_teeth.is_empty() {
         let r = Rect::from_min_size(
             Pos2::new(rect.right() - 114.0, rect.top() + 7.0),
@@ -317,8 +348,8 @@ pub fn show_fdi_odontogram(
         painter.rect(
             r,
             CornerRadius::same(5),
-            Color32::from_rgb(0x32, 0x09, 0x42),
-            Stroke::new(1.2_f32, AMETHYST),
+            theme::bg_widget_hover(),
+            Stroke::new(1.2_f32, theme::accent_purple()),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -326,7 +357,7 @@ pub fn show_fdi_odontogram(
             Align2::CENTER_CENTER,
             format!("✕ {} ({})", tr("Limpiar", "Clear", "Limpar"), state.selected_teeth.len()),
             FontId::proportional(10.5),
-            CREAM,
+            theme::text_primary(),
         );
         Some(r)
     } else {
@@ -349,14 +380,14 @@ pub fn show_fdi_odontogram(
     let rx = (w * 0.33).min(ry * 0.68).max(62.0);
     let scale = (rx / 128.0).min(ry / 172.0).clamp(0.68, 1.08);
 
-    // Líneas guía anatómicas centrales
+    // Central anatomical guide lines
     painter.line_segment(
         [Pos2::new(cx, usable_top + 12.0), Pos2::new(cx, usable_bottom - 12.0)],
-        Stroke::new(1.0_f32, Color32::from_rgb(0x35, 0x0D, 0x47)),
+        Stroke::new(1.0_f32, guide_col),
     );
     painter.line_segment(
         [Pos2::new(cx - rx * 0.68, mid_y), Pos2::new(cx + rx * 0.68, mid_y)],
-        Stroke::new(1.0_f32, Color32::from_rgb(0x35, 0x0D, 0x47)),
+        Stroke::new(1.0_f32, guide_col),
     );
 
     // Etiquetas de cuadrantes
@@ -502,7 +533,8 @@ pub fn show_fdi_odontogram(
         }
     }
 
-    // 2. Dibujar cada diente anatómico y su etiqueta FDI
+    // 2. Draw each anatomical tooth and FDI label
+    let p_outline = theme::text_primary();
     for (fdi, _center, _rot, lbl_pt, poly, fissures) in tooth_draw {
         let is_active = state.selected_tooth == Some(fdi);
         let is_sel = state.selected_teeth.contains(&fdi);
@@ -512,24 +544,41 @@ pub fn show_fdi_odontogram(
         let (fill, border, border_w, fiss_col) = if let Some(u) = unit {
             let base = theme::process_color(&u.process_type);
             if is_active || is_sel {
-                (base.gamma_multiply(1.22), Color32::WHITE, 2.2, Color32::from_rgb(0x18, 0x03, 0x20))
+                (base.gamma_multiply(1.18), p_outline, 2.2, Color32::from_rgb(0x18, 0x03, 0x20))
             } else {
-                (base, CREAM, 1.4_f32, Color32::from_rgb(0x1D, 0x04, 0x27))
+                (base, p_outline, 1.4_f32, Color32::from_rgb(0x1D, 0x04, 0x27))
             }
         } else if is_active {
-            (CREAM, Color32::WHITE, 2.2_f32, Color32::from_rgb(0x3D, 0x0F, 0x52))
+            if light {
+                (theme::accent_purple(), Color32::from_rgb(0x3B, 0x07, 0x64), 2.2_f32, Color32::from_rgb(0xFB, 0xF7, 0xEE))
+            } else {
+                (theme::CREAM, Color32::WHITE, 2.2_f32, Color32::from_rgb(0x3D, 0x0F, 0x52))
+            }
         } else if is_sel {
-            (Color32::from_rgb(0xD8, 0xB4, 0xE2), CREAM, 1.9_f32, Color32::from_rgb(0x2D, 0x08, 0x3C))
+            if light {
+                (Color32::from_rgb(0xA8, 0x55, 0xF7), Color32::from_rgb(0x4C, 0x1D, 0x95), 1.9_f32, Color32::from_rgb(0xFB, 0xF7, 0xEE))
+            } else {
+                (Color32::from_rgb(0xD8, 0xB4, 0xE2), theme::CREAM, 1.9_f32, Color32::from_rgb(0x2D, 0x08, 0x3C))
+            }
         } else if is_hov {
-            (Color32::from_rgb(0x7B, 0x2C, 0xBF), CREAM, 1.5_f32, CREAM)
+            (theme::accent_purple(), p_outline, 1.5_f32, theme::CREAM)
         } else {
             let is_molar = (fdi % 10) >= 6;
-            (
-                if is_molar { Color32::from_rgb(0x2F, 0x0A, 0x3D) } else { Color32::from_rgb(0x25, 0x07, 0x31) },
-                Color32::from_rgb(0x69, 0x23, 0x87),
-                1.1_f32,
-                Color32::from_rgb(0x8D, 0x49, 0xAD),
-            )
+            if light {
+                (
+                    if is_molar { Color32::from_rgb(0xDC, 0xCC, 0xEA) } else { Color32::from_rgb(0xE6, 0xDA, 0xF0) },
+                    Color32::from_rgb(0x8A, 0x56, 0xAC),
+                    1.1_f32,
+                    Color32::from_rgb(0x6B, 0x3D, 0x8F),
+                )
+            } else {
+                (
+                    if is_molar { Color32::from_rgb(0x2F, 0x0A, 0x3D) } else { Color32::from_rgb(0x25, 0x07, 0x31) },
+                    Color32::from_rgb(0x69, 0x23, 0x87),
+                    1.1_f32,
+                    Color32::from_rgb(0x8D, 0x49, 0xAD),
+                )
+            }
         };
 
         painter.add(Shape::convex_polygon(poly.clone(), fill, Stroke::NONE));
@@ -537,11 +586,21 @@ pub fn show_fdi_odontogram(
         for (fa, fb) in fissures {
             painter.line_segment([fa, fb], Stroke::new(1.0_f32, fiss_col));
         }
+        if unit.map(|u| u.is_implant_crown()).unwrap_or(false) {
+            painter.circle(
+                _center,
+                (3.3 * scale).clamp(2.3, 4.6),
+                Color32::from_rgba_unmultiplied(0x10, 0x18, 0x26, 215),
+                Stroke::new(1.3_f32, theme::accent_cyan()),
+            );
+        }
 
         let txt_col = if is_active || is_sel {
-            Color32::WHITE
+            if light { theme::text_primary() } else { Color32::WHITE }
         } else if let Some(u) = unit {
             theme::process_color(&u.process_type)
+        } else if light {
+            Color32::from_rgb(0x4C, 0x1D, 0x6D)
         } else {
             Color32::from_rgb(0xC8, 0xB6, 0xD8)
         };
@@ -554,7 +613,8 @@ pub fn show_fdi_odontogram(
         );
     }
 
-    // 3. Dibujar los círculos conectores estilo Exocad encima
+    // 3. Draw interproximal connector circles
+    let cy = theme::accent_cyan();
     for ((t1, t2), c_pt, rad) in connectors {
         let linked = are_connected(restorations, t1, t2);
         let is_hov = hovered_connector == Some((t1, t2));
@@ -565,35 +625,44 @@ pub fn show_fdi_odontogram(
             painter.circle(
                 c_pt,
                 rad,
-                if is_hov { CYAN } else { TEAL },
+                if is_hov { cy } else { TEAL },
                 Stroke::new(if is_hov { 1.8_f32 } else { 1.4_f32 }, Color32::WHITE),
             );
             painter.circle_filled(c_pt, rad * 0.36, Color32::WHITE);
         } else if both_rest || both_sel || is_hov {
+            let unlinked_bg = if light {
+                if is_hov { Color32::from_rgb(0xE2, 0xD0, 0xF2) } else { Color32::from_rgb(0xFB, 0xF7, 0xEE) }
+            } else if is_hov {
+                Color32::from_rgb(0x3B, 0x0A, 0x52)
+            } else {
+                Color32::from_rgb(0x18, 0x03, 0x20)
+            };
             painter.circle(
                 c_pt,
                 rad,
-                if is_hov { Color32::from_rgb(0x3B, 0x0A, 0x52) } else { Color32::from_rgb(0x18, 0x03, 0x20) },
-                Stroke::new(if is_hov { 1.8_f32 } else { 1.4_f32 }, if is_hov { CYAN } else { CREAM }),
+                unlinked_bg,
+                Stroke::new(if is_hov { 1.8_f32 } else { 1.4_f32 }, if is_hov { cy } else { p_outline }),
             );
         } else {
+            let idle_bg = if light { Color32::from_rgb(0xF6, 0xF0, 0xE2) } else { Color32::from_rgb(0x1E, 0x04, 0x28) };
+            let idle_stroke = if light { Color32::from_rgb(0xA4, 0x7A, 0xC8) } else { Color32::from_rgb(0x4C, 0x16, 0x63) };
             painter.circle(
                 c_pt,
                 rad,
-                Color32::from_rgb(0x1E, 0x04, 0x28),
-                Stroke::new(1.0_f32, Color32::from_rgb(0x4C, 0x16, 0x63)),
+                idle_bg,
+                Stroke::new(1.0_f32, idle_stroke),
             );
         }
     }
 
-    // 4. Leyenda central dentro del óvalo
+    // 4. Center oval legend badge
     let badge_w = (rx * 1.38).min(182.0);
     let badge_rect = Rect::from_center_size(Pos2::new(cx, mid_y - 38.0), Vec2::new(badge_w, 34.0));
     painter.rect(
         badge_rect,
         CornerRadius::same(6),
-        Color32::from_rgba_unmultiplied(25, 4, 34, 220),
-        Stroke::new(1.0_f32, Color32::from_rgb(0x5B, 0x1E, 0x78)),
+        if light { Color32::from_rgba_unmultiplied(0xFB, 0xF7, 0xEE, 236) } else { Color32::from_rgba_unmultiplied(25, 4, 34, 220) },
+        Stroke::new(1.0_f32, theme::border_plum()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -605,7 +674,7 @@ pub fn show_fdi_odontogram(
             "● Círculo Marcado = Ponte\n○ Vazio = Unitários",
         ),
         FontId::proportional(9.5),
-        CREAM_MUTED,
+        theme::text_muted(),
     );
 
     // 5. Leyenda inferior de estado
@@ -640,12 +709,18 @@ pub fn show_fdi_odontogram(
         if let Some(u) = restorations.get(&fdi) {
             let mat_t = i18n::tr_material_name(&u.material);
             let mat_s = mat_t.split('(').next().unwrap_or(&mat_t).trim();
+            let imp_txt = if u.is_implant_crown() {
+                tr(" [Sobre Implante]", " [Implant]", " [Sobre Implante]")
+            } else {
+                ""
+            };
             format!(
-                "{} #{} ({}) • {} • {} — {}",
+                "{} #{} ({}) • {}{} • {} — {}",
                 unit_w,
                 fdi,
                 i18n::tr_fdi_tooth_name(fdi),
                 i18n::tr_process_type(&u.process_type),
+                imp_txt,
                 mat_s,
                 tr("Clic para deseleccionar", "Click to deselect", "Clique para desmarcar")
             )
@@ -661,7 +736,7 @@ pub fn show_fdi_odontogram(
         Align2::CENTER_CENTER,
         status_txt,
         FontId::proportional(10.5),
-        AMETHYST_BRIGHT,
+        theme::accent_purple_bright(),
     );
 
     events

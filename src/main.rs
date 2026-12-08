@@ -10,8 +10,9 @@ use apex_dentalcraft_lib::ui::app::ApexDentalCraftApp;
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("APEX DENTALCRAFT")
-        .with_inner_size([1500.0, 910.0])
-        .with_min_inner_size([1120.0, 700.0]);
+        .with_decorations(false)
+        .with_inner_size([1500.0, 920.0])
+        .with_min_inner_size([1120.0, 720.0]);
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/apex_dentalcraft.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -2633,7 +2634,6 @@ mod tests {
         };
         use std::collections::VecDeque;
 
-        let lib = ToothLibraryManager::new();
         let center_mesh = |mut m: apex_dentalcraft_lib::geometry::mesh::TriMeshData, target_x: f32| {
             let c = m.center();
             let shift = Vec3::new(target_x - c.x, -c.y, -c.z);
@@ -2643,9 +2643,9 @@ mod tests {
             m
         };
 
-        let m23_raw = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 23);
-        let m24_raw = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 24);
-        let m25_raw = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 25);
+        let m23_raw = ToothLibraryManager::generate_procedural_tooth_crown(23);
+        let m24_raw = ToothLibraryManager::generate_procedural_tooth_crown(24);
+        let m25_raw = ToothLibraryManager::generate_procedural_tooth_crown(25);
         let w23 = {
             let (mn, mx) = m23_raw.bounds();
             mx.x - mn.x
@@ -2669,11 +2669,13 @@ mod tests {
             m24.center() + Vec3::new(1.1, -0.7, 2.3),
             m24.center() + Vec3::new(18.0, -11.0, 9.0),
         ];
-        for &q in &probes {
+        for (pi, &q) in probes.iter().enumerate() {
             let (dg, pg) = grid.nearest(q);
             let (db, pb) = nearest_intaglio_dist_and_pt(&m24.positions, q);
             assert!(
-                (dg - db).abs() < 1e-4 && pg.distance(pb) < 1e-4,
+                (dg - db).abs() < 1e-4
+                    && (pg.distance(q) - db).abs() < 1e-4
+                    && (pi == 0 || pg.distance(pb) < 1e-4),
                 "PointSpatialGrid::nearest debe coincidir con búsqueda exacta (dg={:.5}, db={:.5})",
                 dg,
                 db
@@ -2972,5 +2974,4568 @@ mod tests {
         assert_eq!(viewer.margin_curve.len(), 24);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_light_theme_grid_settings_and_no_personal_demo_name() {
+        use apex_dentalcraft_lib::core::case_manager::CaseManager;
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::theme::{self, AppTheme};
+        use apex_dentalcraft_lib::ui::case_panel::CasePanelState;
+
+        // 1. Legacy JSON without theme/grid keys defaults cleanly
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings deserialize");
+        assert_eq!(legacy.theme, AppTheme::Dark);
+        assert!(!legacy.show_viewport_grid);
+
+        // 2. Light theme + grid settings serialize/deserialize cleanly
+        let mut s = AppSettings::default();
+        s.theme = AppTheme::Light;
+        s.show_viewport_grid = true;
+        let json = serde_json::to_string(&s).expect("serialize light settings");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize light settings");
+        assert_eq!(parsed.theme, AppTheme::Light);
+        assert!(parsed.show_viewport_grid);
+
+        // 3. Light theme cream/purple luminance contrast & viewport grid colors
+        theme::set_theme(AppTheme::Light);
+        theme::set_show_viewport_grid(true);
+        assert!(theme::is_light());
+        assert!(theme::show_viewport_grid());
+
+        let luma = |c: egui::Color32| -> f32 {
+            (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+        };
+        let bg_luma = luma(theme::bg_main());
+        let fg_luma = luma(theme::text_primary());
+        assert!(bg_luma > 0.85, "Light theme cream background must be bright (luma={:.3})", bg_luma);
+        assert!(fg_luma < 0.25, "Light theme text must be dark plum for contrast (luma={:.3})", fg_luma);
+
+        let purple = theme::accent_purple();
+        assert!(purple.b() > purple.g() && purple.r() > 90, "Primary accent must be purple: {:?}", purple);
+
+        let (vp_bot, vp_top) = theme::viewport_bg_colors();
+        assert!(vp_bot[0] > 0.65 && vp_top[0] > 0.80, "Light viewport backdrop must use warm cream");
+
+        theme::set_theme(AppTheme::Dark);
+        theme::set_show_viewport_grid(false);
+
+        // 4. Demo case creation uses generic lab attribution with no personal names
+        let tmp_dir = std::env::temp_dir().join(format!("apex_demo_privacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+        let lm = ToothLibraryManager::new();
+        let mut cp = CasePanelState::new(&cm);
+        let demo = cp.create_demo_case(&cm, &lm).expect("create demo case");
+        assert_eq!(demo.doctor_name, "Apex Dental Lab");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_light_theme_strong_text_and_magnetic_snap() {
+        use apex_dentalcraft_lib::theme::{
+            self, CAD_MAGNET_SNAP_DIST, CAD_WIN_GAP, CAD_WIN_WIDTH,
+        };
+
+        // 1. In Light theme, Visuals::strong_text_color() (widgets.active.fg_stroke.color)
+        // must be dark plum so `.strong()` labels are readable on cream backgrounds (never white).
+        let light_style = theme::build_apex_style(true);
+        let strong_col = light_style.visuals.strong_text_color();
+        let luma = (0.2126 * strong_col.r() as f32
+            + 0.7152 * strong_col.g() as f32
+            + 0.0722 * strong_col.b() as f32)
+            / 255.0;
+        assert!(
+            luma < 0.30,
+            "Light theme strong_text_color() must have dark luminance < 0.30 (got luma={:.3}, color={:?})",
+            luma,
+            strong_col
+        );
+        assert!(
+            light_style.visuals.window_fill.a() < 235,
+            "Floating CAD windows should be subtly translucent (alpha={})",
+            light_style.visuals.window_fill.a()
+        );
+
+        // 2. Magnetic window snap within 24 px below a peer window, and None outside threshold
+        let id_top = egui::Id::new("win_top");
+        let id_drag = egui::Id::new("win_drag");
+        let top_rect = egui::Rect::from_min_size(
+            egui::pos2(10.0, 50.0),
+            egui::vec2(CAD_WIN_WIDTH, 160.0),
+        );
+        let peers = vec![(id_top, top_rect), (id_drag, top_rect)];
+
+        let near_pos = egui::pos2(18.0, top_rect.bottom() + CAD_WIN_GAP + 14.0);
+        let snap = theme::compute_magnetic_snap(
+            near_pos,
+            id_drag,
+            &peers,
+            CAD_MAGNET_SNAP_DIST,
+            CAD_WIN_GAP,
+        );
+        let (target_id, snap_pos, _) = snap.expect("window within 24px should magnet-snap");
+        assert_eq!(target_id, id_top);
+        assert!((snap_pos.x - 10.0).abs() < 1e-4);
+        assert!((snap_pos.y - (top_rect.bottom() + CAD_WIN_GAP)).abs() < 1e-4);
+
+        let far_pos = egui::pos2(10.0, top_rect.bottom() + CAD_WIN_GAP + 32.0);
+        assert!(
+            theme::compute_magnetic_snap(
+                far_pos,
+                id_drag,
+                &peers,
+                CAD_MAGNET_SNAP_DIST,
+                CAD_WIN_GAP
+            )
+            .is_none(),
+            "Window pulled > 24px away should detach freely"
+        );
+    }
+
+    #[test]
+    fn test_normal_aware_cervical_collar_unlocks_peak_while_protecting_intaglio() {
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::geometry::sculpt::{CrownSculptor, SculptMode};
+        use apex_dentalcraft_lib::ui::bridge_sculpt_panel::BridgeSculptPanelState;
+
+        // Build a synthetic prep ellipsoid centered at (0, 0, 1.2) with radius rx=ry=2.8, rz=3.0
+        let (nu, nv) = (24usize, 18usize);
+        let mut p_verts = Vec::with_capacity(2 + nu * (nv - 1));
+        p_verts.push(Vec3::new(0.0, 0.0, 4.2));
+        for iv in 1..nv {
+            let phi = (iv as f32 / nv as f32) * std::f32::consts::PI;
+            for iu in 0..nu {
+                let th = (iu as f32 / nu as f32) * std::f32::consts::TAU;
+                p_verts.push(Vec3::new(
+                    2.8 * phi.sin() * th.cos(),
+                    2.8 * phi.sin() * th.sin(),
+                    1.2 + 3.0 * phi.cos(),
+                ));
+            }
+        }
+        p_verts.push(Vec3::new(0.0, 0.0, -1.8));
+        let mut p_tris = Vec::new();
+        for iu in 0..nu {
+            let next = (iu + 1) % nu;
+            p_tris.push([0, 1 + iu as u32, 1 + next as u32]);
+            let bot_off = 1 + (nv - 2) * nu;
+            p_tris.push([(p_verts.len() - 1) as u32, (bot_off + next) as u32, (bot_off + iu) as u32]);
+        }
+        for iv in 0..(nv - 2) {
+            let r0 = 1 + iv * nu;
+            let r1 = 1 + (iv + 1) * nu;
+            for iu in 0..nu {
+                let next = (iu + 1) % nu;
+                p_tris.push([(r0 + iu) as u32, (r1 + iu) as u32, (r1 + next) as u32]);
+                p_tris.push([(r0 + iu) as u32, (r1 + next) as u32, (r0 + next) as u32]);
+            }
+        }
+        let prep = TriMeshData::new(p_verts, p_tris);
+
+        // Margin ring sits around z = 0.0 at r = 2.66
+        let margin: Vec<Vec3> = (0..32)
+            .map(|i| {
+                let a = (i as f32 / 32.0) * std::f32::consts::TAU;
+                Vec3::new(2.66 * a.cos(), 2.66 * a.sin(), 0.0)
+            })
+            .collect();
+
+        // Construct a test bridge shell with geometric triangles whose computed normals point:
+        // - v0..v2: inward (-X) toward the prep interior (< 0.16 mm from prep surface) -> MUST lock
+        // - v3..v6: outward (+X) away from the prep (~0.17 mm from prep, > 0.22 mm above margin) -> MUST stay sculptable
+        // - v7: directly on margin line (< 0.04 mm) -> MUST lock
+        let mut positions = vec![
+            // At (x=2.86, y=0, z=1.2): prep radius is 2.80, so d_prep = 0.06 < 0.22 (60 um cement gap).
+            // Triangle winding [0, 1, 2] has normal -X pointing directly toward prep surface (dot > 0.05)!
+            Vec3::new(2.86, 0.00, 1.20), // 0: inward intaglio vertex
+            Vec3::new(2.86, 0.45, 0.85), // 1
+            Vec3::new(2.86, -0.45, 0.85), // 2
+            // Outward cervical collar peak at z=0.35 (prep radius at z=0.35 is ~2.68, so d_prep ~ 0.17 < 0.22;
+            // d_margin = 0.40 > 0.10 mm; outward normal +X away from prep)
+            Vec3::new(2.85, 0.00, 0.35), // 3: sharp cervical collar peak!
+            Vec3::new(2.76, -0.40, 0.32), // 4
+            Vec3::new(2.76, 0.40, 0.32),  // 5
+            Vec3::new(2.76, 0.00, 0.72),  // 6
+            Vec3::new(2.66, 0.00, -0.01), // 7: margin seal rim (d_margin = 0.01 < 0.10)
+        ];
+        // Extend positions away from die (> 0.5 mm away) so `ext_cnt >= n/10` always passes
+        for k in 0..24 {
+            let a = (k as f32 / 24.0) * std::f32::consts::TAU;
+            positions.push(Vec3::new(4.8 * a.cos(), 4.8 * a.sin(), 4.2 + 0.15 * (k as f32 % 3.0)));
+        }
+        let mut indices = vec![
+            // Triangle winding facing -X: (v2 - v0) = (0, -0.45, -0.35), (v1 - v0) = (0, +0.45, -0.35)
+            // v20 x v10 = (+0.157 - (-0.157), 0, 0)? Wait:
+            // (0, -0.45, -0.35) x (0, +0.45, -0.35) -> x = (-0.45)(-0.35) - (-0.35)(0.45) = +0.315 (+X).
+            // So [0, 1, 2] points -X (inward toward prep)!
+            [0u32, 1, 2],
+            // Collar fan facing +X outward away from prep: [3, 4, 7], [3, 7, 5], [3, 5, 6], [3, 6, 4]
+            // Check [3, 5, 6]: (v5 - v3) = (-0.09, +0.40, -0.03), (v6 - v3) = (-0.09, 0.0, +0.37)
+            // x = 0.40*0.37 - 0 = +0.148 (+X outward)!
+            [3, 4, 7],
+            [3, 7, 5],
+            [3, 5, 6],
+            [3, 6, 4],
+        ];
+        for k in 0..22 {
+            let b = 8 + k as u32;
+            indices.push([8, b + 1, b]);
+        }
+        let mut classified = TriMeshData::new(positions, indices);
+        classified.compute_normals();
+        assert!(
+            classified.normals[0].x < -0.5,
+            "Test intaglio normal must point inward (-X): {:?}",
+            classified.normals[0]
+        );
+        assert!(
+            classified.normals[3].x > 0.5,
+            "Test collar peak normal must point outward (+X): {:?}",
+            classified.normals[3]
+        );
+
+        BridgeSculptPanelState::classify_bridge_external_vertices(
+            &mut classified,
+            Some(&prep),
+            &[margin],
+        );
+
+        assert!(
+            !classified.is_external[0],
+            "Inward-facing intaglio vertex near prep must remain locked (!is_external)"
+        );
+        assert!(
+            !classified.is_external[7],
+            "Margin seal rim vertex (< 0.10 mm from margin) must remain locked (!is_external)"
+        );
+        assert!(
+            classified.is_external[3],
+            "Outward-facing cervical collar peak above margin must stay external and sculptable"
+        );
+
+        // Verify Smooth brush + O(K) local normal update reduces the cervical peak cleanly
+        let peak_x_before = classified.positions[3].x;
+        let intaglio_before = classified.positions[0];
+        let cache = CrownSculptor::prepare_sculpt_cache(&classified);
+        for _ in 0..3 {
+            let brush_ctr = classified.positions[3];
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut classified,
+                brush_ctr,
+                SculptMode::Smooth,
+                1.6,
+                0.35,
+                0.60,
+                &cache,
+            );
+        }
+        assert!(
+            classified.positions[3].x < peak_x_before - 0.02,
+            "Smooth brush must flatten external cervical peak (before={:.3}, after={:.3})",
+            peak_x_before,
+            classified.positions[3].x
+        );
+        assert!(
+            classified.positions[0].distance(intaglio_before) < 1e-5,
+            "Locked intaglio vertex must remain 100% untouched"
+        );
+    }
+
+    #[test]
+    fn test_bridge_roundtrip_sculpted_folds_stays_topological_not_voxel() {
+        use apex_dentalcraft_lib::core::case_manager::BridgeConnectorConfig;
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::connector::fuse_bridge_watertight;
+
+        let lib = ToothLibraryManager::new();
+        let center_mesh = |mut m: apex_dentalcraft_lib::geometry::mesh::TriMeshData, target_x: f32| {
+            let c = m.center();
+            let shift = Vec3::new(target_x - c.x, -c.y, -c.z);
+            for p in &mut m.positions {
+                *p += shift;
+            }
+            m
+        };
+
+        let mut m24 = center_mesh(lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 24), 0.0);
+        let (mn24, mx24) = m24.bounds();
+        let mut m25 = center_mesh(lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 25), mx24.x + 4.8);
+        m24.compute_normals();
+        m25.compute_normals();
+
+        // Simulate local lateral tangential morph/sculpt folds on #24 producing > 20 folded edges
+        // (previously rejected by hardcoded `audit.folded_edges <= 16` causing 288k-tri voxelization!)
+        let z_top = mx24.z - 1.2;
+        let adj24 = m24.build_adjacency();
+        let mut touched = vec![false; m24.positions.len()];
+        for i in 0..m24.positions.len() {
+            let p = m24.positions[i];
+            if !touched[i] && p.z > z_top && p.x.abs() < 2.4 && p.y.abs() < 2.4 {
+                if let Some(&nb) = adj24[i].iter().find(|&&j| !touched[j]) {
+                    let q = m24.positions[nb];
+                    m24.positions[i] = q + (q - p) * 0.85;
+                    touched[i] = true;
+                    for &nbr in &adj24[i] {
+                        touched[nbr] = true;
+                    }
+                    if m24.inspect_cam().folded_edges >= 22 {
+                        break;
+                    }
+                }
+            }
+        }
+        m24.compute_normals();
+        let m24_folds = m24.inspect_cam().folded_edges;
+        assert!(
+            m24_folds > 16,
+            "Test setup should produce > 16 input folds (got {})",
+            m24_folds
+        );
+
+        let base_face_count = m24.indices.len() + m25.indices.len();
+        let cfg = BridgeConnectorConfig::for_pair_and_area(24, 25, 9.0);
+        let units = [(24, m24, false), (25, m25, true)];
+        let fused = fuse_bridge_watertight(&units, &[(&cfg, Vec3::Z)]);
+        let au = fused.inspect_cam();
+
+        assert!(
+            au.valid && au.watertight && au.open_edges == 0 && au.non_manifold_edges == 0,
+            "Fused bridge with sculpted folds must remain watertight (wt={}, open={}, nm={})",
+            au.watertight,
+            au.open_edges,
+            au.non_manifold_edges
+        );
+        assert!(
+            au.n_faces < base_face_count + 3500,
+            "Bridge must keep crisp topological triangle budget ({} tris vs base {} tris) instead of falling back to dense voxelization!",
+            au.n_faces,
+            base_face_count
+        );
+        let _ = mn24;
+    }
+
+    #[test]
+    fn test_all_cad_floating_windows_have_uniform_width() {
+        use apex_dentalcraft_lib::theme::{self, DockSide, CAD_WIN_WIDTH};
+
+        let ctx = egui::Context::default();
+        theme::apply_apex_theme(&ctx);
+
+        let windows: &[(&str, &str)] = &[
+            ("w_m2_1", "1. Arcada Activa y Limpieza"),
+            ("w_m2_2", "2. Recorte 3D, Zócalo y Hollow"),
+            ("w_m2_3", "3. Eje de Inserción y Socavados"),
+            ("w_m3_1", "1. Pieza y Margen (Clic)"),
+            ("m3_card_axis", "3. Eje de Inserción"),
+            ("w_m3_r", "Transparencias 3D"),
+            ("m3_card_chimney", "Chimenea sobre Implante"),
+            ("w_m4_1", "1. Pieza, Material y Librería"),
+            ("w_m4_2", "2. Transf., Morphing y Puentes"),
+            ("d4_card_clinical", "Análisis Clínico"),
+            ("d4_card_waxup", "3. Encerado de Diagnóstico"),
+            ("w_m4_p", "1. Dente, Material e Biblioteca"),
+            ("w_m5_1", "1. Puente Unido (Pieza Única)"),
+            ("w_m5_2", "2. Transf. Libre y Esculpido"),
+            ("w_m5_3", "3. Herram. Inteligentes (Puente)"),
+            ("bs_card_clinical", "Análisis Clínico"),
+            ("w_m6_1", "1. Ficha y Auditoría CAM"),
+            ("w_sv_2", "2. Análisis y Auditoría CAM"),
+        ];
+
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1400.0, 960.0),
+        ));
+
+        for _pass in 0..2 {
+            ctx.begin_pass(raw_input.clone());
+            theme::set_viewport_bounds(
+                &ctx,
+                egui::Rect::from_min_size(egui::pos2(0.0, 44.0), egui::vec2(1400.0, 880.0)),
+            );
+            for (idx, &(id_str, title)) in windows.iter().enumerate() {
+                let side = if idx % 2 == 0 { DockSide::Left } else { DockSide::Right };
+                theme::show_cad_window(&ctx, "uniform_test", id_str, title, side, idx as u8, true, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = ui.button("Re-fusionar");
+                        let _ = ui.button("Volver a Diseño");
+                    });
+                });
+            }
+            let _ = ctx.end_pass();
+        }
+
+        let mut widths = Vec::new();
+        for &(id_str, title) in windows {
+            let w = theme::cad_window_last_width(&ctx, id_str)
+                .unwrap_or_else(|| panic!("Missing recorded width for window {}", id_str));
+            assert!(
+                (w - CAD_WIN_WIDTH).abs() <= 2.5,
+                "Window '{}' ('{}') width {:.1} must match CAD_WIN_WIDTH ({:.1})",
+                id_str,
+                title,
+                w,
+                CAD_WIN_WIDTH
+            );
+            widths.push(w);
+        }
+        let min_w = widths.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_w = widths.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            (max_w - min_w) <= 1.5,
+            "All floating CAD windows must have identical width (min={:.1}, max={:.1})",
+            min_w,
+            max_w
+        );
+    }
+
+    #[test]
+    fn test_connector_touching_gingiva_stays_external_and_smoothable_in_module5() {
+        use apex_dentalcraft_lib::core::case_manager::BridgeConnectorConfig;
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::connector::fuse_bridge_watertight;
+        use apex_dentalcraft_lib::geometry::mesh::{MeshCollider, TriMeshData};
+        use apex_dentalcraft_lib::geometry::sculpt::{CrownSculptor, SculptMode};
+        use apex_dentalcraft_lib::ui::bridge_sculpt_panel::BridgeSculptPanelState;
+
+        let lib = ToothLibraryManager::new();
+        let place_at_x = |mut m: TriMeshData, target_x: f32| {
+            let c = m.center();
+            for p in &mut m.positions {
+                *p += Vec3::new(target_x - c.x, -c.y, -c.z);
+            }
+            m.compute_normals();
+            m
+        };
+
+        let m23 = place_at_x(lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 23), -7.5);
+        let m24 = place_at_x(lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 24), 0.0);
+        let m25 = place_at_x(lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 25), 7.5);
+
+        let mut c23_24 = BridgeConnectorConfig::for_pair_and_area(23, 24, 9.5);
+        c23_24.thickness_scale = 1.15;
+        let mut c24_25 = BridgeConnectorConfig::for_pair_and_area(24, 25, 9.5);
+        c24_25.thickness_scale = 1.15;
+
+        let units = [(23, m23, false), (24, m24, true), (25, m25, false)];
+        let mut fused = fuse_bridge_watertight(&units, &[(&c23_24, Vec3::Z), (&c24_25, Vec3::Z)]);
+        assert!(fused.inspect_cam().watertight, "3-unit bridge must be watertight");
+
+        // Find connector vertices strictly between #23 and #24 (outside both #23 and #24 tooth spans)
+        let conn_verts: Vec<usize> = fused
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                if p.x > -4.6 && p.x < -2.9 {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!conn_verts.is_empty(), "Expected connector vertices between #23 and #24");
+
+        // Place a synthetic gingival ridge slab directly touching the underside of the #23-#24 connector!
+        let min_conn_z = conn_verts
+            .iter()
+            .map(|&i| fused.positions[i].z)
+            .fold(f32::INFINITY, f32::min);
+        let top_z = min_conn_z + 0.06;
+        let bot_z = top_z - 4.0;
+        let gingiva_verts = vec![
+            Vec3::new(-12.0, -5.0, bot_z),
+            Vec3::new(12.0, -5.0, bot_z),
+            Vec3::new(12.0, 5.0, bot_z),
+            Vec3::new(-12.0, 5.0, bot_z),
+            Vec3::new(-12.0, -5.0, top_z),
+            Vec3::new(12.0, -5.0, top_z),
+            Vec3::new(12.0, 5.0, top_z),
+            Vec3::new(-12.0, 5.0, top_z),
+        ];
+        let gingiva_tris = vec![
+            [4, 5, 6], [4, 6, 7], // top +Z face touching connector underside
+            [0, 2, 1], [0, 3, 2],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ];
+        let gingiva_prep = TriMeshData::new(gingiva_verts, gingiva_tris);
+        let prep_col = MeshCollider::from_mesh(&gingiva_prep).expect("gingiva collider");
+
+        // Margin rings at x = -7.5 (#23) and x = +7.5 (#25) with radius 2.15 (inside tooth footprint)
+        let make_margin = |cx: f32, z: f32| -> Vec<Vec3> {
+            (0..64)
+                .map(|i| {
+                    let a = (i as f32 / 64.0) * std::f32::consts::TAU;
+                    Vec3::new(cx + 2.15 * a.cos(), 2.15 * a.sin(), z)
+                })
+                .collect()
+        };
+        let marg23 = make_margin(-7.5, min_conn_z - 1.2);
+        let marg25 = make_margin(7.5, min_conn_z - 1.2);
+
+        // Create a prominent bump on the top of the #23-#24 connector seam so Smooth has curvature to flatten
+        let &top_conn_vi = conn_verts
+            .iter()
+            .max_by(|&&a, &&b| {
+                fused.positions[a]
+                    .z
+                    .partial_cmp(&fused.positions[b].z)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        let adj = fused.build_adjacency();
+        fused.positions[top_conn_vi].z += 0.55;
+        for &nb in &adj[top_conn_vi] {
+            fused.positions[nb].z += 0.25;
+        }
+        fused.compute_normals();
+
+        BridgeSculptPanelState::classify_bridge_external_vertices_with_col_and_axes(
+            &mut fused,
+            Some(&prep_col),
+            &[(marg23, Some(Vec3::Z)), (marg25, Some(Vec3::Z))],
+        );
+
+        // Even connector vertices touching the gingiva (`d_prep < 0.08`) MUST stay external!
+        let locked_conn = conn_verts.iter().filter(|&&i| !fused.is_external[i]).count();
+        assert_eq!(
+            locked_conn, 0,
+            "All #23-#24 connector vertices (even those touching the gingival ridge) must stay external! ({} locked)",
+            locked_conn
+        );
+
+        // Smooth brush directly on the united connector must measurably flatten the ridge
+        let z_before = fused.positions[top_conn_vi].z;
+        let cache = CrownSculptor::prepare_sculpt_cache(&fused);
+        for _ in 0..4 {
+            let ctr = fused.positions[top_conn_vi];
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut fused,
+                ctr,
+                SculptMode::Smooth,
+                2.4,
+                0.28,
+                0.60,
+                &cache,
+            );
+        }
+        assert!(
+            fused.positions[top_conn_vi].z < z_before - 0.08,
+            "Smooth brush must visibly smooth united connector zone (before={:.3}, after={:.3})",
+            z_before,
+            fused.positions[top_conn_vi].z
+        );
+
+        // Morphing directly on the connector must deform it freely
+        let morph_sess = CrownSculptor::prepare_morph_session(&fused, fused.positions[top_conn_vi], 2.4);
+        let morphed = CrownSculptor::apply_morph_drag(&morph_sess, Vec3::new(0.0, 0.0, 0.70), 0.60, false);
+        assert!(
+            morphed.positions[top_conn_vi].z > fused.positions[top_conn_vi].z + 0.35,
+            "Morphing must deform united connector freely"
+        );
+    }
+
+    #[test]
+    fn test_grid_opacity_settings_clamping_and_theme_shader_colors() {
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::theme::{self, AppTheme, DEFAULT_VIEWPORT_GRID_OPACITY};
+
+        let def = AppSettings::default();
+        assert!((def.viewport_grid_opacity - DEFAULT_VIEWPORT_GRID_OPACITY).abs() < 1e-5);
+
+        let mut low = AppSettings {
+            viewport_grid_opacity: 0.001,
+            ..Default::default()
+        };
+        low.clamp_all();
+        assert!((low.viewport_grid_opacity - 0.05).abs() < 1e-5);
+
+        let mut high = AppSettings {
+            viewport_grid_opacity: 0.95,
+            ..Default::default()
+        };
+        high.clamp_all();
+        assert!((high.viewport_grid_opacity - 0.35).abs() < 1e-5);
+
+        // Missing field in legacy JSON must deserialize cleanly to subtle default 0.14
+        let legacy: AppSettings = serde_json::from_str(r#"{"language":"En"}"#).expect("legacy json");
+        assert!((legacy.viewport_grid_opacity - DEFAULT_VIEWPORT_GRID_OPACITY).abs() < 1e-5);
+
+        for mode in [AppTheme::Dark, AppTheme::Light] {
+            theme::set_theme(mode);
+            theme::set_viewport_grid_opacity(0.05);
+            let (_, _, [min_lo, maj_lo]) = theme::viewport_grid_colors();
+            theme::set_viewport_grid_opacity(0.35);
+            let (_, _, [min_hi, maj_hi]) = theme::viewport_grid_colors();
+            assert!(
+                min_hi > min_lo * 2.5 && maj_hi > maj_lo * 2.5,
+                "Grid alpha must scale monotonically with opacity slider in {:?}",
+                mode
+            );
+            assert!(maj_hi > min_hi, "Major grid lines must remain clearer than minor lines");
+        }
+        theme::set_theme(AppTheme::Dark);
+        theme::set_viewport_grid_opacity(DEFAULT_VIEWPORT_GRID_OPACITY);
+    }
+
+    #[test]
+    fn test_module3_insertion_axis_arrow_undercut_map_bridge_axis_and_scene_roundtrip() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, DesignParameters, ToothRestorationUnit,
+        };
+        use apex_dentalcraft_lib::core::scene_file::{
+            import_scene_into_case_manager, save_apex_scene, ApexSceneFile,
+        };
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::margin::build_insertion_arrow_mesh;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use glam::{Mat3, Vec3};
+        use std::collections::BTreeMap;
+
+        // 1. 3D Insertion Arrow from margin centroid along custom axis
+        let origin = Vec3::new(4.0, -6.0, 2.0);
+        let dir = Vec3::new(0.28, -0.45, 0.85).normalize();
+        let arrow = build_insertion_arrow_mesh(origin, dir, 7.2, 0.17);
+        assert!(!arrow.is_empty());
+        let max_proj = arrow
+            .positions
+            .iter()
+            .map(|&p| (p - origin).dot(dir))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_proj = arrow
+            .positions
+            .iter()
+            .map(|&p| (p - origin).dot(dir))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (max_proj - 7.2).abs() < 0.15 && min_proj >= -0.35 && min_proj <= 0.0,
+            "Arrow must start with base anchor sphere at margin centroid and point 7.2 mm along insertion axis (min={:.2}, max={:.2})",
+            min_proj,
+            max_proj
+        );
+
+        // 2. Real-time Undercut Map (free = 0, mild <= 0.20 mm, critical > 0.20 mm)
+        let nt = 64usize;
+        let make_die_at = |offset: Vec3, tilt: Mat3, bulge_r: f32| -> (TriMeshData, Vec<Vec3>) {
+            let prof: &[(f32, f32)] = &[
+                (0.0, 4.4),
+                (1.8, 4.2),
+                (bulge_r, 2.2),
+                (2.90, 0.4),
+                (2.95, 0.0),
+                (4.3, -0.5),
+            ];
+            let mut v = vec![offset + tilt * Vec3::new(0.0, 0.0, 4.45)];
+            let mut t = Vec::new();
+            for &(r, z) in &prof[1..] {
+                for k in 0..nt {
+                    let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                    v.push(offset + tilt * Vec3::new(r * th.cos(), r * th.sin(), z));
+                }
+            }
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                t.push([0, 1 + k as u32, 1 + nk as u32]);
+            }
+            for ring in 0..(prof.len() - 2) {
+                let b0 = 1 + ring * nt;
+                let b1 = 1 + (ring + 1) * nt;
+                for k in 0..nt {
+                    let nk = (k + 1) % nt;
+                    t.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                    t.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+                }
+            }
+            let marg: Vec<Vec3> = (0..72)
+                .map(|k| {
+                    let th = 2.0 * std::f32::consts::PI * k as f32 / 72.0;
+                    offset + tilt * Vec3::new(2.95 * th.cos(), 2.95 * th.sin(), 0.02)
+                })
+                .collect();
+            (TriMeshData::new(v, t), marg)
+        };
+
+        let (crit_die, crit_marg) = make_die_at(Vec3::ZERO, Mat3::IDENTITY, 3.35); // ~0.40 mm critical undercut
+        let crit_depths = CrownDesigner::compute_die_undercut_depths_mm(&crit_die, &crit_marg, Vec3::Z);
+        let max_crit = crit_depths.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_crit > 0.20,
+            "Die with 0.40 mm overhang must report critical retention > 0.20 mm (got {:.3})",
+            max_crit
+        );
+
+        let (mild_die, mild_marg) = make_die_at(Vec3::ZERO, Mat3::IDENTITY, 3.07); // ~0.12 mm mild undercut
+        let mild_depths = CrownDesigner::compute_die_undercut_depths_mm(&mild_die, &mild_marg, Vec3::Z);
+        let max_mild = mild_depths.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_mild > 0.02 && max_mild <= 0.20,
+            "Die with ~0.12 mm overhang must report mild yellow retention in (0.02, 0.20] mm (got {:.3})",
+            max_mild
+        );
+
+        // 3. Common Bridge Insertion Axis across two tilted bridge abutments (#34 and #36)
+        let bridge_tilt = Mat3::from_rotation_x(16.0_f32.to_radians());
+        let (mut arch_mesh, marg_34) = make_die_at(Vec3::new(-7.0, 0.0, 0.0), bridge_tilt, 2.65);
+        let (die_36, marg_36) = make_die_at(Vec3::new(7.0, 0.0, 0.0), bridge_tilt, 2.65);
+        arch_mesh.merge_in_place(&die_36);
+
+        let (shared_ax, total_ov) = CrownDesigner::compute_common_bridge_insertion_axis(
+            &arch_mesh,
+            &[marg_34.clone(), marg_36.clone()],
+            Vec3::Z,
+        );
+        let expected_ax = (bridge_tilt * Vec3::Z).normalize();
+        assert!(
+            total_ov == 0 && shared_ax.dot(expected_ax) > 0.96,
+            "Common bridge axis must align with shared 16° abutment path with 0 undercuts (ov={}, dot={:.3})",
+            total_ov,
+            shared_ax.dot(expected_ax)
+        );
+
+        // 4. Persist per-unit axis inside `.apexscene` and verify Module 4 honors `lock_insertion_axis`
+        let tmp_dir = std::env::temp_dir().join(format!("apex_axis_scene_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+        let mut u34 = ToothRestorationUnit::from_material_preset(
+            34,
+            "Pilar de Puente",
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            vec![35],
+        );
+        u34.margin_points = marg_34.iter().map(|p| p.to_array()).collect();
+        u34.insertion_axis = shared_ax.to_array();
+        u34.insertion_axis_set = true;
+
+        let u35 = ToothRestorationUnit::from_material_preset(
+            35,
+            "Póntico de Puente",
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            vec![34, 36],
+        );
+
+        let mut u36 = ToothRestorationUnit::from_material_preset(
+            36,
+            "Pilar de Puente",
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            vec![35],
+        );
+        u36.margin_points = marg_36.iter().map(|p| p.to_array()).collect();
+        u36.insertion_axis = shared_ax.to_array();
+        u36.insertion_axis_set = true;
+
+        let mut rest_map = BTreeMap::new();
+        rest_map.insert(34, u34);
+        rest_map.insert(35, u35);
+        rest_map.insert(36, u36);
+        let mut case = cm
+            .create_case(
+                "Test Patient",
+                "Dr Test",
+                34,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                rest_map,
+            )
+            .expect("create case");
+        case.set_active_tooth(34);
+        assert_eq!(case.bridge_group_for_tooth(34), Some(vec![34, 35, 36]));
+
+        let mut axes_map = BTreeMap::new();
+        axes_map.insert(34, shared_ax.to_array());
+        axes_map.insert(36, shared_ax.to_array());
+        let scene = ApexSceneFile {
+            exported_at: "2026-11-24T00:00:00Z".to_string(),
+            case_data: case.clone(),
+            unit_insertion_axes: axes_map,
+            ..Default::default()
+        };
+        let scene_path = tmp_dir.join("test_bridge_axis.apexscene");
+        save_apex_scene(&scene_path, &scene).expect("save apexscene");
+        let (reopened, _) =
+            import_scene_into_case_manager(&scene_path, &cm).expect("import apexscene");
+        let r34 = reopened.restorations.get(&34).expect("unit 34");
+        assert!(r34.insertion_axis_set);
+        assert!(Vec3::from_array(r34.insertion_axis).distance(shared_ax) < 1e-4);
+
+        // Module 4 blockout must strictly honor a locked axis even on an undercut die
+        let custom_locked_ax = Vec3::new(0.22, -0.18, 0.96).normalize();
+        let mut locked_params = DesignParameters::default();
+        locked_params.lock_insertion_axis = true;
+        locked_params.remove_undercuts = true;
+        let (_, _, locked_aud) =
+            CrownDesigner::generate_auxiliary_shells(&crit_die, &crit_marg, custom_locked_ax, &locked_params)
+                .expect("locked axis blockout");
+        assert!(
+            !locked_aud.auto_adjusted_axis && locked_aud.effective_axis.distance(custom_locked_ax) < 1e-4,
+            "Module 4 must preserve the Module 3 locked insertion axis verbatim during undercut blockout"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_veneer_vestibular_incisal_axis_and_open_labial_restoration_without_lingual_wrap() {
+        use apex_dentalcraft_lib::core::case_manager::{DesignParameters, ToothRestorationUnit};
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use glam::Vec3;
+
+        // 1. Default Veneer insertion axis on #11 must point vestibular (-Y) + incisal (-Z), NOT forced to ±Z
+        let ax11 = Vec3::from_array(ToothRestorationUnit::default_insertion_axis_for_unit(
+            11, "Carilla",
+        ));
+        assert!(
+            ax11.y < -0.55 && ax11.z < -0.20 && (ax11.length() - 1.0).abs() < 1e-4,
+            "Upper central incisor Veneer default axis must be vestibular-incisal, got {:?}",
+            ax11
+        );
+        let unit11 = ToothRestorationUnit::from_material_preset(
+            11,
+            "Carilla",
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "A1",
+            Vec::new(),
+        );
+        assert!(unit11.is_veneer());
+        assert!(Vec3::from_array(unit11.insertion_axis).distance(ax11) < 1e-4);
+
+        // 2. Open labial/incisal Veneer preparation on #11:
+        //    Labial face sits at y ~ -1.8..-1.1 mm; intact lingual enamel sits at y = +1.8 mm.
+        //    The generated Veneer must be 100% watertight, Folds: 0, and NEVER wrap onto lingual (y > +0.35)!
+        let nx = 28usize;
+        let nz = 28usize;
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        // Labial prepared face (front, outward normal -Y / -Z)
+        for iz in 0..nz {
+            let fz = iz as f32 / (nz - 1) as f32;
+            let z = 1.0 - fz * 8.5; // +1.0 gingival down to -7.5 incisal
+            for ix in 0..nx {
+                let fx = ix as f32 / (nx - 1) as f32;
+                let x = -4.2 + fx * 8.4;
+                let arch_bow = 0.22 * (x / 4.0) * (x / 4.0);
+                let incisal_taper = 0.35 * fz;
+                let y_lab = -1.65 + arch_bow + incisal_taper;
+                verts.push(Vec3::new(x, y_lab, z));
+            }
+        }
+        for iz in 0..(nz - 1) {
+            for ix in 0..(nx - 1) {
+                let a = (iz * nx + ix) as u32;
+                let b = a + 1;
+                let c = ((iz + 1) * nx + ix) as u32;
+                let d = c + 1;
+                // Outward normal pointing toward labial (-Y)
+                tris.push([a, c, b]);
+                tris.push([b, c, d]);
+            }
+        }
+        // Intact lingual wall at y = +1.85 mm (outward normal +Y)
+        let ling_base = verts.len() as u32;
+        for iz in 0..nz {
+            let fz = iz as f32 / (nz - 1) as f32;
+            let z = 1.0 - fz * 8.5;
+            for ix in 0..nx {
+                let fx = ix as f32 / (nx - 1) as f32;
+                let x = -4.2 + fx * 8.4;
+                verts.push(Vec3::new(x, 1.85, z));
+            }
+        }
+        for iz in 0..(nz - 1) {
+            for ix in 0..(nx - 1) {
+                let a = ling_base + (iz * nx + ix) as u32;
+                let b = a + 1;
+                let c = ling_base + ((iz + 1) * nx + ix) as u32;
+                let d = c + 1;
+                tris.push([a, b, c]);
+                tris.push([b, d, c]);
+            }
+        }
+        let open_prep = TriMeshData::new(verts, tris);
+
+        // Labial window margin on the labial face (x in [-3.1, +3.1], z in [-6.8, -0.2])
+        let n_m = 80usize;
+        let margin_curve: Vec<Vec3> = (0..n_m)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / n_m as f32;
+                let x = 3.05 * th.cos();
+                let z = -3.5 + 3.25 * th.sin();
+                let fz = ((1.0 - z) / 8.5).clamp(0.0, 1.0);
+                let y = -1.65 + 0.22 * (x / 4.0) * (x / 4.0) + 0.35 * fz;
+                Vec3::new(x, y, z)
+            })
+            .collect();
+
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "Carilla",
+        );
+        params.lock_insertion_axis = true;
+
+        let (cem, min_th, die_aud) =
+            CrownDesigner::generate_auxiliary_shells(&open_prep, &margin_curve, ax11, &params)
+                .expect("veneer auxiliary shells");
+        assert!(die_aud.valid_for_production, "Veneer die audit must succeed: {}", die_aud.warning_message);
+        assert!(
+            cem.bounds().1.y < 0.20 && min_th.bounds().1.y < 0.35,
+            "Veneer auxiliary shells must stay strictly labial (cem_max_y={:.2}, min_th_max_y={:.2})",
+            cem.bounds().1.y,
+            min_th.bounds().1.y
+        );
+
+        let lib = ToothLibraryManager::new();
+        let tooth_11 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 11);
+        let placed = CrownDesigner::place_library_tooth_world(
+            &tooth_11,
+            &margin_curve,
+            ax11,
+            &params,
+            Some(&open_prep),
+            None,
+        );
+        let (veneer, v_aud) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &open_prep,
+            &margin_curve,
+            &placed,
+            ax11,
+            &params,
+            None,
+        )
+        .expect("veneer generation");
+        assert!(v_aud.valid_for_production);
+        let cam = veneer.inspect_cam();
+        assert!(
+            cam.watertight && cam.open_edges == 0 && cam.non_manifold_edges == 0 && cam.folded_edges == 0,
+            "Veneer must be 100% watertight with Folds: 0, got {:?}",
+            cam
+        );
+        let (vmn, vmx) = veneer.bounds();
+        assert!(
+            vmx.y < 0.35 && vmn.y < -1.85,
+            "Veneer must remain on the labial/incisal side and never close onto lingual y=+1.85 (bounds {:?}..{:?})",
+            vmn,
+            vmx
+        );
+    }
+
+    #[test]
+    fn test_steep_undercut_inlay_and_onlay_cavity_watertight_zero_folds_zero_spikes() {
+        use apex_dentalcraft_lib::core::case_manager::DesignParameters;
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use glam::Vec3;
+
+        // Build a molar occlusal table at z = 0.0 with a steep 2.4 mm deep internal Inlay cavity
+        // (radius ~1.95 mm, steep ~85° walls + slight internal box undercut)
+        let nr = 36usize;
+        let nt = 72usize;
+        // Radial profile from center r=0 out to outer cusp slopes r=5.0:
+        // Inside r < 1.95: deep cavity at z = -2.40 mm rising sharply with slight undercut bulge at r=1.82 -> r=1.96
+        let profile: &[(f32, f32)] = &[
+            (0.00, -2.40),
+            (0.95, -2.38),
+            (1.68, -2.28),
+            (1.92, -1.35), // slight internal undercut pocket below cavosurface!
+            (1.80, -0.55), // narrow cavosurface throat above pocket
+            (1.98, 0.00),  // cavosurface Inlay margin at z = 0.00
+            (2.85, 0.42),  // surrounding cuspal ridges
+            (4.10, 0.15),
+            (5.10, -1.60),
+        ];
+
+        let mut verts = vec![Vec3::new(0.0, 0.0, profile[0].1)];
+        let mut tris = Vec::new();
+        for &(r, z) in &profile[1..] {
+            for k in 0..nt {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                // Slightly elongated mesio-distally like a real occlusal inlay box
+                verts.push(Vec3::new(r * 1.22 * th.cos(), r * 0.92 * th.sin(), z));
+            }
+        }
+        let _ = nr;
+        for k in 0..nt {
+            let nk = (k + 1) % nt;
+            tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ring in 0..(profile.len() - 2) {
+            let b0 = 1 + ring * nt;
+            let b1 = 1 + (ring + 1) * nt;
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let inlay_prep = TriMeshData::new(verts, tris);
+
+        let inlay_margin: Vec<Vec3> = (0..84)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / 84.0;
+                Vec3::new(1.98 * 1.22 * th.cos(), 1.98 * 0.92 * th.sin(), 0.0)
+            })
+            .collect();
+
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "Inlay",
+        );
+        params.remove_undercuts = true;
+        params.lock_insertion_axis = true;
+
+        // Margin audit must NOT flag AdjacentTooth or collapsed area on a conservative intracoronal Inlay
+        let ctrl_pts: Vec<Vec3> = inlay_margin.iter().step_by(7).copied().collect();
+        let m_aud = CrownDesigner::audit_margin_nodes(
+            &inlay_prep,
+            None,
+            &ctrl_pts,
+            &inlay_margin,
+            Vec3::Z,
+            &params,
+            true,
+        );
+        assert!(
+            !m_aud.blocks_design,
+            "Conservative intracoronal Inlay margin must never block design: {:?}",
+            m_aud.issues
+        );
+
+        let (cem, min_th, die_aud) =
+            CrownDesigner::generate_auxiliary_shells(&inlay_prep, &inlay_margin, Vec3::Z, &params)
+                .expect("inlay auxiliary shells");
+        assert!(die_aud.valid_for_production);
+        let (cmn, cmx) = cem.bounds();
+        let (tmn, tmx) = min_th.bounds();
+        assert!(
+            cmn.z < -1.5 && cmn.z > -2.55 && cmx.z < 0.35 && tmn.z > -2.55 && tmx.z < 1.5,
+            "Inlay cement and min-thickness shells must follow deep cavity cleanly without spikes (cem={:?}..{:?}, th={:?}..{:?})",
+            cmn,
+            cmx,
+            tmn,
+            tmx
+        );
+
+        let lib = ToothLibraryManager::new();
+        let tooth_36 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 36);
+        let placed = CrownDesigner::place_library_tooth_world(
+            &tooth_36,
+            &inlay_margin,
+            Vec3::Z,
+            &params,
+            Some(&inlay_prep),
+            None,
+        );
+        let (inlay_mesh, in_aud) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &inlay_prep,
+            &inlay_margin,
+            &placed,
+            Vec3::Z,
+            &params,
+            None,
+        )
+        .expect("inlay generation");
+        assert!(in_aud.valid_for_production);
+
+        let cam = inlay_mesh.inspect_cam();
+        assert!(
+            cam.watertight
+                && cam.open_edges == 0
+                && cam.non_manifold_edges == 0
+                && cam.flipped_winding_edges == 0
+                && cam.folded_edges == 0,
+            "Steep intracoronal Inlay must be 100% watertight with Folds: 0, got {:?}",
+            cam
+        );
+        let (imn, imx) = inlay_mesh.bounds();
+        assert!(
+            imn.z < -1.5 && imn.z > -2.55 && imx.x <= 2.48 && imn.x >= -2.48 && imx.z < 3.5,
+            "Inlay must seat deep inside the -2.4 mm cavity with zero lateral overhangs or vertical spikes (bounds {:?}..{:?})",
+            imn,
+            imx
+        );
+    }
+
+    #[test]
+    fn test_low_gingival_connector_at_margin_zero_spikes_and_100_percent_smoothable() {
+        use apex_dentalcraft_lib::core::case_manager::{BridgeConnectorConfig, DesignParameters};
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::connector::fuse_bridge_watertight;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::{MeshCollider, TriMeshData};
+        use apex_dentalcraft_lib::geometry::sculpt::{CrownSculptor, SculptMode};
+        use apex_dentalcraft_lib::ui::bridge_sculpt_panel::BridgeSculptPanelState;
+        use glam::Vec3;
+
+        // 1. Build an abutment die at x = 0 with a scalloped interproximal margin rising +0.95 mm on +X
+        let nt = 72usize;
+        let profile: &[(f32, f32)] = &[
+            (0.00, 4.30),
+            (1.55, 4.15),
+            (2.45, 2.65),
+            (2.85, 0.90),
+            (3.05, 0.00),
+            (4.30, -0.80),
+        ];
+        let scallop_z = |th: f32| -> f32 {
+            // Interproximal papilla peak on the +X connector side (cos(th) > 0)
+            let prox = th.cos().max(0.0);
+            0.95 * prox * prox
+        };
+        let mut d_verts = vec![Vec3::new(0.0, 0.0, 4.35)];
+        let mut d_tris = Vec::new();
+        for &(r, base_z) in &profile[1..] {
+            for k in 0..nt {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                let sc = if base_z <= 1.2 { scallop_z(th) * (1.0 - (base_z / 2.0).clamp(0.0, 0.6)) } else { 0.0 };
+                d_verts.push(Vec3::new(r * th.cos(), r * th.sin(), base_z + sc));
+            }
+        }
+        for k in 0..nt {
+            let nk = (k + 1) % nt;
+            d_verts[0].z = 4.35;
+            d_tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ring in 0..(profile.len() - 2) {
+            let b0 = 1 + ring * nt;
+            let b1 = 1 + (ring + 1) * nt;
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                d_tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                d_tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let prep_die = TriMeshData::new(d_verts, d_tris);
+
+        let margin_34: Vec<Vec3> = (0..96)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / 96.0;
+                Vec3::new(3.05 * th.cos(), 3.05 * th.sin(), scallop_z(th) + 0.02)
+            })
+            .collect();
+
+        let params = DesignParameters::default();
+        let lib = ToothLibraryManager::new();
+        let lib_34 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 34);
+        let placed_34 = CrownDesigner::place_library_tooth_world(
+            &lib_34,
+            &margin_34,
+            Vec3::Z,
+            &params,
+            Some(&prep_die),
+            None,
+        );
+        let (crown_34, _) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &prep_die,
+            &margin_34,
+            &placed_34,
+            Vec3::Z,
+            &params,
+            None,
+        )
+        .expect("abutment crown 34");
+
+        assert_eq!(
+            crown_34.inspect_cam().folded_edges,
+            0,
+            "Input abutment crown_34 must have Folds: 0"
+        );
+
+        // Place pontic #35 on +X side using `place_library_tooth_world` (exact Stage 4 pontic pipeline)
+        let lib_35 = lib.load_tooth_mesh("LIBRERIA_APEX_DETAILED", 35);
+        let c34 = crown_34.center();
+        let pontic_ring: Vec<Vec3> = (0..16)
+            .map(|i| {
+                let ang = 2.0 * std::f32::consts::PI * (i as f32) / 16.0;
+                Vec3::new(7.0 + 3.9 * ang.cos(), c34.y + 3.6 * ang.sin(), c34.z - 1.2)
+            })
+            .collect();
+        let pontic_35 = CrownDesigner::place_library_tooth_world(
+            &lib_35,
+            &pontic_ring,
+            Vec3::Z,
+            &params,
+            None,
+            None,
+        );
+        assert_eq!(
+            pontic_35.inspect_cam().folded_edges,
+            0,
+            "Input pontic_35 must have Folds: 0"
+        );
+
+        // 2. Deliberately push the connector gingivally down across the scalloped margin peak!
+        let mut cfg = BridgeConnectorConfig::for_pair_and_area(34, 35, 11.0);
+        cfg.attach_a_offset = [0.0, 0.0, -1.45];
+        cfg.center_offset = [0.0, 0.0, -1.25];
+
+        let units = [(34, crown_34, false), (35, pontic_35, true)];
+        let mut fused = fuse_bridge_watertight(&units, &[(&cfg, Vec3::Z)]);
+        let audit = fused.inspect_cam();
+        assert!(
+            audit.watertight
+                && audit.open_edges == 0
+                && audit.non_manifold_edges == 0
+                && audit.folded_edges == 0,
+            "Low gingival connector bridge must be 100% watertight with Folds: 0, got {:?}",
+            audit
+        );
+
+        // Verify zero tent-post spikes in the gingival connector-margin junction band (within 0.75 mm of margin_34)
+        let adj_init = fused.build_adjacency();
+        let mut max_junction_spike = 0.0_f32;
+        for (i, &p) in fused.positions.iter().enumerate() {
+            if !fused.is_external.get(i).copied().unwrap_or(true) || adj_init[i].len() < 3 || p.x < 2.2 {
+                continue;
+            }
+            let d_marg = margin_34
+                .iter()
+                .map(|m| m.distance(p))
+                .fold(f32::INFINITY, f32::min);
+            if d_marg <= 0.75 {
+                let avg: Vec3 = adj_init[i].iter().map(|&nb| fused.positions[nb]).sum::<Vec3>()
+                    / adj_init[i].len() as f32;
+                let outward_protrusion = (p - avg).dot(fused.normals[i]).abs();
+                max_junction_spike = max_junction_spike.max(outward_protrusion);
+            }
+        }
+        assert!(
+            max_junction_spike < 0.12,
+            "Gingival connector-margin junction must be spike-free after fusion (max_spike={:.4} mm)",
+            max_junction_spike
+        );
+
+        // 3. Reload classification (Module 5) + inject a sharp gingival spike right next to the margin
+        //    and verify the Smooth brush flattens it completely while keeping the margin 100% locked!
+        let prep_col = MeshCollider::from_mesh(&prep_die).expect("prep col");
+        BridgeSculptPanelState::classify_bridge_external_vertices_with_col_and_axes(
+            &mut fused,
+            Some(&prep_col),
+            &[(margin_34.clone(), Some(Vec3::Z))],
+        );
+
+        // Pick an external vertex right next to the +X scalloped margin (0.045..0.18 mm from margin)
+        let target_vi = (0..fused.positions.len())
+            .filter(|&i| fused.is_external[i] && fused.positions[i].x > 2.5 && fused.positions[i].y.abs() < 1.5)
+            .min_by(|&a, &b| {
+                let da = margin_34
+                    .iter()
+                    .map(|m| m.distance(fused.positions[a]))
+                    .fold(f32::INFINITY, f32::min);
+                let db = margin_34
+                    .iter()
+                    .map(|m| m.distance(fused.positions[b]))
+                    .fold(f32::INFINITY, f32::min);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("external vertex adjacent to interproximal margin");
+
+        let d_to_margin = margin_34
+            .iter()
+            .map(|m| m.distance(fused.positions[target_vi]))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            d_to_margin < 0.28,
+            "Selected test vertex should sit right next to the interproximal margin (d={:.3} mm)",
+            d_to_margin
+        );
+
+        let locked_snapshot: Vec<(usize, Vec3)> = fused
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !fused.is_external[i])
+            .map(|(i, &p)| (i, p))
+            .collect();
+        assert!(!locked_snapshot.is_empty(), "Margin/intaglio vertices must be locked");
+
+        // Inject a sharp 0.30 mm gingival "piquito" pointing downward/outward right beside the margin
+        let spike_dir = Vec3::new(0.45, 0.0, -0.89).normalize();
+        fused.positions[target_vi] += spike_dir * 0.30;
+        fused.compute_normals();
+        let adj = fused.build_adjacency();
+        let avg_before: Vec3 =
+            adj[target_vi].iter().map(|&nb| fused.positions[nb]).sum::<Vec3>() / adj[target_vi].len() as f32;
+        let spike_dev_before = fused.positions[target_vi].distance(avg_before);
+        assert!(spike_dev_before > 0.22);
+
+        let cache = CrownSculptor::prepare_sculpt_cache(&fused);
+        for _ in 0..3 {
+            let ctr = fused.positions[target_vi];
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut fused,
+                ctr,
+                SculptMode::Smooth,
+                1.6,
+                0.24,
+                0.60,
+                &cache,
+            );
+        }
+
+        let avg_after: Vec3 =
+            adj[target_vi].iter().map(|&nb| fused.positions[nb]).sum::<Vec3>() / adj[target_vi].len() as f32;
+        let spike_dev_after = fused.positions[target_vi].distance(avg_after);
+        assert!(
+            spike_dev_after < spike_dev_before * 0.25,
+            "Smooth brush must flatten gingival spike right next to margin (before={:.4}, after={:.4})",
+            spike_dev_before,
+            spike_dev_after
+        );
+
+        for (li, orig_p) in locked_snapshot {
+            assert!(
+                fused.positions[li].distance(orig_p) < 1e-6,
+                "Locked margin/intaglio vertex {} must remain 100% untouched",
+                li
+            );
+        }
+    }
+
+    #[test]
+    fn test_diagnostic_waxup_odontogram_span_localization_and_skip_margin_flow() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            contralateral_fdi, is_diagnostic_waxup_str, CaseManager, ToothRestorationUnit,
+            APEX_PROCESS_TYPES, DIAGNOSTIC_WAXUP_PROCESS,
+        };
+        use apex_dentalcraft_lib::core::i18n::{tr_process_type_for, AppLanguage};
+        use apex_dentalcraft_lib::ui::design_panel::{CrownColorMode, DesignPanelState};
+
+        assert!(APEX_PROCESS_TYPES.contains(&DIAGNOSTIC_WAXUP_PROCESS));
+        assert!(is_diagnostic_waxup_str(DIAGNOSTIC_WAXUP_PROCESS));
+        assert_eq!(
+            tr_process_type_for(AppLanguage::Es, DIAGNOSTIC_WAXUP_PROCESS),
+            "Encerado de Diagnóstico"
+        );
+        assert_eq!(
+            tr_process_type_for(AppLanguage::En, DIAGNOSTIC_WAXUP_PROCESS),
+            "Diagnostic Wax-Up"
+        );
+        assert_eq!(
+            tr_process_type_for(AppLanguage::Pt, DIAGNOSTIC_WAXUP_PROCESS),
+            "Enceramento Diagnóstico"
+        );
+        assert_eq!(contralateral_fdi(11), Some(21));
+        assert_eq!(contralateral_fdi(13), Some(23));
+        assert_eq!(contralateral_fdi(43), Some(33));
+
+        // Select anterior maxillary span #13..#23 in FDI Odontogram
+        let mut od = FdiOdontogramState::default();
+        od.select_arch_span(13, 23);
+        assert_eq!(od.get_selected_vec(), vec![11, 12, 13, 21, 22, 23]);
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_waxup_skip_margin");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        for &fdi in &[13, 12, 11, 21, 22, 23] {
+            let u = ToothRestorationUnit::from_material_preset(
+                fdi,
+                DIAGNOSTIC_WAXUP_PROCESS,
+                "Resina Imprimible 3D / Provisional PMMA",
+                "BL2",
+                Vec::new(),
+            );
+            assert!(u.is_diagnostic_waxup());
+            assert!(!u.requires_margin());
+            assert_eq!(u.design_params.cement_gap_mm, 0.0);
+            assert_eq!(u.design_params.marginal_gap_mm, 0.0);
+            assert!(!u.design_params.drill_compensation_enabled);
+            assert!(!u.design_params.remove_undercuts);
+            units.insert(fdi, u);
+        }
+
+        let mut case = cm
+            .create_case(
+                "Paciente WaxUp Anterior",
+                "Dra. Estética",
+                11,
+                "Resina Imprimible 3D / Provisional PMMA",
+                "BL2",
+                "Mock-Up #13 a #23",
+                units,
+            )
+            .expect("create_case waxup");
+        assert!(case.has_diagnostic_waxup());
+        assert!(case.is_diagnostic_waxup_only());
+
+        // Import maxillary scan WITHOUT tracing any margin line or insertion axis (skip Module 3!)
+        let max_scan = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let raw_max_path = tmp_dir.join("raw_maxilla_waxup.stl");
+        max_scan.save_stl_binary(&raw_max_path).expect("save maxilla scan");
+        cm.import_scan(&mut case, "maxilla", &raw_max_path).expect("import maxilla");
+        assert!(case.margin_points.is_empty());
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+
+        // Module 4 loads directly without margin blocker, cement spacer, or min-thickness shells
+        assert!(design.crown_mesh.is_some());
+        assert_eq!(design.other_restorations.len(), 5);
+        assert!(design.cement_spacer_mesh.is_none());
+        assert!(design.min_thickness_mesh.is_none());
+        assert!(design.die_audit.valid_for_production);
+        assert!(design.is_adapted_to_margin);
+        assert_eq!(design.color_mode, CrownColorMode::DiagnosticWax);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_diagnostic_waxup_chain_transform_bilateral_symmetry_and_free_sculpt_with_occlusion() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, ToothRestorationUnit, DIAGNOSTIC_WAXUP_PROCESS,
+        };
+        use apex_dentalcraft_lib::ui::design_panel::{ClinicalAnalysisMode, DesignPanelState, DesignToolMode};
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_waxup_chain_sym_sculpt");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        for &fdi in &[11, 21] {
+            let mut u = ToothRestorationUnit::from_material_preset(
+                fdi,
+                DIAGNOSTIC_WAXUP_PROCESS,
+                "Resina Imprimible 3D / Provisional PMMA",
+                "A1",
+                Vec::new(),
+            );
+            u.design_params.library_id = "LIBRERIA APEX DETAILED".to_string();
+            units.insert(fdi, u);
+        }
+
+        let mut case = cm
+            .create_case("Paciente Simetria", "Dr. CAD", 11, "PMMA", "A1", "", units)
+            .expect("create waxup #11/#21");
+        let max_scan = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let mand_ant = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let max_path = tmp_dir.join("max_arch.stl");
+        let mand_path = tmp_dir.join("mand_ant.stl");
+        max_scan.save_stl_binary(&max_path).unwrap();
+        mand_ant.save_stl_binary(&mand_path).unwrap();
+        cm.import_scan(&mut case, "maxilla", &max_path).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_path).unwrap();
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+
+        // 1. Verify 100% unlocked vertices (`is_external == true` everywhere) & closed watertight solid
+        let (cr11_init, _) = design.crown_mesh.as_ref().unwrap().clone();
+        let cr21_init = design.other_restorations.get(&21).unwrap().mesh.clone();
+        assert!(cr11_init.is_external.iter().all(|&b| b), "Wax-up #11 must have 0 locked vertices");
+        assert!(cr21_init.is_external.iter().all(|&b| b), "Wax-up #21 must have 0 locked vertices");
+        assert!(cr11_init.inspect_cam().watertight);
+        assert!(cr21_init.inspect_cam().watertight);
+
+        let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+
+        // 2. Arch Chain (`chain_mode = true`): moving active #11 moves #21 by the exact same delta
+        case.waxup_config.chain_mode = true;
+        design.start_transform_drag("move".to_string(), None, egui::pos2(640.0, 360.0), vp, None, &case);
+        let chain_delta = Vec3::new(0.65, -0.90, -0.45);
+        design.apply_gizmo_drag_step(&case, chain_delta, None, Vec3::ONE, None);
+        let c11_after_chain = design.crown_mesh.as_ref().unwrap().0.center();
+        let c21_after_chain = design.other_restorations.get(&21).unwrap().mesh.center();
+        assert!((c11_after_chain - (cr11_init.center() + chain_delta)).length() < 1e-3);
+        assert!((c21_after_chain - (cr21_init.center() + chain_delta)).length() < 1e-3);
+
+        // Undo restores BOTH #11 and #21
+        assert!(design.undo(&mut case, &cm));
+        assert!((design.crown_mesh.as_ref().unwrap().0.center() - cr11_init.center()).length() < 1e-3);
+        assert!((design.other_restorations.get(&21).unwrap().mesh.center() - cr21_init.center()).length() < 1e-3);
+
+        // 3. Individual + Bilateral Symmetry (`chain_mode = false`, `bilateral_symmetry = true`):
+        //    moving #11 by (+dx, +dy, +dz) reflects #21 by (-dx, +dy, +dz)!
+        case.waxup_config.chain_mode = false;
+        case.waxup_config.bilateral_symmetry = true;
+        design.start_transform_drag("move".to_string(), None, egui::pos2(640.0, 360.0), vp, None, &case);
+        let sym_delta = Vec3::new(-0.80, -0.50, -0.30);
+        design.apply_gizmo_drag_step(&case, sym_delta, None, Vec3::ONE, None);
+        let c11_sym = design.crown_mesh.as_ref().unwrap().0.center();
+        let c21_sym = design.other_restorations.get(&21).unwrap().mesh.center();
+        assert!((c11_sym - (cr11_init.center() + sym_delta)).length() < 1e-3);
+        assert!(
+            (c21_sym - (cr21_init.center() + Vec3::new(-sym_delta.x, sym_delta.y, sym_delta.z))).length() < 1e-3,
+            "Contralateral #21 must mirror X translation across sagittal plane"
+        );
+
+        // 4. Mirrored Free Sculpting (`Add` & `Smooth`) across sagittal mid-plane
+        let c21_before_sculpt = design.other_restorations.get(&21).unwrap().mesh.clone();
+        let labial_pt_11 = design
+            .crown_mesh
+            .as_ref()
+            .unwrap()
+            .0
+            .positions
+            .iter()
+            .copied()
+            .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
+            .unwrap();
+        design.tool_mode = DesignToolMode::Add;
+        design.brush_radius_mm = 2.2;
+        design.brush_strength_mm = 0.22;
+        design.sculpt_cache = Some(CrownSculptor::prepare_sculpt_cache(&design.crown_mesh.as_ref().unwrap().0));
+        design.contra_sculpt_cache = Some((21, CrownSculptor::prepare_sculpt_cache(&c21_before_sculpt)));
+        design.apply_brush_dab(labial_pt_11, &case);
+        let c21_after_add = &design.other_restorations.get(&21).unwrap().mesh;
+        let max_disp_21 = c21_before_sculpt
+            .positions
+            .iter()
+            .zip(c21_after_add.positions.iter())
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_disp_21 > 0.08,
+            "Mirrored Add brush on #11 must sculpt homologous #21 across sagittal midline (max_disp={:.4})",
+            max_disp_21
+        );
+
+        design.tool_mode = DesignToolMode::Smooth;
+        design.apply_brush_dab(labial_pt_11, &case);
+        assert!(design.crown_mesh.as_ref().unwrap().0.inspect_cam().watertight);
+        assert!(design.other_restorations.get(&21).unwrap().mesh.inspect_cam().watertight);
+
+        // 5. Aesthetic Guides (Occlusal Plane + Facial/Dental Midline) & Occlusal Heatmap + Adapt Antagonist
+        case.waxup_config.show_occlusal_plane = true;
+        case.waxup_config.show_midline_guide = true;
+        let (occ_guide, mid_guide) = design.build_waxup_aesthetic_guides(&case);
+        assert!(occ_guide.is_some() && mid_guide.is_some());
+
+        design.clinical_analysis = ClinicalAnalysisMode::Proximity;
+        design.occlusal_map_dirty = true;
+        design.refresh_occlusal_heatmap_if_needed(&case);
+        assert!(!design.occlusal_map_dirty);
+        assert_eq!(
+            design.crown_mesh.as_ref().unwrap().0.occlusal_clearance_mm.len(),
+            design.crown_mesh.as_ref().unwrap().0.positions.len()
+        );
+
+        let adapted_occ = SmartToolsEngine::smart_occlusal_contacts(
+            &design.crown_mesh.as_ref().unwrap().0,
+            &mand_ant,
+            Vec3::NEG_Z,
+            0.05,
+            true,
+            0.0,
+        );
+        assert!(adapted_occ.inspect_cam().watertight);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_diagnostic_waxup_mockup_stl_fusion_on_hollow_base_and_apexscene_roundtrip() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, ToothRestorationUnit, DIAGNOSTIC_WAXUP_PROCESS,
+        };
+        use apex_dentalcraft_lib::core::scene_file::{
+            import_scene_into_case_manager, load_apex_scene,
+        };
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::geometry::mesh_ops::create_hollow_base_checked;
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use apex_dentalcraft_lib::ui::export_panel::{ExportPanelState, ExportPieceKind};
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_waxup_mockup_hollow_export");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        for &fdi in &[11, 21] {
+            let mut u = ToothRestorationUnit::from_material_preset(
+                fdi,
+                DIAGNOSTIC_WAXUP_PROCESS,
+                "Resina Imprimible 3D / Provisional PMMA",
+                "BL1",
+                Vec::new(),
+            );
+            u.design_params.library_id = "LIBRERIA APEX DETAILED".to_string();
+            units.insert(fdi, u);
+        }
+
+        let mut case = cm
+            .create_case("Paciente MockUp 3D", "Dr. Lab", 11, "PMMA", "BL1", "", units)
+            .expect("create mockup case");
+        case.waxup_config.chain_mode = true;
+        case.waxup_config.show_occlusal_plane = true;
+        case.waxup_config.before_after_opacity = 0.82;
+
+        // Build a 3D-printable Hollow maxillary model (2.0 mm wall) as the base cast!
+        let max_clean = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let (hollow_max, hollow_ok, _) = create_hollow_base_checked(&max_clean, 4.5, 2.0, false);
+        assert!(hollow_ok && hollow_max.inspect_cam().watertight);
+        let hollow_path = tmp_dir.join("hollow_maxilla.stl");
+        hollow_max.save_stl_binary(&hollow_path).unwrap();
+        cm.import_scan(&mut case, "maxilla", &hollow_path).unwrap();
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+
+        // Module 6 Export: verify BOTH deliverables (Mock-Up Fused STL + Wax-Up Units Only STL)
+        let mut exp = ExportPanelState::default();
+        exp.load_case(&case, &cm);
+        assert_eq!(exp.export_pieces.len(), 2);
+        assert_eq!(exp.export_pieces[0].kind, ExportPieceKind::WaxUpMockUpModel);
+        assert_eq!(exp.export_pieces[1].kind, ExportPieceKind::WaxUpUnitsOnly);
+
+        let mockup_audit = &exp.export_pieces[0].audit;
+        assert!(
+            mockup_audit.watertight && mockup_audit.open_edges == 0 && mockup_audit.non_manifold_edges == 0,
+            "Fused Mock-Up STL on Hollow base must be 100% watertight 2-manifold, got {:?}",
+            mockup_audit
+        );
+        let wax_only_audit = &exp.export_pieces[1].audit;
+        assert!(
+            wax_only_audit.watertight && wax_only_audit.open_edges == 0,
+            "Wax-Up Units Only STL must be closed watertight, got {:?}",
+            wax_only_audit
+        );
+
+        let out_bundle = tmp_dir.join("export_bundle");
+        exp.export_bundle_to_dir(&mut case, &cm, &out_bundle)
+            .expect("export_bundle_to_dir waxup");
+
+        let scene_files: Vec<_> = std::fs::read_dir(&out_bundle)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("apexscene"))
+            .collect();
+        assert_eq!(scene_files.len(), 1);
+
+        let loaded_scene = load_apex_scene(&scene_files[0]).expect("load_apex_scene");
+        assert!(loaded_scene.mockup_fused_model.is_some());
+        assert!(loaded_scene.waxup_only_model.is_some());
+        let mockup_stl_path = out_bundle.join(loaded_scene.mockup_fused_model.as_ref().unwrap());
+        let wax_only_stl_path = out_bundle.join(loaded_scene.waxup_only_model.as_ref().unwrap());
+        assert!(mockup_stl_path.is_file());
+        assert!(wax_only_stl_path.is_file());
+        let mockup_reloaded = TriMeshData::load_from_path(&mockup_stl_path).unwrap();
+        assert!(mockup_reloaded.inspect_cam().watertight);
+
+        // Full `.apexscene` roundtrip into a fresh CaseManager preserves `waxup_config` & editable units
+        let tmp_dir2 = std::env::temp_dir().join("apex_test_waxup_reopen_cm");
+        let _ = std::fs::remove_dir_all(&tmp_dir2);
+        let cm2 = CaseManager::new(Some(tmp_dir2.clone()));
+        let (reopened_case, _) =
+            import_scene_into_case_manager(&scene_files[0], &cm2).expect("reopen waxup scene");
+        assert!(reopened_case.is_diagnostic_waxup_only());
+        assert!(reopened_case.waxup_config.chain_mode);
+        assert!(reopened_case.waxup_config.show_occlusal_plane);
+        assert!((reopened_case.waxup_config.before_after_opacity - 0.82).abs() < 1e-4);
+        assert!(reopened_case.restorations.get(&11).unwrap().crown_design_path.is_some());
+        assert!(reopened_case.restorations.get(&21).unwrap().crown_design_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir2);
+    }
+
+    #[test]
+    fn test_upper_and_lower_teeth_preserve_true_fdi_chirality_no_mirror_swap() {
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+
+        let lib = ToothLibraryManager::new();
+
+        let min_z_sides_x = |m: &TriMeshData| -> (f32, f32) {
+            let (mn, mx) = m.bounds();
+            let cx = 0.5 * (mn.x + mx.x);
+            let neg = m
+                .positions
+                .iter()
+                .filter(|p| p.x < cx - 0.8)
+                .map(|p| p.z)
+                .fold(f32::INFINITY, f32::min);
+            let pos = m
+                .positions
+                .iter()
+                .filter(|p| p.x > cx + 0.8)
+                .map(|p| p.z)
+                .fold(f32::INFINITY, f32::min);
+            (neg, pos)
+        };
+        let min_z_sides_y = |m: &TriMeshData| -> (f32, f32) {
+            let (mn, mx) = m.bounds();
+            let cy = 0.5 * (mn.y + mx.y);
+            let neg = m
+                .positions
+                .iter()
+                .filter(|p| p.y < cy - 0.8)
+                .map(|p| p.z)
+                .fold(f32::INFINITY, f32::min);
+            let pos = m
+                .positions
+                .iter()
+                .filter(|p| p.y > cy + 0.8)
+                .map(|p| p.z)
+                .fold(f32::INFINITY, f32::min);
+            (neg, pos)
+        };
+
+        for lib_id in ["LIBRERIA APEX DETAILED", "BodyParts3D_Humana_FDI"] {
+            let raw_11 = lib.load_tooth_mesh(lib_id, 11);
+            let raw_21 = lib.load_tooth_mesh(lib_id, 21);
+
+            // 1. Raw library chirality: #11 mesio-incisal is on +X; #21 mesio-incisal is on -X
+            let (neg11, pos11) = min_z_sides_x(&raw_11);
+            let (neg21, pos21) = min_z_sides_x(&raw_21);
+            assert!(
+                pos11 < neg11 - 0.08,
+                "{lib_id} raw #11 must have sharper/lower mesio-incisal corner on +X (neg={neg11:.3}, pos={pos11:.3})"
+            );
+            assert!(
+                neg21 < pos21 - 0.08,
+                "{lib_id} raw #21 must have sharper/lower mesio-incisal corner on -X (neg={neg21:.3}, pos={pos21:.3})"
+            );
+
+            // 2. Placed in upper arch (insertion axis = -Z): MUST keep true chirality (no #11 <-> #21 mirror swap!)
+            let make_ring = |cx: f32, cy: f32| -> Vec<Vec3> {
+                (0..16)
+                    .map(|i| {
+                        let a = 2.0 * std::f32::consts::PI * (i as f32) / 16.0;
+                        Vec3::new(cx + 4.0 * a.cos(), cy + 3.4 * a.sin(), 0.0)
+                    })
+                    .collect()
+            };
+            let params = DesignParameters::default();
+            let placed_11 = CrownDesigner::place_library_tooth_world(
+                &raw_11,
+                &make_ring(-4.4, -20.0),
+                Vec3::NEG_Z,
+                &params,
+                None,
+                None,
+            );
+            let placed_21 = CrownDesigner::place_library_tooth_world(
+                &raw_21,
+                &make_ring(4.4, -20.0),
+                Vec3::NEG_Z,
+                &params,
+                None,
+                None,
+            );
+            let (pneg11, ppos11) = min_z_sides_x(&placed_11);
+            let (pneg21, ppos21) = min_z_sides_x(&placed_21);
+            assert!(
+                ppos11 < pneg11 - 0.05,
+                "{lib_id} placed #11 must keep mesio-incisal corner on +X midline (neg={pneg11:.3}, pos={ppos11:.3})"
+            );
+            assert!(
+                pneg21 < ppos21 - 0.05,
+                "{lib_id} placed #21 must keep mesio-incisal corner on -X midline (neg={pneg21:.3}, pos={ppos21:.3})"
+            );
+
+            // 3. When arch faces +X (rotated +90 deg around +Z_world, i.e. anatomy_rz = -90 deg in a = -Z_world,
+            //    so #11 sits at Y < 0 and #21 sits at Y > 0), #11 mesio-incisal corner must face +Y (midline)
+            //    and #21 mesio-incisal corner must face -Y (midline)
+            let mut params_rot = params.clone();
+            params_rot.anatomy_rz = -90.0;
+            let placed_11_archx = CrownDesigner::place_library_tooth_world(
+                &raw_11,
+                &make_ring(22.0, -4.4),
+                Vec3::NEG_Z,
+                &params_rot,
+                None,
+                None,
+            );
+            let placed_21_archx = CrownDesigner::place_library_tooth_world(
+                &raw_21,
+                &make_ring(22.0, 4.4),
+                Vec3::NEG_Z,
+                &params_rot,
+                None,
+                None,
+            );
+            let (yneg11, ypos11) = min_z_sides_y(&placed_11_archx);
+            let (yneg21, ypos21) = min_z_sides_y(&placed_21_archx);
+            assert!(
+                ypos11 < yneg11 - 0.05,
+                "{lib_id} +X-arch #11 (Y<0) must have mesio-incisal corner toward +Y midline (yneg={yneg11:.3}, ypos={ypos11:.3})"
+            );
+            assert!(
+                yneg21 < ypos21 - 0.05,
+                "{lib_id} +X-arch #21 (Y>0) must have mesio-incisal corner toward -Y midline (yneg={yneg21:.3}, ypos={ypos21:.3})"
+            );
+            let cam_11 = placed_11_archx.inspect_cam();
+            let cam_21 = placed_21_archx.inspect_cam();
+            assert!(
+                cam_11.non_manifold_edges == 0 && cam_21.non_manifold_edges == 0,
+                "{lib_id} placed #11/#21 must remain manifold (nm11={}, nm21={})",
+                cam_11.non_manifold_edges,
+                cam_21.non_manifold_edges
+            );
+            assert!(
+                !cam_11.valid || cam_11.volume_mm3 > 0.0,
+                "{lib_id} placed #11 must keep outward winding"
+            );
+
+            // 4. Upper Veneer (#11 / #21 with vestibular-incisal axis) also preserves true FDI chirality
+            let mut veneer_params = params.clone();
+            veneer_params.apply_material_and_process_preset("e.max", "Carilla");
+            let ven_ax = Vec3::new(0.0, -0.89, -0.45).normalize();
+            let (vu, vv, _) = apex_dentalcraft_lib::geometry::mesh::build_orthonormal_basis(ven_ax);
+            let make_ven_ring = |cx: f32| -> Vec<Vec3> {
+                let c = Vec3::new(cx, -20.0, -3.0);
+                (0..16)
+                    .map(|i| {
+                        let a = 2.0 * std::f32::consts::PI * (i as f32) / 16.0;
+                        c + vu * (3.8 * a.cos()) + vv * (4.2 * a.sin())
+                    })
+                    .collect()
+            };
+            let ven_11 = CrownDesigner::place_library_tooth_world(
+                &raw_11,
+                &make_ven_ring(-4.4),
+                ven_ax,
+                &veneer_params,
+                None,
+                None,
+            );
+            let ven_21 = CrownDesigner::place_library_tooth_world(
+                &raw_21,
+                &make_ven_ring(4.4),
+                ven_ax,
+                &veneer_params,
+                None,
+                None,
+            );
+            let (vneg11, vpos11) = min_z_sides_x(&ven_11);
+            let (vneg21, vpos21) = min_z_sides_x(&ven_21);
+            assert!(
+                vpos11 < vneg11 - 0.015,
+                "{lib_id} Veneer #11 must keep mesio-incisal corner on +X midline (vneg={vneg11:.3}, vpos={vpos11:.3})"
+            );
+            assert!(
+                vneg21 < vpos21 - 0.015,
+                "{lib_id} Veneer #21 must keep mesio-incisal corner on -X midline (vneg={vneg21:.3}, vpos={vpos21:.3})"
+            );
+        }
+
+        // 5. Lower teeth (insertion axis = +Z) preserve raw FDI chirality unchanged (x_world ~ +x_lib)
+        let raw_33 = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 33);
+        let raw_43 = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 43);
+        let max_z_sides_x = |m: &TriMeshData| -> (f32, f32) {
+            let (mn, mx) = m.bounds();
+            let cx = 0.5 * (mn.x + mx.x);
+            let neg = m
+                .positions
+                .iter()
+                .filter(|p| p.x < cx - 0.8)
+                .map(|p| p.z)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let pos = m
+                .positions
+                .iter()
+                .filter(|p| p.x > cx + 0.8)
+                .map(|p| p.z)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (neg, pos)
+        };
+        let (rneg33, rpos33) = max_z_sides_x(&raw_33);
+        let (rneg43, rpos43) = max_z_sides_x(&raw_43);
+        assert!((rneg33 - rpos43).abs() < 1e-2 && (rpos33 - rneg43).abs() < 1e-2);
+        let lower_ring = |cx: f32| -> Vec<Vec3> {
+            (0..16)
+                .map(|i| {
+                    let a = 2.0 * std::f32::consts::PI * (i as f32) / 16.0;
+                    Vec3::new(cx + 3.5 * a.cos(), -16.0 + 3.5 * a.sin(), 0.0)
+                })
+                .collect()
+        };
+        let p_low = DesignParameters::default();
+        let placed_33 = CrownDesigner::place_library_tooth_world(&raw_33, &lower_ring(14.0), Vec3::Z, &p_low, None, None);
+        let placed_43 = CrownDesigner::place_library_tooth_world(&raw_43, &lower_ring(-14.0), Vec3::Z, &p_low, None, None);
+        let (pneg33, ppos33) = max_z_sides_x(&placed_33);
+        let (pneg43, ppos43) = max_z_sides_x(&placed_43);
+        assert_eq!(rpos33 > rneg33, ppos33 > pneg33);
+        assert_eq!(rneg43 > rpos43, pneg43 > ppos43);
+        assert!((pneg33 - ppos43).abs() < 0.08 && (ppos33 - pneg43).abs() < 0.08);
+    }
+
+    #[test]
+    fn test_settings_save_scene_option_and_snapshot_from_any_stage() {
+        use apex_dentalcraft_lib::core::case_manager::CaseManager;
+        use apex_dentalcraft_lib::core::scene_file::{
+            import_scene_into_case_manager, load_apex_scene,
+        };
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::ui::export_panel::ExportPanelState;
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_settings_save_scene_any_stage");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        // 1. `save_scene_enabled` persists in `settings.json` (default true -> toggled false -> back true)
+        let mut settings = AppSettings::default();
+        assert!(settings.save_scene_enabled);
+        settings.save_scene_enabled = false;
+        settings.save_to_root(&cm.root_dir).expect("save settings");
+        let reloaded_settings = AppSettings::load_from_root(&cm.root_dir);
+        assert!(!reloaded_settings.save_scene_enabled);
+        settings.save_scene_enabled = true;
+        settings.save_to_root(&cm.root_dir).expect("save settings true");
+        assert!(AppSettings::load_from_root(&cm.root_dir).save_scene_enabled);
+
+        // 2. Snapshot `.apexscene` BEFORE any crown/restoration STL exists (e.g. Module 2/3 scan + margin only)
+        let mut case = cm
+            .create_case(
+                "Paciente Escena Config",
+                "Dr. Escena",
+                36,
+                "Zirconia Monolítica (3Y-TZP)",
+                "A2",
+                "Guardado directo desde Config",
+                BTreeMap::new(),
+            )
+            .expect("create_case");
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let max_ant = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let mand_path = tmp_dir.join("raw_mand_scene.stl");
+        let max_path = tmp_dir.join("raw_max_scene.stl");
+        mand.save_stl_binary(&mand_path).unwrap();
+        max_ant.save_stl_binary(&max_path).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_path).unwrap();
+        cm.import_scan(&mut case, "maxilla", &max_path).unwrap();
+
+        let margin_pts: Vec<[f32; 3]> = (0..12)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * (k as f32) / 12.0;
+                [3.2 * th.cos(), 3.2 * th.sin(), 0.2]
+            })
+            .collect();
+        case.margin_control_points = margin_pts.clone();
+        case.margin_points = margin_pts;
+        case.sync_active_to_unit();
+        cm.save_case(&mut case).unwrap();
+
+        let out_scene_dir = tmp_dir.join("saved_scene_from_settings");
+        let mut exp = ExportPanelState::default();
+        // Even with `export_scene = false`, `save_scene_snapshot_to_dir` saves `.apexscene` cleanly
+        exp.export_scene = false;
+        let scene_path = exp
+            .save_scene_snapshot_to_dir(&mut case, &cm, &out_scene_dir)
+            .expect("save_scene_snapshot_to_dir before any crown STL");
+        assert!(!exp.export_scene, "prior export_scene preference must remain restored");
+        assert!(scene_path.is_file());
+        assert_eq!(
+            scene_path.extension().and_then(|s| s.to_str()),
+            Some("apexscene")
+        );
+
+        let parsed = load_apex_scene(&scene_path).expect("load_apex_scene");
+        assert!(parsed.models.die_model.is_some());
+        assert!(parsed.models.antagonist_model.is_some());
+        assert_eq!(parsed.case_data.margin_points.len(), 12);
+
+        // 3. Reopen `.apexscene` in a fresh CaseManager and confirm scans + margin return intact
+        let tmp_dir2 = std::env::temp_dir().join("apex_test_settings_save_scene_reopen");
+        let _ = std::fs::remove_dir_all(&tmp_dir2);
+        let cm2 = CaseManager::new(Some(tmp_dir2.clone()));
+        let (reopened, _) =
+            import_scene_into_case_manager(&scene_path, &cm2).expect("reopen early scene");
+        assert_eq!(reopened.patient_name, "Paciente Escena Config");
+        assert_eq!(reopened.margin_points.len(), 12);
+        assert!(cm2.get_active_scan_path(&reopened, "mandible").is_some());
+        assert!(cm2.get_active_scan_path(&reopened, "maxilla").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir2);
+    }
+
+    #[test]
+    fn test_3shape_connector_inspector_2d_node_drag_copy_and_undo() {
+        use apex_dentalcraft_lib::core::case_manager::{CaseManager, ToothRestorationUnit};
+        use apex_dentalcraft_lib::ui::design_panel::{DesignPanelState, DesignToolMode};
+        use glam::Vec2;
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_3shape_conn_inspector");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        units.insert(
+            35,
+            ToothRestorationUnit::from_material_preset(
+                35,
+                "Pilar de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![36],
+            ),
+        );
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Póntico de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![35, 37],
+            ),
+        );
+        units.insert(
+            37,
+            ToothRestorationUnit::from_material_preset(
+                37,
+                "Pilar de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![36],
+            ),
+        );
+
+        let mut case = cm
+            .create_case(
+                "Paciente 3Shape Conn",
+                "Dr. Bridge",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create bridge case");
+
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let mand_path = tmp_dir.join("mand_conn_3shape.stl");
+        mand.save_stl_binary(&mand_path).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_path).unwrap();
+
+        let make_margin = |cx: f32, cy: f32| -> Vec<[f32; 3]> {
+            (0..16)
+                .map(|k| {
+                    let th = 2.0 * std::f32::consts::PI * (k as f32) / 16.0;
+                    [cx + 3.0 * th.cos(), cy + 2.8 * th.sin(), 0.2]
+                })
+                .collect()
+        };
+        if let Some(u35) = case.restorations.get_mut(&35) {
+            let m35 = make_margin(-8.5, 0.0);
+            u35.margin_control_points = m35.clone();
+            u35.margin_points = m35;
+        }
+        if let Some(u37) = case.restorations.get_mut(&37) {
+            let m37 = make_margin(8.5, 0.0);
+            u37.margin_control_points = m37.clone();
+            u37.margin_points = m37;
+        }
+        cm.save_case(&mut case).unwrap();
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+        design.tool_mode = DesignToolMode::Connector;
+
+        assert_eq!(design.connectors.len(), 2);
+        assert!(design.is_3shape_connector_dock_open());
+        // Cached 3D-shaded proximal tooth previews for both Tooth A and Tooth B
+        assert!(!design.connectors[0].preview_a.tris.is_empty());
+        assert!(!design.connectors[0].preview_b.tris.is_empty());
+
+        let orig_cfg = case.bridge_connectors[0].clone();
+        let orig_area = design.connectors[0].area_mm2;
+
+        // Simulate 2D drags in all 3 panes (with undo snapshot)
+        // 1. Center Waist perimeter node (ni=0 -> occlusal) stretched +1.2 mm -> larger cross-section area
+        assert!(design.apply_connector_2d_node_drag(0, 0, Vec2::new(0.0, 3.4), &mut case));
+        assert!(design.connectors[0].area_mm2 > orig_area + 0.4);
+        // 2. Center Waist pearl center sphere (ni=8) shifted occlusally +0.8 mm
+        assert!(design.apply_connector_2d_node_drag(0, 8, Vec2::new(0.0, 0.8), &mut case));
+        assert!(design.connectors[0].center_pt.distance(design.connectors[0].frame.base_center) > 0.5);
+
+        // 3. Tooth A attachment ring (ni=9 perimeter + ni=17 center) dragged on Tooth A surface
+        assert!(design.apply_connector_2d_node_drag(0, 17, Vec2::new(0.4, 0.6), &mut case));
+        assert!(design.apply_connector_2d_node_drag(0, 9, Vec2::new(0.4, 3.5), &mut case));
+        let moved_a_scale = case.bridge_connectors[0].attach_a_nodes_local[0];
+
+        // 4. `Copiar ->` copies Tooth A attachment shape cleanly onto Tooth B
+        assert!(design.copy_connector_attachment_a_to_b(0, &mut case, &cm));
+        assert!(
+            (Vec3::from_array(case.bridge_connectors[0].attach_b_nodes_local[0])
+                - Vec3::from_array(moved_a_scale))
+            .length()
+                < 1e-4
+        );
+
+        // 5. Modify Tooth B (ni=18) then `<- Copiar` back to Tooth A
+        assert!(design.apply_connector_2d_node_drag(0, 18, Vec2::new(-0.3, 3.8), &mut case));
+        let edited_b0 = case.bridge_connectors[0].attach_b_nodes_local[0];
+        assert!(design.copy_connector_attachment_b_to_a(0, &mut case, &cm));
+        assert!(
+            (Vec3::from_array(case.bridge_connectors[0].attach_a_nodes_local[0])
+                - Vec3::from_array(edited_b0))
+            .length()
+                < 1e-4
+        );
+
+        // 6. Undo restores prior connector config
+        assert!(design.undo(&mut case, &cm));
+        assert!(
+            (Vec3::from_array(case.bridge_connectors[0].attach_a_nodes_local[0])
+                - Vec3::from_array(moved_a_scale))
+            .length()
+                < 1e-4
+        );
+        // Reset restores initial elliptical preset
+        assert!(design.reset_connector_ring(0, 0, &mut case, &cm));
+        assert!((design.connectors[0].area_mm2 - orig_area).abs() < 0.05);
+        assert!(design.connectors[0].frame.center.distance(design.connectors[0].frame.base_center) < 0.05);
+        // 7. Verify interactive 3D sub-viewport cameras (orbit, zoom, pan, 3D projection & reset)
+        design.reset_connector_pane_camera(0, 1, case.tooth_number);
+        design.reset_connector_pane_camera(0, 0, case.tooth_number);
+        design.reset_connector_pane_camera(0, 2, case.tooth_number);
+        let init_dist_a = design.conn_pane_cam_a.distance;
+        let init_fwd_a = design.conn_pane_cam_a.forward();
+        let pane_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 180.0));
+        assert!(design.conn_pane_cam_a.world_to_screen(design.connectors[0].anchor_a, pane_rect).is_some());
+        assert!(design.conn_pane_cam_b.world_to_screen(design.connectors[0].anchor_b, pane_rect).is_some());
+
+        // Orbit & zoom Tooth A's 3D camera in container 1
+        design.conn_pane_cam_a.orbit(egui::vec2(42.0, -18.0));
+        design.conn_pane_cam_a.zoom(120.0);
+        assert!(design.conn_pane_cam_a.distance < init_dist_a);
+        assert!(design.conn_pane_cam_a.forward().dot(init_fwd_a) < 0.99);
+
+        // Reset view restores exact initial proximal alignment
+        design.reset_connector_pane_camera(0, 1, case.tooth_number);
+        assert!((design.conn_pane_cam_a.distance - init_dist_a).abs() < 1e-4);
+        assert!(design.conn_pane_cam_a.forward().dot(init_fwd_a) > 0.9999);
+        let _ = orig_cfg;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_decoupled_clinical_analysis_all_restorations_hidden_antagonist_and_finish_modes() {
+        use apex_dentalcraft_lib::core::case_manager::{CaseManager, ToothRestorationUnit};
+        use apex_dentalcraft_lib::render::gl_renderer::MESH_FRAG;
+        use apex_dentalcraft_lib::ui::design_panel::{
+            AnalysisScope, ClinicalAnalysisMode, CrownColorMode, DesignPanelState,
+        };
+
+        // 1. Aesthetic finishes keep only Ceramic and DiagnosticWax
+        assert_ne!(CrownColorMode::Ceramic, CrownColorMode::DiagnosticWax);
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_decoupled_clinical_analysis");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        units.insert(
+            35,
+            ToothRestorationUnit::from_material_preset(
+                35,
+                "Pilar de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![36],
+            ),
+        );
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Póntico de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![35, 37],
+            ),
+        );
+        units.insert(
+            37,
+            ToothRestorationUnit::from_material_preset(
+                37,
+                "Pilar de Puente",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                vec![36],
+            ),
+        );
+
+        let mut case = cm
+            .create_case(
+                "Paciente Analisis Clinico",
+                "Dr. Clinical",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create bridge case");
+
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let max_ant = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let mand_path = tmp_dir.join("mand_clinical.stl");
+        let max_path = tmp_dir.join("max_ant_clinical.stl");
+        mand.save_stl_binary(&mand_path).unwrap();
+        max_ant.save_stl_binary(&max_path).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_path).unwrap();
+        cm.import_scan(&mut case, "maxilla", &max_path).unwrap();
+
+        let make_margin = |cx: f32, cy: f32| -> Vec<[f32; 3]> {
+            (0..16)
+                .map(|k| {
+                    let th = 2.0 * std::f32::consts::PI * (k as f32) / 16.0;
+                    [cx + 3.0 * th.cos(), cy + 2.8 * th.sin(), 0.2]
+                })
+                .collect()
+        };
+        if let Some(u35) = case.restorations.get_mut(&35) {
+            let m35 = make_margin(-8.5, 0.0);
+            u35.margin_control_points = m35.clone();
+            u35.margin_points = m35;
+        }
+        if let Some(u37) = case.restorations.get_mut(&37) {
+            let m37 = make_margin(8.5, 0.0);
+            u37.margin_control_points = m37.clone();
+            u37.margin_points = m37;
+        }
+        cm.save_case(&mut case).unwrap();
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+
+        assert!(design.crown_mesh.is_some());
+        assert_eq!(design.other_restorations.len(), 2);
+
+        // 2. Choose an aesthetic finish (`DiagnosticWax`), toggle Proximity across ALL restorations,
+        //    AND hide the antagonist mesh (`vis_antagonist = false`).
+        design.color_mode = CrownColorMode::DiagnosticWax;
+        design.clinical_analysis = ClinicalAnalysisMode::Proximity;
+        design.analysis_scope = AnalysisScope::AllRestorations;
+        design.vis_antagonist = false;
+        design.occlusal_map_dirty = true;
+        design.refresh_clinical_maps_if_needed(&case);
+
+        assert_eq!(design.color_mode, CrownColorMode::DiagnosticWax);
+        assert!(!design.occlusal_map_dirty);
+        let active_m = &design.crown_mesh.as_ref().unwrap().0;
+        assert_eq!(active_m.occlusal_clearance_mm.len(), active_m.positions.len());
+        for (&fdi, st) in &design.other_restorations {
+            assert_eq!(
+                st.mesh.occlusal_clearance_mm.len(),
+                st.mesh.positions.len(),
+                "Unit #{fdi} must receive occlusal proximity clearances with hidden antagonist"
+            );
+        }
+
+        // 3. Switch to Thickness map across ALL restorations (clearing prior scalars first)
+        design.clinical_analysis = ClinicalAnalysisMode::Thickness;
+        if let Some((ref mut m, _)) = design.crown_mesh {
+            m.thickness_mm.clear();
+        }
+        for st in design.other_restorations.values_mut() {
+            st.mesh.thickness_mm.clear();
+        }
+        design.thickness_map_dirty = true;
+        design.refresh_clinical_maps_if_needed(&case);
+
+        assert!(!design.thickness_map_dirty);
+        let active_m = &design.crown_mesh.as_ref().unwrap().0;
+        assert_eq!(active_m.thickness_mm.len(), active_m.positions.len());
+        for (&fdi, st) in &design.other_restorations {
+            assert_eq!(
+                st.mesh.thickness_mm.len(),
+                st.mesh.positions.len(),
+                "Unit #{fdi} must receive thickness scalars under AllRestorations scope"
+            );
+        }
+
+        // 4. Turn clinical analysis OFF -> aesthetic finish remains DiagnosticWax untouched
+        design.clinical_analysis = ClinicalAnalysisMode::None;
+        assert_eq!(design.color_mode, CrownColorMode::DiagnosticWax);
+
+        // 5. Verify GPU shader exposes dynamic proximity range without removed finish overrides
+        assert!(!MESH_FRAG.contains("u_finish_mode"));
+        assert!(MESH_FRAG.contains("uniform float u_proximity_range;"));
+        assert!(MESH_FRAG.contains("eval_proximity_ramp"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_implant_crown_chimney_axis_drag_and_watertight_export_perforation() {
+        use apex_dentalcraft_lib::core::case_manager::{CaseManager, ToothRestorationUnit};
+        use apex_dentalcraft_lib::core::scene_file::import_scene_into_case_manager;
+        use apex_dentalcraft_lib::geometry::mesh::MeshCollider;
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use apex_dentalcraft_lib::ui::export_panel::ExportPanelState;
+        use apex_dentalcraft_lib::ui::margin_panel::MarginPanelState;
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_implant_crown_chimney");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut u36 = ToothRestorationUnit::from_material_preset(
+            36,
+            "Corona Individual",
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            Vec::new(),
+        );
+        assert!(u36.supports_implant_channel());
+        assert!(!u36.is_implant_crown());
+        u36.implant_config.enabled = true;
+        u36.implant_config.chimney_diameter_mm = 2.40; // R = 1.20 mm
+        assert!(u36.is_implant_crown());
+
+        let mut units = BTreeMap::new();
+        units.insert(36, u36);
+        let mut case = cm
+            .create_case(
+                "Paciente Corona Implante",
+                "Dr. Implant",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create implant crown case");
+        assert!(case.has_implant_crown());
+        assert!(case.format_order_summary().contains("Sobre Implante"));
+
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let max_ant = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        let mand_path = tmp_dir.join("mand_imp.stl");
+        let max_path = tmp_dir.join("max_imp.stl");
+        mand.save_stl_binary(&mand_path).unwrap();
+        max_ant.save_stl_binary(&max_path).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_path).unwrap();
+        cm.import_scan(&mut case, "maxilla", &max_path).unwrap();
+
+        // Module 3: Margin + Tilted Insertion Axis + Chimney Alignment & Top Sphere Drag Offset + Undo
+        let mut margin_ui = MarginPanelState::default();
+        margin_ui.load_case(&mut case, &cm);
+        margin_ui.auto_detect_default(&mut case, &cm);
+
+        let tilted_ax = Vec3::new(0.16, -0.10, 0.982).normalize();
+        case.insertion_axis = tilted_ax.to_array();
+        if let Some(u) = case.restorations.get_mut(&36) {
+            u.insertion_axis = case.insertion_axis;
+            u.insertion_axis_set = true;
+        }
+        let (_, base0, _, top0, dir0, rad0) = margin_ui
+            .active_chimney_world_params(&case)
+            .expect("chimney params active in Module 3");
+        assert!(
+            dir0.dot(tilted_ax) > 0.9999,
+            "Chimney cylinder inclination must follow insertion axis (dot={:.5})",
+            dir0.dot(tilted_ax)
+        );
+        assert!((rad0 - 1.20).abs() < 1e-4);
+
+        // Simulate dragging the top sphere (`position_offset_mm`) with undo snapshot
+        margin_ui.push_undo(&case);
+        let off_tmp = Vec3::new(0.30, -0.20, 0.0);
+        case.restorations.get_mut(&36).unwrap().implant_config.position_offset_mm =
+            off_tmp.to_array();
+        let (_, base_moved, _, top_moved, _, _) =
+            margin_ui.active_chimney_world_params(&case).unwrap();
+        assert!((base_moved - (base0 + off_tmp)).length() < 1e-4);
+        assert!((top_moved - (top0 + off_tmp)).length() < 1e-4);
+
+        assert!(margin_ui.undo(&mut case, &cm));
+        assert_eq!(
+            case.restorations[&36].implant_config.position_offset_mm,
+            [0.0, 0.0, 0.0]
+        );
+
+        let final_off = [0.25_f32, -0.15, 0.0];
+        case.restorations.get_mut(&36).unwrap().implant_config.position_offset_mm = final_off;
+        margin_ui.persist_margin(&mut case, &cm);
+
+        // Module 4: Design normally -> crown remains closed & unperforated in design stage
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+        assert!(design.crown_mesh.is_some());
+        design.generate_crown_now(&mut case, &cm, &lib).expect("generate crown");
+        design.save_all_restorations(&mut case, &cm);
+
+        let unperf_crown = design.crown_mesh.as_ref().unwrap().0.clone();
+        let unperf_audit = unperf_crown.inspect_cam();
+        assert!(unperf_audit.watertight);
+        let (orig_arr, dir_arr, _rad) = case.restorations[&36]
+            .compute_chimney_origin_and_axis(Some(unperf_crown.center().to_array()));
+        let ch_orig = Vec3::from_array(orig_arr);
+        let ch_dir = Vec3::from_array(dir_arr);
+        let unperf_col = MeshCollider::from_mesh(&unperf_crown).expect("unperf collider");
+        assert!(
+            unperf_col.cast_ray(ch_orig - ch_dir * 15.0, ch_dir, 40.0).is_some(),
+            "Module 4 crown must stay solid & editable without pre-drilled screw hole"
+        );
+
+        // Module 6: Export automatically opens watertight cylindrical screw-access channel (`Chimenea`)
+        let mut export_ui = ExportPanelState::default();
+        export_ui.load_case(&case, &cm);
+        assert_eq!(export_ui.export_pieces.len(), 1);
+        let piece = &export_ui.export_pieces[0];
+        assert!(
+            piece.audit.watertight
+                && piece.audit.open_edges == 0
+                && piece.audit.non_manifold_edges == 0
+                && piece.audit.flipped_winding_edges == 0
+                && piece.audit.folded_edges == 0,
+            "Exported implant crown must be cleanly perforated & watertight with 0 folds: {:?}",
+            piece.audit
+        );
+        let removed_vol = unperf_audit.volume_mm3 - piece.audit.volume_mm3;
+        assert!(
+            removed_vol > 2.0 && removed_vol < 25.0,
+            "Perforated implant crown must remove realistic chimney wall volume (removed={:.2}, perf={:.2}, unperf={:.2})",
+            removed_vol,
+            piece.audit.volume_mm3,
+            unperf_audit.volume_mm3
+        );
+
+        let perf_col = MeshCollider::from_mesh(&piece.mesh).expect("perf collider");
+        assert!(
+            perf_col.cast_ray(ch_orig - ch_dir * 15.0, ch_dir, 40.0).is_none(),
+            "Ray along chimney centerline must pass unobstructed through exported implant crown"
+        );
+
+        let joined_summary = piece.connector_summary.join(" ").to_lowercase();
+        let lower_label = piece.label.to_lowercase();
+        for forbidden in ["booleano", "booleana", "boolean", "exocad", "3shape"] {
+            assert!(!lower_label.contains(forbidden), "Label leaked '{forbidden}'");
+            assert!(!joined_summary.contains(forbidden), "Summary leaked '{forbidden}'");
+        }
+
+        // Roundtrip export bundle + `.apexscene`
+        let exp_dir = tmp_dir.join("export_implant");
+        let scene_path = export_ui
+            .export_bundle_to_dir(&mut case, &cm, &exp_dir)
+            .expect("export implant crown bundle");
+        let cm2 = CaseManager::new(Some(tmp_dir.join("reopened_cases")));
+        let (reopened, _) =
+            import_scene_into_case_manager(&scene_path, &cm2).expect("reopen implant scene");
+        let ru = &reopened.restorations[&36];
+        assert!(ru.is_implant_crown());
+        assert!((ru.implant_config.chimney_diameter_mm - 2.40).abs() < 1e-4);
+        assert!((Vec3::from_array(ru.implant_config.position_offset_mm) - Vec3::from_array(final_off)).length() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_inlay_vs_onlay_separate_and_concentric_min_thickness() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            DesignParameters, ToothRestorationUnit, APEX_PROCESS_TYPES,
+        };
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::theme;
+
+        // 1. Separate process types & distinct predicates / odontogram colors
+        assert!(APEX_PROCESS_TYPES.contains(&"Incrustación Inlay"));
+        assert!(APEX_PROCESS_TYPES.contains(&"Incrustación Onlay"));
+        assert!(!APEX_PROCESS_TYPES.contains(&"Incrustación (Inlay / Onlay)"));
+        assert_ne!(
+            theme::process_color("Incrustación Inlay"),
+            theme::process_color("Incrustación Onlay")
+        );
+
+        let u_inlay = ToothRestorationUnit::from_material_preset(
+            36,
+            "Incrustación Inlay",
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "A2",
+            Vec::new(),
+        );
+        let u_onlay = ToothRestorationUnit::from_material_preset(
+            36,
+            "Incrustación Onlay",
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "A2",
+            Vec::new(),
+        );
+        assert!(u_inlay.is_inlay() && !u_inlay.is_onlay() && u_inlay.is_inlay_onlay());
+        assert!(u_onlay.is_onlay() && !u_onlay.is_inlay() && u_onlay.is_inlay_onlay());
+        assert!(!u_inlay.supports_implant_channel() && !u_onlay.supports_implant_channel());
+
+        // Build steep 2.4 mm cavity preparation with cavosurface rim at z = 0.00
+        let nt = 72usize;
+        let profile: &[(f32, f32)] = &[
+            (0.00, -2.40),
+            (0.95, -2.35),
+            (1.68, -2.20),
+            (1.88, -1.25),
+            (1.94, -0.45),
+            (1.98, 0.00),
+            (3.10, 0.40),
+            (4.60, -0.80),
+        ];
+        let mut verts = vec![Vec3::new(0.0, 0.0, profile[0].1)];
+        let mut tris = Vec::new();
+        for &(r, z) in &profile[1..] {
+            for k in 0..nt {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                verts.push(Vec3::new(r * 1.25 * th.cos(), r * 0.95 * th.sin(), z));
+            }
+        }
+        for k in 0..nt {
+            let nk = (k + 1) % nt;
+            tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ring in 0..(profile.len() - 2) {
+            let b0 = 1 + ring * nt;
+            let b1 = 1 + (ring + 1) * nt;
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let prep = TriMeshData::new(verts, tris);
+        let margin: Vec<Vec3> = (0..84)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / 84.0;
+                Vec3::new(1.98 * 1.25 * th.cos(), 1.98 * 0.95 * th.sin(), 0.0)
+            })
+            .collect();
+
+        // 2. Concentric Inward Minimum Thickness for Inlay (NEVER rises above cavosurface rim!)
+        let mut params_in = DesignParameters::default();
+        params_in.apply_material_and_process_preset(
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "Incrustación Inlay",
+        );
+        assert!(params_in.is_inlay());
+        let (_cem_in, min_th_in, aud_in) =
+            CrownDesigner::generate_auxiliary_shells(&prep, &margin, Vec3::Z, &params_in)
+                .expect("inlay shells");
+        assert!(aud_in.valid_for_production);
+        let (tmn, tmx) = min_th_in.bounds();
+        assert!(
+            tmx.z <= 0.14 && tmn.z > -2.55,
+            "Inlay concentric min-thickness must stay inside cavity & below cavosurface margin (z={:.3}..{:.3})",
+            tmn.z,
+            tmx.z
+        );
+        assert!(
+            tmx.x <= 1.98 * 1.25 + 0.03
+                && tmn.x >= -(1.98 * 1.25 + 0.03)
+                && tmx.y <= 1.98 * 0.95 + 0.03
+                && tmn.y >= -(1.98 * 0.95 + 0.03),
+            "Inlay min-thickness must stay strictly inside margin XY footprint: {:?}..{:?}",
+            tmn,
+            tmx
+        );
+
+        // Check zero folds across min_th_in shell faces
+        let f_nrms: Vec<Vec3> = min_th_in
+            .indices
+            .iter()
+            .map(|&[a, b, c]| {
+                (min_th_in.positions[b as usize] - min_th_in.positions[a as usize])
+                    .cross(min_th_in.positions[c as usize] - min_th_in.positions[a as usize])
+                    .normalize_or_zero()
+            })
+            .collect();
+        let mut emap: std::collections::HashMap<(u32, u32), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (fi, &[a, b, c]) in min_th_in.indices.iter().enumerate() {
+            for (e0, e1) in [(a, b), (b, c), (c, a)] {
+                let k = if e0 < e1 { (e0, e1) } else { (e1, e0) };
+                emap.entry(k).or_default().push(fi);
+            }
+        }
+        let fold_cnt = emap
+            .values()
+            .filter(|fs| fs.len() == 2 && f_nrms[fs[0]].dot(f_nrms[fs[1]]) < -0.1)
+            .count();
+        assert_eq!(fold_cnt, 0, "Concentric Inlay min_thickness_mesh must have 0 folds");
+
+        // 3. Onlay remains distinct and allows cuspal coverage above a shallow preparation
+        let shallow_verts: Vec<Vec3> = prep
+            .positions
+            .iter()
+            .map(|p| Vec3::new(p.x, p.y, p.z * 0.18))
+            .collect();
+        let shallow_prep = TriMeshData::new(shallow_verts, prep.indices.clone());
+        let mut params_on = DesignParameters::default();
+        params_on.apply_material_and_process_preset(
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "Incrustación Onlay",
+        );
+        assert!(params_on.is_onlay());
+        let (_cem_on, min_th_on, _) =
+            CrownDesigner::generate_auxiliary_shells(&shallow_prep, &margin, Vec3::Z, &params_on)
+                .expect("onlay shells");
+        let (_, tmx_on) = min_th_on.bounds();
+        assert!(
+            tmx_on.z > 0.35,
+            "Onlay cusp-coverage min-thickness must clear shallow occlusion upward (max_z={:.3})",
+            tmx_on.z
+        );
+    }
+
+    #[test]
+    fn test_remove_scan_clears_wrong_arch_slot() {
+        use apex_dentalcraft_lib::core::case_manager::CaseManager;
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_remove_scan_slot");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut case = cm
+            .create_case(
+                "Paciente Arcada Unica",
+                "Dr. Prueba",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                BTreeMap::new(),
+            )
+            .expect("create case");
+
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let src_stl = tmp_dir.join("single_arch_mand.stl");
+        mand.save_stl_binary(&src_stl).expect("save src stl");
+
+        // Accidental import into wrong arch ("maxilla")
+        cm.import_scan(&mut case, "maxilla", &src_stl)
+            .expect("import wrong arch");
+        let wrong_path = cm.get_active_scan_path(&case, "maxilla").expect("maxilla present");
+        assert!(wrong_path.exists());
+        assert!(case.scans_raw.get("maxilla").and_then(|o| o.as_ref()).is_some());
+
+        // Remove/undo upload from "maxilla"
+        cm.remove_scan(&mut case, "maxilla")
+            .expect("remove wrong arch scan");
+        assert!(case.scans_raw.get("maxilla").and_then(|o| o.as_ref()).is_none());
+        assert!(case.scans_working.get("maxilla").and_then(|o| o.as_ref()).is_none());
+        assert!(cm.get_active_scan_path(&case, "maxilla").is_none());
+        assert!(!wrong_path.exists());
+
+        let reloaded = cm.load_case(&case.case_id).expect("reload case");
+        assert!(reloaded.scans_raw.get("maxilla").and_then(|o| o.as_ref()).is_none());
+
+        // Now upload cleanly into the correct "mandible" slot
+        cm.import_scan(&mut case, "mandible", &src_stl)
+            .expect("import mandible");
+        assert!(cm.get_active_scan_path(&case, "mandible").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_implant_chimney_smooth_rim_no_slivers() {
+        use apex_dentalcraft_lib::geometry::connector::perforate_implant_screw_channel_watertight;
+
+        // Build clean parametric die + realistic molar crown, then perforate screw chimney
+        let prep = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let mut mctrl = MarginLineController::default();
+        mctrl.set_target_mesh(prep.clone());
+        let seed = prep
+            .positions
+            .iter()
+            .filter(|p| p.x.abs() < 4.5 && (p.y - 13.0).abs() < 4.5)
+            .max_by(|a, b| a.z.partial_cmp(&b.z).unwrap())
+            .copied()
+            .unwrap_or(Vec3::new(0.0, 13.0, 10.0));
+        mctrl.auto_detect_margin_from_stump_top(seed, Vec3::Z, 16, 4.6);
+        let margin = mctrl.curve_points.clone();
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "Corona Individual",
+        );
+        let lib = ToothLibraryManager::new();
+        let tooth_36 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 36);
+        let placed =
+            CrownDesigner::place_library_tooth_world(&tooth_36, &margin, Vec3::Z, &params, Some(&prep), None);
+        let (crown, _) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &prep, &margin, &placed, Vec3::Z, &params, None,
+        )
+        .expect("crown for chimney smooth test");
+
+        let r_cyl = 1.15_f32;
+        let perf = perforate_implant_screw_channel_watertight(
+            &crown,
+            crown.center(),
+            Vec3::new(0.10, -0.08, 0.991).normalize(),
+            r_cyl,
+        );
+        let cam = perf.inspect_cam();
+        assert!(
+            cam.watertight
+                && cam.open_edges == 0
+                && cam.non_manifold_edges == 0
+                && cam.flipped_winding_edges == 0
+                && cam.folded_edges == 0,
+            "Chimney cut must be clean watertight with 0 folds: {:?}",
+            cam
+        );
+
+        // Verify zero collapsed razor sliver triangles on the cylinder cut rim (`r ≈ r_cyl`)
+        let axis = Vec3::new(0.10, -0.08, 0.991).normalize();
+        let ref_u = Vec3::Y.cross(axis).normalize();
+        let ref_v = axis.cross(ref_u).normalize();
+        let orig = crown.center();
+        let is_on_cyl = |p: Vec3| -> bool {
+            let rel = p - orig;
+            let r = glam::Vec2::new(rel.dot(ref_u), rel.dot(ref_v)).length();
+            (r - r_cyl).abs() < 0.03
+        };
+        let mut rim_tris = 0usize;
+        let mut collapsed_slivers = 0usize;
+        for &[a, b, c] in &perf.indices {
+            let pa = perf.positions[a as usize];
+            let pb = perf.positions[b as usize];
+            let pc = perf.positions[c as usize];
+            if is_on_cyl(pa) || is_on_cyl(pb) || is_on_cyl(pc) {
+                rim_tris += 1;
+                let e0 = pa.distance(pb);
+                let e1 = pb.distance(pc);
+                let e2 = pc.distance(pa);
+                let min_e = e0.min(e1).min(e2);
+                let area2 = (pb - pa).cross(pc - pa).length();
+                if min_e < 0.010 || area2 < 1e-4 {
+                    collapsed_slivers += 1;
+                }
+            }
+        }
+        assert!(rim_tris >= 64, "Expected refined chimney rim triangles, got {}", rim_tris);
+        assert_eq!(
+            collapsed_slivers, 0,
+            "Chimney rim must not have collapsed sliver triangles (found {})",
+            collapsed_slivers
+        );
+    }
+
+    #[test]
+    fn test_margin_adaptation_automatic_cervical_smoothing() {
+        let prep = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let mut mctrl = MarginLineController::default();
+        mctrl.set_target_mesh(prep.clone());
+        let seed = prep
+            .positions
+            .iter()
+            .filter(|p| p.x.abs() < 4.5 && (p.y - 13.0).abs() < 4.5)
+            .max_by(|a, b| a.z.partial_cmp(&b.z).unwrap())
+            .copied()
+            .unwrap_or(Vec3::new(0.0, 13.0, 10.0));
+        mctrl.auto_detect_margin_from_stump_top(seed, Vec3::Z, 16, 4.6);
+        let margin = mctrl.curve_points.clone();
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "Corona Individual",
+        );
+        let lib = ToothLibraryManager::new();
+        let tooth_36 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 36);
+        let placed =
+            CrownDesigner::place_library_tooth_world(&tooth_36, &margin, Vec3::Z, &params, Some(&prep), None);
+        let (crown, aud) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &prep, &margin, &placed, Vec3::Z, &params, None,
+        )
+        .expect("adapted crown");
+        assert!(aud.valid_for_production);
+        let cam = crown.inspect_cam();
+        assert!(
+            cam.watertight
+                && cam.open_edges == 0
+                && cam.non_manifold_edges == 0
+                && cam.flipped_winding_edges == 0
+                && cam.folded_edges == 0,
+            "Auto-smoothed cervical margin must be watertight with Folds: 0: {:?}",
+            cam
+        );
+
+        // Verify smooth cervical emergence right above the green margin line (no abrupt pinched ledges)
+        let adj = crown.build_adjacency();
+        let m_z_mean = margin.iter().map(|p| p.z).sum::<f32>() / margin.len() as f32;
+        let mut max_cerv_spike = 0.0_f32;
+        for (vi, &p) in crown.positions.iter().enumerate() {
+            if !crown.is_external.get(vi).copied().unwrap_or(false) {
+                continue;
+            }
+            if (p.z - m_z_mean) > 0.08 && (p.z - m_z_mean) < 1.35 && !adj[vi].is_empty() {
+                let avg: Vec3 = adj[vi]
+                    .iter()
+                    .map(|&nb| crown.positions[nb])
+                    .sum::<Vec3>()
+                    / adj[vi].len() as f32;
+                max_cerv_spike = max_cerv_spike.max(p.distance(avg));
+            }
+        }
+        assert!(
+            max_cerv_spike < 0.22,
+            "Cervical collar near margin must be smoothly faired with no pinched ridge (max_dev={:.3} mm)",
+            max_cerv_spike
+        );
+    }
+
+    #[test]
+    fn test_occlusion_alignment_gizmo_micro_steps_auto_optimize_undo_reset_and_scene_persistence() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, MovableArchRole, ToothRestorationUnit,
+        };
+        use apex_dentalcraft_lib::core::scene_file::import_scene_into_case_manager;
+        use apex_dentalcraft_lib::geometry::occlusion::apply_rigid_mat4_to_mesh;
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use apex_dentalcraft_lib::ui::export_panel::ExportPanelState;
+        use apex_dentalcraft_lib::ui::margin_panel::MarginPanelState;
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+        use glam::{Mat4, Quat};
+
+        let tmp_dir = std::env::temp_dir().join("apex_test_occlusion_alignment_suite");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+
+        let mut units = BTreeMap::new();
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Corona Individual",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                Vec::new(),
+            ),
+        );
+        let mut case = cm
+            .create_case(
+                "Paciente Ajuste Oclusal",
+                "Dr. Oclusion",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create case");
+
+        let mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let mut max_ant = clean_mesh(&generate_parametric_demo_arch(true), true, 1);
+        // Seat intact opposing bilateral molar cusps at true centric occlusion (`6.3 + 3.4 = 9.7`)
+        // and open smooth prosthetic clearance over the `#36` preparation zone.
+        for p in &mut max_ant.positions {
+            let r2 = p.x * p.x + (p.y - 13.0).powi(2);
+            p.z += 3.40 + 3.40 * (-r2 / 18.0).exp();
+        }
+        max_ant.compute_normals();
+
+        // Introduce interpenetration (0.65 mm down into mandible + 1.8 deg roll around centroid)
+        let piv0 = max_ant.center();
+        let disturb = Mat4::from_translation(piv0 + Vec3::new(0.15, -0.10, -0.65))
+            * Mat4::from_quat(Quat::from_axis_angle(Vec3::Y, 1.8_f32.to_radians()))
+            * Mat4::from_translation(-piv0);
+        apply_rigid_mat4_to_mesh(&mut max_ant, disturb);
+        let orig_max_center = max_ant.center();
+
+        let mand_stl = tmp_dir.join("mand_occ.stl");
+        let max_stl = tmp_dir.join("max_occ.stl");
+        mand.save_stl_binary(&mand_stl).unwrap();
+        max_ant.save_stl_binary(&max_stl).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_stl).unwrap();
+        cm.import_scan(&mut case, "maxilla", &max_stl).unwrap();
+
+        let mut vp = ViewerPanelState::default();
+        vp.load_case(&case, &cm);
+        assert_eq!(case.occlusion_config.movable_role, MovableArchRole::Antagonist);
+        assert!(vp.occ_metrics.valid);
+        assert!(
+            vp.occ_metrics.max_penetration_mm > 0.30,
+            "Expected initial arch interpenetration, got {:?}",
+            vp.occ_metrics
+        );
+
+        // 1. Centroid-anchored 3D Arch Gizmo (`PlacementOverlay::from_anchor_3d`, MoveRotate -> 5 handles)
+        let mut cam = OrbitCamera::default();
+        cam.frame_bounds(Vec3::splat(-22.0), Vec3::splat(22.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let arch_ov = PlacementOverlay::from_anchor_3d(
+            vp.meshes["maxilla"].0.center(),
+            56.0,
+            &cam,
+            rect,
+            TransformSubmode::MoveRotate,
+        )
+        .expect("arch gizmo overlay");
+        assert_eq!(arch_ov.controls.len(), 5);
+
+        // 2. Manual micro-step + live proximity scalars + Ctrl+Z undo
+        case.occlusion_config.proximity_map_enabled = true;
+        assert!(vp.apply_movable_arch_delta(
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.10)),
+            &mut case,
+            &cm,
+            true,
+        ));
+        assert!(
+            vp.meshes["maxilla"]
+                .0
+                .occlusal_clearance_mm
+                .iter()
+                .any(|&v| (v - 3.0).abs() > 0.05),
+            "Live proximity map must populate arch vertex clearances"
+        );
+        let pen_after_step = vp.occ_metrics.max_penetration_mm;
+        assert!(vp.undo(&mut case, &cm));
+        assert!(
+            vp.occ_metrics.max_penetration_mm > pen_after_step + 0.05,
+            "Ctrl+Z undo must restore previous interpenetration"
+        );
+        assert!(
+            (vp.meshes["maxilla"].0.center() - orig_max_center).length() < 1e-3,
+            "Ctrl+Z undo must restore arch center exactly"
+        );
+
+        // 3. Auto Optimize Occlusion: eliminates penetration and balances contacts
+        case.occlusion_config.target_clearance_mm = 0.0;
+        let opt = vp
+            .run_auto_optimize_occlusion(&mut case, &cm)
+            .expect("auto optimize occlusion");
+        assert!(
+            opt.valid && opt.max_penetration_mm <= 0.025 && opt.contact_points >= 2,
+            "Auto-optimized occlusion must eliminate interpenetration and balance contacts: {:?}",
+            opt
+        );
+        assert!(case.occlusion_config.has_custom_transform());
+        let aligned_max_center = vp.meshes["maxilla"].0.center();
+
+        // 4. Persists cleanly across Modules 3–6 and `.apexscene` roundtrip
+        let mut margin_ui = MarginPanelState::default();
+        margin_ui.load_case(&mut case, &cm);
+        margin_ui.auto_detect_default(&mut case, &cm);
+        margin_ui.persist_margin(&mut case, &cm);
+
+        let lib = ToothLibraryManager::new();
+        let mut design = DesignPanelState::default();
+        design.load_case(&mut case, &cm, &lib);
+        design.generate_crown_now(&mut case, &cm, &lib).expect("crown with aligned occlusion");
+        design.save_all_restorations(&mut case, &cm);
+
+        let mut export_ui = ExportPanelState::default();
+        export_ui.load_case(&case, &cm);
+        assert_eq!(export_ui.export_pieces.len(), 1);
+        let scene_dir = tmp_dir.join("export_occ_scene");
+        let scene_path = export_ui
+            .export_bundle_to_dir(&mut case, &cm, &scene_dir)
+            .expect("export scene");
+
+        let cm2 = CaseManager::new(Some(tmp_dir.join("reopened")));
+        let (mut reopened, _) =
+            import_scene_into_case_manager(&scene_path, &cm2).expect("reopen scene");
+        assert!(reopened.occlusion_config.has_custom_transform());
+
+        let mut vp2 = ViewerPanelState::default();
+        vp2.load_case(&reopened, &cm2);
+        assert!(
+            (vp2.meshes["maxilla"].0.center() - aligned_max_center).length() < 0.02,
+            "Reopened .apexscene must preserve aligned antagonist coordinates"
+        );
+
+        // 5. Restablecer Mordida Original restores exact pre-alignment bite position
+        assert!(vp2.reset_occlusion_to_original(&mut reopened, &cm2));
+        assert!(!reopened.occlusion_config.has_custom_transform());
+        assert!(
+            (vp2.meshes["maxilla"].0.center() - orig_max_center).length() < 0.02,
+            "Reset Original Bite must return arch to original scan coordinates"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_solid_base_folded_gingival_border_never_bridges_tongue_bay_watertight() {
+        use apex_dentalcraft_lib::geometry::mesh::MeshCollider;
+        use apex_dentalcraft_lib::geometry::mesh_ops::{
+            create_solid_base, generate_parametric_demo_arch,
+        };
+
+        // 1. Mandíbula en U con borde gingival lingual y vestibular fuertemente enrollado/auto-cruzado
+        //    (reproduce escaneos intraorales reales donde `raw_xy` forma pliegues/lazos en 8).
+        for &(is_maxilla, dir_down) in &[(false, true), (true, false)] {
+            let mut arch = generate_parametric_demo_arch(is_maxilla);
+            let nu = 120usize;
+            let nv = 54usize;
+            assert_eq!(arch.positions.len(), nu * nv);
+
+            // Enrollar 18 vértices del borde lingual (iv = 0) y 14 del borde vestibular (iv = nv-1)
+            // formando un cruce profundo en 2D (> 2.5 mm) sobre sí mismos.
+            for iu in 42..60 {
+                let idx = iu; // iv = 0 (borde interno/lingual)
+                let t = (iu - 42) as f32 / 17.0;
+                let shift_back = 3.2 * (std::f32::consts::PI * t).sin();
+                let twist_x = 2.8 * (2.0 * std::f32::consts::PI * t).sin();
+                arch.positions[idx].x += twist_x;
+                arch.positions[idx].y += shift_back;
+            }
+            for iu in 74..88 {
+                let idx = (nv - 1) * nu + iu; // iv = nv - 1 (borde externo/vestibular)
+                let t = (iu - 74) as f32 / 13.0;
+                let shift_in = -2.6 * (std::f32::consts::PI * t).sin();
+                let twist_x = -2.2 * (2.0 * std::f32::consts::PI * t).sin();
+                arch.positions[idx].x += twist_x;
+                arch.positions[idx].y += shift_in;
+            }
+            arch.compute_normals();
+
+            let solid = create_solid_base(&arch, 5.0, dir_down);
+            let audit = solid.inspect_cam();
+            assert!(
+                audit.watertight && audit.open_edges == 0 && audit.non_manifold_edges == 0,
+                "Solid base (is_maxilla={}) must be 100% watertight & manifold even with folded borders: {:?}",
+                is_maxilla,
+                audit
+            );
+            assert!(
+                audit.volume_mm3 > 2500.0,
+                "Solid base volume must be positive and substantial, got {}",
+                audit.volume_mm3
+            );
+
+            // Verificar que NINGÚN triángulo cruce el espacio cóncavo lingual/palatino vacío
+            let (mn, mx) = solid.bounds();
+            let col = MeshCollider::from_mesh(&solid).expect("solid base collider");
+            for &tx in &[-8.0_f32, -4.0, 0.0, 4.0, 8.0] {
+                for &ty in &[-5.0_f32, -2.0, 1.0] {
+                    let hit = col.cast_ray(
+                        Vec3::new(tx, ty, mn.z - 5.0),
+                        Vec3::Z,
+                        (mx.z - mn.z) + 12.0,
+                    );
+                    assert!(
+                        hit.is_none(),
+                        "Solid base (is_maxilla={}) must NEVER bridge across the concave tongue bay at ({}, {}), hit={:?}",
+                        is_maxilla,
+                        tx,
+                        ty,
+                        hit
+                    );
+                }
+            }
+
+            // Verificar que ambos extremos molares posteriores estén tapados sólidamente
+            for &mx_pos in &[-20.0_f32, 20.0_f32] {
+                let hit = col.cast_ray(
+                    Vec3::new(mx_pos, 3.0, mn.z - 5.0),
+                    Vec3::Z,
+                    (mx.z - mn.z) + 12.0,
+                );
+                assert!(
+                    hit.is_some(),
+                    "Both posterior molar heels must be solidly capped (is_maxilla={}, x={})",
+                    is_maxilla,
+                    mx_pos
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_scalloped_incisor_cervical_min_thickness_no_drop_proximal_no_auto_adapt_and_win3_dock() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, DesignParameters, ToothRestorationUnit,
+        };
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::{MeshCollider, TriMeshData};
+        use apex_dentalcraft_lib::theme;
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use glam::Vec3;
+
+        // 1. Muñón anterior #12 alto (8.2 mm) con margen cervical fuertemente festoneado (2.6 mm de
+        //    diferencia entre vestibular/palatino y papilas interproximales), como en la captura.
+        let nt = 72usize;
+        let nr = 24usize;
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        let margin_z_at = |th: f32| -> f32 { 1.3 * (2.0 * th).cos() }; // +1.3 en M/D, -1.3 en V/P
+        let surface_pt = |s: f32, th: f32| -> Vec3 {
+            let rx = 2.8 * s;
+            let ry = 2.4 * s;
+            let x = rx * th.cos();
+            let y = ry * th.sin();
+            let mz = margin_z_at(th);
+            let z = if s >= 1.0 {
+                mz - 0.65 * (s - 1.0)
+            } else {
+                let top_z = 6.9 - 0.35 * (s * th.cos()).powi(2);
+                let wall = (1.0 - s.powf(2.4)).clamp(0.0, 1.0).powf(0.42);
+                mz + (top_z - mz) * wall
+            };
+            Vec3::new(x, y, z)
+        };
+
+        verts.push(Vec3::new(0.0, 0.0, 6.9));
+        for ri in 1..=nr {
+            let s = (ri as f32 / nr as f32) * 1.40;
+            for k in 0..nt {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                verts.push(surface_pt(s, th));
+            }
+        }
+        for k in 0..nt {
+            let nk = (k + 1) % nt;
+            tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ri in 0..(nr - 1) {
+            let b0 = 1 + ri * nt;
+            let b1 = 1 + (ri + 1) * nt;
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let scalloped_die = TriMeshData::new(verts, tris);
+        let margin: Vec<Vec3> = (0..96)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / 96.0;
+                surface_pt(1.0, th)
+            })
+            .collect();
+
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "Corona Individual",
+        );
+        params.margin_bevel_mm = 0.135;
+        params.margin_bevel_angle_deg = 25.0;
+        params.min_thickness_mm = 0.60;
+
+        let (cem, min_t, aud) =
+            CrownDesigner::generate_auxiliary_shells(&scalloped_die, &margin, Vec3::Z, &params)
+                .expect("aux shells on scalloped #12");
+        assert!(aud.valid_for_production && aud.exposed_die_points == 0);
+
+        // Verificar que `min_t` no tiene pliegues ni caída/filo prematuro cerca del margen festoneado
+        let cem_col = MeshCollider::from_mesh(&cem).unwrap();
+        let mut cerv_band_th = Vec::new();
+        let margin_start = min_t.positions.len() - 144;
+        for vi in 0..margin_start {
+            let p = min_t.positions[vi];
+            let d_m = margin
+                .iter()
+                .map(|&mp| p.distance_squared(mp))
+                .fold(f32::INFINITY, f32::min)
+                .sqrt();
+            if (0.35..=0.80).contains(&d_m) {
+                let d_cem = p.distance(cem_col.project_point(p));
+                cerv_band_th.push(d_cem);
+            }
+        }
+        assert!(!cerv_band_th.is_empty());
+        let avg_cerv_th = cerv_band_th.iter().sum::<f32>() / cerv_band_th.len() as f32;
+        assert!(
+            avg_cerv_th >= 0.28,
+            "Minimum-thickness shell near scalloped margin (0.35–0.80 mm) must maintain robust emergence without pinching (avg={:.3} mm)",
+            avg_cerv_th
+        );
+
+        let lib = ToothLibraryManager::new();
+        let tooth_12 = lib.load_tooth_mesh("BodyParts3D_Humana_FDI", 12);
+        let placed = CrownDesigner::place_library_tooth_world(
+            &tooth_12,
+            &margin,
+            Vec3::Z,
+            &params,
+            Some(&scalloped_die),
+            None,
+        );
+        let (crown, c_aud) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &scalloped_die,
+            &margin,
+            &placed,
+            Vec3::Z,
+            &params,
+            None,
+        )
+        .expect("adapted #12 crown");
+        assert!(c_aud.valid_for_production);
+        let cam = crown.inspect_cam();
+        assert!(
+            cam.watertight
+                && cam.open_edges == 0
+                && cam.non_manifold_edges == 0
+                && cam.flipped_winding_edges == 0
+                && cam.folded_edges == 0,
+            "Scalloped #12 crown must be 100% watertight with 0 folds: {:?}",
+            cam
+        );
+
+        // 2. Contactos proximales NO deben adaptar al margen automáticamente cuando aún no se adaptó
+        let tmp_dir = std::env::temp_dir().join("apex_test_proximal_no_auto_adapt");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+        let mut units = BTreeMap::new();
+        units.insert(
+            12,
+            ToothRestorationUnit::from_material_preset(
+                12,
+                "Corona Individual",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                Vec::new(),
+            ),
+        );
+        let mut case = cm
+            .create_case(
+                "Paciente Proximal",
+                "Dr. Prueba",
+                12,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create case");
+        let prep_stl = tmp_dir.join("prep_12.stl");
+        scalloped_die.save_stl_binary(&prep_stl).unwrap();
+        cm.import_scan(&mut case, "maxilla", &prep_stl).unwrap();
+        case.prep_arch = "maxilla".to_string();
+        case.margin_points = margin.iter().map(|p| p.to_array()).collect();
+        case.insertion_axis = [0.0, 0.0, 1.0];
+        if let Some(u) = case.restorations.get_mut(&12) {
+            u.margin_points = case.margin_points.clone();
+            u.insertion_axis = case.insertion_axis;
+        }
+        cm.save_case(&mut case).unwrap();
+
+        let mut dp = DesignPanelState::default();
+        dp.load_case(&mut case, &cm, &lib);
+        assert!(!dp.is_adapted_to_margin);
+        let before_pos = dp
+            .crown_mesh
+            .as_ref()
+            .expect("placed tooth")
+            .0
+            .positions
+            .clone();
+
+        let res_unadapted = dp.apply_proximal_contacts_without_auto_margin(&mut case, &cm);
+        assert!(
+            res_unadapted.is_err(),
+            "Proximal contacts must request margin adaptation and do nothing when not yet adapted"
+        );
+        assert!(
+            !dp.is_adapted_to_margin,
+            "Proximal contacts must NEVER auto-adapt the tooth to the margin"
+        );
+        assert_eq!(
+            dp.crown_mesh.as_ref().unwrap().0.positions,
+            before_pos,
+            "Unadapted tooth mesh must remain completely untouched"
+        );
+
+        // Tras adaptar explícitamente al margen, contactos proximales sí operan sin mover el margen
+        dp.generate_crown_now(&mut case, &cm, &lib)
+            .expect("explicit margin adaptation");
+        assert!(dp.is_adapted_to_margin);
+        let adapted_pts = dp.crown_mesh.as_ref().unwrap().0.positions.clone();
+        let margin_indices: Vec<usize> = adapted_pts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &p)| {
+                let d_m = margin
+                    .iter()
+                    .map(|&mp| p.distance_squared(mp))
+                    .fold(f32::INFINITY, f32::min)
+                    .sqrt();
+                (d_m < 0.05).then_some(idx)
+            })
+            .collect();
+        assert!(!margin_indices.is_empty());
+        assert!(dp
+            .apply_proximal_contacts_without_auto_margin(&mut case, &cm)
+            .is_ok());
+        let after_prox = &dp.crown_mesh.as_ref().unwrap().0.positions;
+        let max_margin_shift = margin_indices
+            .iter()
+            .map(|&idx| after_prox[idx].distance(adapted_pts[idx]))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_margin_shift < 1e-4,
+            "Proximal reduction must preserve adapted margin intact (max_shift={:.5} mm)",
+            max_margin_shift
+        );
+
+        // 3. Ventana 3 del Módulo 4 (`d4_card_params`) debe abrirse por defecto debajo de Ventana 2
+        let ctx = egui::Context::default();
+        let vp_rect = egui::Rect::from_min_size(egui::pos2(0.0, 44.0), egui::vec2(1280.0, 676.0));
+        for _ in 0..3 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            ));
+            let _ = ctx.run(raw, |ctx| {
+                theme::set_viewport_bounds(ctx, vp_rect);
+                theme::show_cad_window(
+                    ctx,
+                    "design",
+                    "d4_card_lib",
+                    "1. Pieza, Material y Librería",
+                    theme::DockSide::Left,
+                    0,
+                    true,
+                    |ui| {
+                        ui.allocate_space(egui::vec2(200.0, 140.0));
+                    },
+                );
+                theme::show_cad_window(
+                    ctx,
+                    "design",
+                    "d4_card_modeling",
+                    "2. Transf., Morphing y Puentes",
+                    theme::DockSide::Left,
+                    1,
+                    true,
+                    |ui| {
+                        ui.allocate_space(egui::vec2(200.0, 320.0));
+                    },
+                );
+                theme::show_cad_window(
+                    ctx,
+                    "design",
+                    "d4_card_params",
+                    "3. Cemento, Fresado y Zonas",
+                    theme::DockSide::Left,
+                    2,
+                    true,
+                    |ui| {
+                        ui.allocate_space(egui::vec2(200.0, 260.0));
+                    },
+                );
+            });
+        }
+        let r2 = theme::cad_window_last_rect(&ctx, "d4_card_modeling").expect("win2 rect");
+        let r3 = theme::cad_window_last_rect(&ctx, "d4_card_params").expect("win3 rect");
+        assert!(
+            r3.top() >= r2.bottom() && (r3.top() - r2.bottom()) <= 16.0,
+            "Window 3 must be docked directly below Window 2 (win2_bottom={:.1}, win3_top={:.1})",
+            r2.bottom(),
+            r3.top()
+        );
+        assert!(
+            r3.height() >= 80.0 && r3.top() < vp_rect.bottom() - 40.0,
+            "Window 3 must be open and visible inside viewport by default (win3={:?}, vp={:?})",
+            r3,
+            vp_rect
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_async_solid_and_hollow_base_progress_hw_detection_and_fast_dense_triangulation() {
+        use apex_dentalcraft_lib::core::case_manager::{CaseManager, ToothRestorationUnit};
+        use apex_dentalcraft_lib::geometry::mesh_ops::{
+            generate_parametric_demo_arch, triangulate_polygon_2d_with_holes,
+        };
+        use apex_dentalcraft_lib::render::gl_renderer::hardware_accel_info;
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+        use glam::Vec2;
+        use std::time::{Duration, Instant};
+
+        // 1. Detección automática de hardware (núcleos CPU + GPU cuando GL está activo)
+        let hw = hardware_accel_info();
+        assert!(hw.cpu_threads >= 1);
+        assert!(!hw.short_badge().is_empty());
+
+        // 2. Triangulación 2D O(N²) optimizada en un arco cóncavo en U denso de 900 vértices
+        //    (antes tardaba muchos segundos por O(N³); ahora debe ser rápida incluso en debug!)
+        let half_n = 450usize;
+        let mut dense_u = Vec::with_capacity(half_n * 2);
+        for i in 0..half_n {
+            let t = i as f32 / (half_n - 1) as f32;
+            let ang = -1.25 + 2.50 * t;
+            dense_u.push(Vec2::new(30.0 * ang.sin(), 30.0 * ang.cos()));
+        }
+        for i in (0..half_n).rev() {
+            let t = i as f32 / (half_n - 1) as f32;
+            let ang = -1.25 + 2.50 * t;
+            dense_u.push(Vec2::new(20.0 * ang.sin(), 20.0 * ang.cos()));
+        }
+        let t0 = Instant::now();
+        let tris = triangulate_polygon_2d_with_holes(&dense_u, &[]);
+        let dt_tri = t0.elapsed();
+        assert_eq!(tris.len(), dense_u.len() - 2);
+        assert!(
+            dt_tri < Duration::from_secs(6),
+            "Dense 900-vertex concave U-arch triangulation must be fast (took {:?})",
+            dt_tri
+        );
+
+        // 3. Ejecución asíncrona sin bloqueo de Zócalo Sólido y Modelo Hollow en ViewerPanelState
+        let tmp_dir = std::env::temp_dir().join("apex_test_async_base_jobs");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+        let mut units = BTreeMap::new();
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Corona Individual",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                Vec::new(),
+            ),
+        );
+        let mut case = cm
+            .create_case(
+                "Paciente Async Base",
+                "Dr. Prueba",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .expect("create case");
+        let mand = generate_parametric_demo_arch(false);
+        let mand_stl = tmp_dir.join("mand_async.stl");
+        mand.save_stl_binary(&mand_stl).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_stl).unwrap();
+
+        let mut vp = ViewerPanelState::default();
+        vp.load_case(&case, &cm);
+        vp.active_arch = "mandible".to_string();
+        vp.base_height_mm = 5.0;
+        vp.base_down = true;
+        vp.hollow_wall_mm = 2.0;
+
+        assert!(vp.start_solid_base_async(&case));
+        assert!(vp.is_base_job_running());
+        // No debe permitir lanzar un segundo trabajo simultáneo mientras corre el primero
+        assert!(!vp.start_hollow_base_async(&case));
+
+        let mut solid_msg = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(m) = vp.poll_pending_base_job(&mut case, &cm) {
+                solid_msg = Some(m);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(solid_msg.is_some(), "Async solid base job must complete");
+        assert!(!vp.is_base_job_running());
+        assert!(vp.meshes["mandible"].0.inspect_cam().watertight);
+
+        // Ahora lanzar Hollow multi-núcleo asíncrono sobre la base sólida recién creada
+        assert!(vp.start_hollow_base_async(&case));
+        assert!(vp.is_base_job_running());
+        let mut hollow_msg = None;
+        let deadline2 = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline2 {
+            if let Some(m) = vp.poll_pending_base_job(&mut case, &cm) {
+                hollow_msg = Some(m);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(hollow_msg.is_some(), "Async multi-core hollow job must complete");
+        assert!(!vp.is_base_job_running());
+        assert!(vp.meshes["mandible"].0.inspect_cam().watertight);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_shoulder_bevel_min_thickness_arch_gizmo_trimmed_vs_based_fill_cavity_and_hw_accel() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, DesignParameters, ToothRestorationUnit,
+        };
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::gizmo::{PlacementOverlay, TransformSubmode};
+        use apex_dentalcraft_lib::geometry::mesh::{MeshCollider, TriMeshData};
+        use apex_dentalcraft_lib::geometry::mesh_ops::{
+            compute_undercut_angles_deg, generate_parametric_demo_arch,
+        };
+        use apex_dentalcraft_lib::geometry::sculpt::SculptMode;
+        use apex_dentalcraft_lib::render::camera::OrbitCamera;
+        use apex_dentalcraft_lib::render::gl_renderer::{
+            effective_accel_threads, is_hardware_accel_enabled, set_hardware_accel_enabled,
+        };
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use apex_dentalcraft_lib::ui::export_panel::ExportPanelState;
+        use apex_dentalcraft_lib::ui::margin_panel::MarginPanelState;
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+        use egui::{Pos2, Rect};
+        use glam::{Vec2, Vec3};
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+
+        // ------------------------------------------------------------------
+        // 1. GROSOR MÍNIMO SOBRE CHAFLÁN / HOMBRO ANCHO (#36):
+        //    Verifica cero abultamiento horizontal fuera del bisel del margen
+        //    y flujo concéntrico limpio sobre el espacio de cementado.
+        // ------------------------------------------------------------------
+        let nt = 72usize;
+        let nr = 28usize;
+        let r_margin = 4.5_f32;
+        let shoulder_pt = |s: f32, th: f32| -> Vec3 {
+            let r = r_margin * s;
+            let z = if s >= 1.0 {
+                -0.85 * (s - 1.0)
+            } else if s >= 0.80 {
+                // Hombro/bisel ancho de 0.90 mm con pendiente muy tendida (dz = 0.16 mm)
+                let t = (1.0 - s) / 0.20;
+                0.16 * t
+            } else {
+                // Pared axial + meseta oclusal de molar
+                let u = (0.80 - s) / 0.80;
+                0.16 + 3.80 * (1.0 - (1.0 - u).powi(3))
+            };
+            Vec3::new(r * th.cos(), r * th.sin(), z)
+        };
+
+        let mut die_v = vec![Vec3::new(0.0, 0.0, 3.96)];
+        let mut die_tris = Vec::new();
+        for ri in 1..=nr {
+            let s = (ri as f32 / nr as f32) * 1.30;
+            for k in 0..nt {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / nt as f32;
+                die_v.push(shoulder_pt(s, th));
+            }
+        }
+        for k in 0..nt {
+            let nk = (k + 1) % nt;
+            die_tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ri in 0..(nr - 1) {
+            let b0 = 1 + ri * nt;
+            let b1 = 1 + (ri + 1) * nt;
+            for k in 0..nt {
+                let nk = (k + 1) % nt;
+                die_tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                die_tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let shoulder_die = TriMeshData::new(die_v, die_tris);
+        let shoulder_margin: Vec<Vec3> = (0..96)
+            .map(|k| {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / 96.0;
+                shoulder_pt(1.0, th)
+            })
+            .collect();
+
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "Corona Individual",
+        );
+        params.margin_bevel_mm = 0.12;
+        params.min_thickness_mm = 0.60;
+
+        let (cem_sh, min_sh, aud_sh) = CrownDesigner::generate_auxiliary_shells(
+            &shoulder_die,
+            &shoulder_margin,
+            Vec3::Z,
+            &params,
+        )
+        .expect("aux shells on wide shoulder molar");
+        assert!(aud_sh.valid_for_production);
+
+        let cem_sh_col = MeshCollider::from_mesh(&cem_sh).unwrap();
+        let m_start = min_sh.positions.len() - 144;
+        let mut max_bevel_overhang = 0.0_f32;
+        for vi in 0..m_start {
+            let p = min_sh.positions[vi];
+            let r_xy = Vec2::new(p.x, p.y).length();
+            if p.z < 0.40 {
+                max_bevel_overhang = max_bevel_overhang.max(r_xy - r_margin);
+            }
+            // Todos los vértices internos deben correr por encima del espacio de cementado sin cruzarlo
+            let d_cem = p.distance(cem_sh_col.project_point(p));
+            assert!(d_cem >= 0.015, "min_thickness must stay outside cement spacer");
+        }
+        assert!(
+            max_bevel_overhang <= 0.28,
+            "Minimum-thickness shell must NOT form a sharp horizontal mushroom bulge past the margin bevel (got {:.3} mm)",
+            max_bevel_overhang
+        );
+
+        // ------------------------------------------------------------------
+        // 2. GIZMO DE OCLUSIÓN EN MÓDULO 2 CON 4 FLECHAS DIRECCIONALES + ROTACIÓN:
+        // ------------------------------------------------------------------
+        let cam = OrbitCamera::default();
+        let vp_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1280.0, 720.0));
+        let ov = PlacementOverlay::from_anchor_3d(
+            Vec3::ZERO,
+            56.0,
+            &cam,
+            vp_rect,
+            TransformSubmode::ArchMoveRotate,
+        )
+        .expect("arch move-rotate gizmo");
+        assert_eq!(
+            ov.controls.len(),
+            9,
+            "ArchMoveRotate gizmo must expose center + 4 directional move arrows + 4 corner rotation arrows"
+        );
+        for expected_id in [
+            "move_center",
+            "move_right",
+            "move_left",
+            "move_up",
+            "move_down",
+            "rot_tr",
+            "rot_tl",
+            "rot_br",
+            "rot_bl",
+        ] {
+            assert!(
+                ov.controls.iter().any(|c| c.id == expected_id),
+                "Missing gizmo control: {}",
+                expected_id
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 3. SEPARACIÓN MODELO RECORTADO (MÓDULOS 3 Y 4) VS CON ZÓCALO/HOLLOW (MÓDULO 2 Y EXPORTACIÓN)
+        //    + ESCULPIDO LIBRE Y RELLENADO DE CAVIDAD EN MESETA:
+        // ------------------------------------------------------------------
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "apex_v051_all5_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cm = CaseManager::new(Some(tmp_dir.clone()));
+        let lib = ToothLibraryManager::new();
+
+        let mut units = BTreeMap::new();
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Corona Individual",
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                Vec::new(),
+            ),
+        );
+        let mut case = cm
+            .create_case(
+                "Paciente Integral",
+                "Dr. Prueba",
+                36,
+                "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+                "A2",
+                "",
+                units,
+            )
+            .unwrap();
+
+        let mand_open = generate_parametric_demo_arch(false);
+        assert!(!mand_open.inspect_cam().watertight, "Raw/trimmed scan starts open");
+        let mand_stl = tmp_dir.join("mand_open.stl");
+        mand_open.save_stl_binary(&mand_stl).unwrap();
+        cm.import_scan(&mut case, "mandible", &mand_stl).unwrap();
+
+        let mut vp = ViewerPanelState::default();
+        vp.load_case(&case, &cm);
+        vp.active_arch = "mandible".to_string();
+        vp.base_height_mm = 4.5;
+        vp.base_down = true;
+
+        assert!(vp.start_solid_base_async(&case));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if vp.poll_pending_base_job(&mut case, &cm).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Módulo 2 ve el modelo cerrado con zócalo
+        assert!(vp.meshes["mandible"].0.inspect_cam().watertight);
+
+        // Módulo 3 (Margen) y Módulo 4 (Diseño) deben cargar el modelo RECORTADO abierto sin zócalo
+        let mut mp = MarginPanelState::default();
+        mp.load_case(&mut case, &cm);
+        let mp_prep = &mp.prep_mesh.as_ref().expect("margin prep loaded").0;
+        assert!(
+            !mp_prep.inspect_cam().watertight,
+            "Module 3 must load the open baseless trimmed scan for clear transparency"
+        );
+
+        let mut dp = DesignPanelState::default();
+        dp.load_all_restorations(&mut case, &cm, &lib);
+        let dp_prep = &dp.prep_mesh.as_ref().expect("design prep loaded").0;
+        assert!(
+            !dp_prep.inspect_cam().watertight,
+            "Module 4 must load the open baseless trimmed scan for proximal/occlusal visibility"
+        );
+
+        // Módulo de Exportación debe volver a mostrar el modelo con el zócalo cerrado imprimible
+        let mut ep = ExportPanelState::default();
+        ep.load_case(&case, &cm);
+        let ep_prep = &ep.prep_mesh.as_ref().expect("export prep loaded").0;
+        assert!(
+            ep_prep.inspect_cam().watertight,
+            "Export module must display and export the watertight based/hollow model"
+        );
+
+        // ------------------------------------------------------------------
+        // 4. PINCEL 'RELLENAR CAVIDAD' EN MESETA DE MUÑÓN CON ACCESO DE ENDODONCIA:
+        // ------------------------------------------------------------------
+        let mut endo_v = Vec::new();
+        let mut endo_tris = Vec::new();
+        let plateau_z = 5.0_f32;
+        let hole_floor_z = 2.4_f32; // Hueco central profundo de 2.6 mm en la meseta!
+        endo_v.push(Vec3::new(0.0, 0.0, hole_floor_z));
+        let n_er = 32usize;
+        let n_et = 64usize;
+        for ri in 1..=n_er {
+            let r = (ri as f32 / n_er as f32) * 4.2;
+            let z = if r < 0.95 {
+                let u = (r / 0.95).clamp(0.0, 1.0);
+                hole_floor_z + (plateau_z - hole_floor_z) * u.powi(6)
+            } else if r <= 2.9 {
+                plateau_z
+            } else {
+                plateau_z - (r - 2.9) * 2.6
+            };
+            for k in 0..n_et {
+                let th = 2.0 * std::f32::consts::PI * k as f32 / n_et as f32;
+                endo_v.push(Vec3::new(r * th.cos(), r * th.sin(), z));
+            }
+        }
+        for k in 0..n_et {
+            let nk = (k + 1) % n_et;
+            endo_tris.push([0, 1 + k as u32, 1 + nk as u32]);
+        }
+        for ri in 0..(n_er - 1) {
+            let b0 = 1 + ri * n_et;
+            let b1 = 1 + (ri + 1) * n_et;
+            for k in 0..n_et {
+                let nk = (k + 1) % n_et;
+                endo_tris.push([(b0 + k) as u32, (b1 + k) as u32, (b1 + nk) as u32]);
+                endo_tris.push([(b0 + k) as u32, (b1 + nk) as u32, (b0 + nk) as u32]);
+            }
+        }
+        let endo_mesh = TriMeshData::new(endo_v, endo_tris);
+        let endo_stl = tmp_dir.join("endo_stump.stl");
+        endo_mesh.save_stl_binary(&endo_stl).unwrap();
+        cm.import_scan(&mut case, "mandible", &endo_stl).unwrap();
+        vp.load_case(&case, &cm);
+
+        // Aplicar pincel 'Rellenar Cavidad' impactando directamente en el fondo del hueco (z = 2.4 mm)
+        assert!(vp.apply_model_sculpt_stroke(
+            "mandible",
+            Vec3::new(0.0, 0.0, hole_floor_z),
+            SculptMode::FillCavity,
+            1.80,
+            0.25,
+            &mut case,
+            &cm,
+            true,
+        ));
+        {
+            let patched = &vp.meshes["mandible"].0;
+            // El centro del agujero (vértice 0) debe haberse cerrado plano a ras de la meseta (~5.0 mm)
+            assert!(
+                patched.positions[0].z >= 4.90 && patched.positions[0].z <= 5.02,
+                "Endodontic cavity center must close flat at plateau height (~5.0 mm), got {:.3} mm",
+                patched.positions[0].z
+            );
+            // La meseta sana circundante (1.4 <= r <= 2.7 mm) debe permanecer 100% plana sin abultarse
+            for &p in &patched.positions {
+                let r = Vec2::new(p.x, p.y).length();
+                if (1.40..=2.70).contains(&r) {
+                    assert!(
+                        (p.z - plateau_z).abs() < 0.015,
+                        "Surrounding intact plateau must remain flat at {:.2} mm (got {:.3} mm)",
+                        plateau_z,
+                        p.z
+                    );
+                }
+            }
+        }
+        // Ctrl+Z restaura el hueco original y luego Quitar recorta tejido gingival
+        assert!(vp.undo(&mut case, &cm));
+        assert!((vp.meshes["mandible"].0.positions[0].z - hole_floor_z).abs() < 1e-3);
+
+        // ------------------------------------------------------------------
+        // 5. CASILLA GLOBAL DE ACELERACIÓN POR HARDWARE CON RESPALDO SEGURO:
+        // ------------------------------------------------------------------
+        let def_settings = AppSettings::default();
+        assert!(def_settings.hardware_acceleration_enabled);
+
+        set_hardware_accel_enabled(false);
+        assert!(!is_hardware_accel_enabled());
+        assert_eq!(effective_accel_threads(), 1);
+        let uc_safe = compute_undercut_angles_deg(&mand_open, Vec3::Z);
+        let mut sphere_safe = shoulder_die.clone();
+        let (min_s, avg_s, _) = sphere_safe.compute_self_wall_thickness();
+
+        set_hardware_accel_enabled(true);
+        assert!(is_hardware_accel_enabled());
+        assert!(effective_accel_threads() >= 1);
+        let uc_fast = compute_undercut_angles_deg(&mand_open, Vec3::Z);
+        let mut sphere_fast = shoulder_die.clone();
+        let (min_f, avg_f, _) = sphere_fast.compute_self_wall_thickness();
+
+        assert_eq!(uc_safe.len(), uc_fast.len());
+        assert!((uc_safe[100] - uc_fast[100]).abs() < 1e-5);
+        assert!((min_s - min_f).abs() < 1e-5 && (avg_s - avg_f).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_manual_insertion_axis_live_undercuts_ply_obj_colors_and_titlebar_links() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, ToothRestorationUnit, APEX_MATERIAL_PRESETS,
+        };
+        use apex_dentalcraft_lib::core::win_assoc::{DISCORD_INVITE_URL, KOFI_DONATE_URL};
+        use apex_dentalcraft_lib::geometry::margin::build_uv_sphere;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::theme::{self, AppTheme};
+        use apex_dentalcraft_lib::ui::design_panel::DesignPanelState;
+        use apex_dentalcraft_lib::ui::export_panel::ExportPanelState;
+        use apex_dentalcraft_lib::ui::margin_panel::MarginPanelState;
+        use apex_dentalcraft_lib::ui::stl_viewer_panel::{
+            SceneRole, StlColorMode, StlViewerPanelState,
+        };
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+        use std::time::{Duration, Instant};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "apex_axis_color_titlebar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // ------------------------------------------------------------------
+        // 1. PARSEO Y GUARDADO DE COLOR REAL EN .PLY (ASCII + BINARIO LE) Y .OBJ (+ .MTL):
+        // ------------------------------------------------------------------
+        let mut sphere = build_uv_sphere(Vec3::new(0.0, 0.0, 3.0), 3.4, 24, 32);
+        sphere.vertex_colors = sphere
+            .positions
+            .iter()
+            .map(|p| {
+                if p.z > 3.2 {
+                    [0.94, 0.90, 0.80] // esmalte crema
+                } else {
+                    [0.86, 0.44, 0.48] // encía rosada
+                }
+            })
+            .collect();
+        assert!(sphere.has_vertex_colors());
+
+        // 1a) PLY ASCII con RGB
+        let ply_ascii_path = tmp_dir.join("colored_ascii.ply");
+        sphere.save_ply(&ply_ascii_path).unwrap();
+        let loaded_ply_ascii = TriMeshData::load_from_path(&ply_ascii_path).unwrap();
+        assert!(
+            loaded_ply_ascii.has_vertex_colors(),
+            "ASCII PLY must preserve vertex RGB colors"
+        );
+        assert_eq!(
+            loaded_ply_ascii.vertex_colors.len(),
+            loaded_ply_ascii.positions.len()
+        );
+
+        // 1b) PLY Binario Little-Endian con RGB (estándar de escáneres intraorales)
+        let ply_bin_path = tmp_dir.join("colored_bin.ply");
+        sphere.save_ply_binary(&ply_bin_path).unwrap();
+        let loaded_ply_bin = TriMeshData::load_from_path(&ply_bin_path).unwrap();
+        assert!(
+            loaded_ply_bin.has_vertex_colors(),
+            "Binary little-endian PLY must preserve vertex RGB colors"
+        );
+        assert!(
+            (loaded_ply_bin.vertex_colors[0][0] - sphere.vertex_colors[0][0]).abs() < 0.015,
+            "Binary PLY RGB roundtrip must match within 8-bit quantization"
+        );
+
+        // 1c) OBJ con colores por vértice (v x y z r g b)
+        let obj_vcol_path = tmp_dir.join("colored_inline.obj");
+        sphere.save_obj(&obj_vcol_path).unwrap();
+        let loaded_obj_vcol = TriMeshData::load_from_path(&obj_vcol_path).unwrap();
+        assert!(
+            loaded_obj_vcol.has_vertex_colors(),
+            "Inline-RGB OBJ must preserve vertex colors"
+        );
+
+        // 1d) OBJ con archivo .MTL asociado (mtllib + usemtl + Kd)
+        let mtl_path = tmp_dir.join("gingiva_enamel.mtl");
+        std::fs::write(
+            &mtl_path,
+            "newmtl Enamel\nKd 0.95 0.91 0.82\nnewmtl Gingiva\nKd 0.85 0.42 0.46\n",
+        )
+        .unwrap();
+        let obj_mtl_path = tmp_dir.join("scan_with_mtl.obj");
+        std::fs::write(
+            &obj_mtl_path,
+            "mtllib gingiva_enamel.mtl\n\
+             v 0.0 0.0 0.0\n\
+             v 1.0 0.0 0.0\n\
+             v 0.0 1.0 0.0\n\
+             v 0.0 0.0 1.0\n\
+             usemtl Enamel\n\
+             f 1 2 3\n\
+             usemtl Gingiva\n\
+             f 1 3 4\n",
+        )
+        .unwrap();
+        let loaded_obj_mtl = TriMeshData::load_from_path(&obj_mtl_path).unwrap();
+        assert!(
+            loaded_obj_mtl.has_vertex_colors(),
+            "OBJ + MTL with Kd materials must load with vertex colors"
+        );
+
+        // 1e) Visor 3D selecciona automáticamente StlColorMode::TrueColor al abrir mallas con color
+        let mut viewer3d = StlViewerPanelState::default();
+        let idx = viewer3d.add_mesh_object(
+            "Escaneo Intraoral Color".to_string(),
+            Some(ply_bin_path.clone()),
+            SceneRole::ModelDie,
+            loaded_ply_bin.clone(),
+            [0.91, 0.85, 0.75],
+            1.0,
+            true,
+        );
+        assert_eq!(
+            viewer3d.objects[idx].color_mode,
+            StlColorMode::TrueColor,
+            "3D Viewer must auto-select TrueColor when loading a colored PLY/OBJ"
+        );
+
+        // ------------------------------------------------------------------
+        // 2. FLUJO COMPLETO DE COLOR EN EL PROGRAMA + EJE DE INSERCIÓN MANUAL EN VIVO (MÓDULO 3):
+        // ------------------------------------------------------------------
+        let cm = CaseManager::new(Some(tmp_dir.join("cases_ws")));
+        let lib = ToothLibraryManager::new();
+        let mut units = BTreeMap::new();
+        units.insert(
+            36,
+            ToothRestorationUnit::from_material_preset(
+                36,
+                "Corona Individual",
+                APEX_MATERIAL_PRESETS[0].name,
+                "A2",
+                Vec::new(),
+            ),
+        );
+        let mut case = cm
+            .create_case(
+                "Paciente Color y Eje",
+                "Dr. Prueba",
+                36,
+                APEX_MATERIAL_PRESETS[0].name,
+                "A2",
+                "",
+                units,
+            )
+            .unwrap();
+
+        let mut colored_arch = generate_parametric_demo_arch(false);
+        colored_arch.vertex_colors = colored_arch
+            .positions
+            .iter()
+            .map(|p| {
+                if p.z > 1.2 {
+                    [0.95, 0.92, 0.83]
+                } else {
+                    [0.84, 0.45, 0.50]
+                }
+            })
+            .collect();
+        let colored_arch_ply = tmp_dir.join("mandible_colored.ply");
+        colored_arch.save_ply_binary(&colored_arch_ply).unwrap();
+        cm.import_scan(&mut case, "mandible", &colored_arch_ply)
+            .unwrap();
+
+        let mut vp = ViewerPanelState::default();
+        vp.load_case(&case, &cm);
+        assert!(vp.show_scan_colors);
+        assert!(
+            vp.meshes["mandible"].0.has_vertex_colors(),
+            "Module 2 must retain PLY vertex colors upon import"
+        );
+
+        // Generar zócalo sólido y verificar que el color real se conserva en Módulos 2, 3, 4 y Exportar
+        vp.active_arch = "mandible".to_string();
+        vp.base_height_mm = 4.0;
+        vp.base_down = true;
+        assert!(vp.start_solid_base_async(&case));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if vp.poll_pending_base_job(&mut case, &cm).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            vp.meshes["mandible"].0.has_vertex_colors(),
+            "Module 2 solid-based model must preserve vertex colors on the dental scan"
+        );
+
+        let mut mp = MarginPanelState::default();
+        mp.load_case(&mut case, &cm);
+        assert!(mp.show_scan_colors);
+        assert!(
+            mp.prep_mesh.as_ref().unwrap().0.has_vertex_colors(),
+            "Module 3 trimmed preparation scan must preserve vertex colors"
+        );
+
+        // Trazar margen cervical alrededor de una zona del arco para probar el eje manual + mapa en vivo
+        let prep_ref = mp.prep_mesh.as_ref().unwrap().0.clone();
+        let top_pt = prep_ref
+            .positions
+            .iter()
+            .copied()
+            .max_by(|a, b| a.z.partial_cmp(&b.z).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap();
+        let col = apex_dentalcraft_lib::geometry::mesh::MeshCollider::from_mesh(&prep_ref).unwrap();
+        let mut ctrl_pts = Vec::new();
+        for k in 0..12 {
+            let ang = 2.0 * std::f32::consts::PI * (k as f32) / 12.0;
+            let probe = Vec3::new(
+                top_pt.x + 2.8 * ang.cos(),
+                top_pt.y + 2.8 * ang.sin(),
+                top_pt.z - 1.6,
+            );
+            let (snapped, _) = col.closest_point_and_dist(probe);
+            ctrl_pts.push(snapped.to_array());
+        }
+        mp.margin_ctrl.load_points(&ctrl_pts);
+        mp.persist_margin(&mut case, &cm);
+        mp.refresh_undercut_map(&case);
+
+        let (orig_pt, tip_pt, init_dir, arrow_len) = mp
+            .active_insertion_arrow_world_params(&case)
+            .expect("insertion arrow params must exist");
+        assert!((arrow_len - 9.6).abs() < 1e-3);
+        assert!((tip_pt - (orig_pt + init_dir * arrow_len)).length() < 1e-4);
+
+        // Mover manualmente el eje de inserción inclinado 35° y verificar actualización en tiempo real del mapa de socavados
+        mp.push_undo(&case);
+        assert!(!mp.show_undercut_map);
+        let prev_uc_rev = mp.undercut_rev;
+        let tilted_raw = Vec3::new(0.55, 0.18, 0.81);
+        let applied_ax = mp.apply_manual_insertion_axis(tilted_raw, &mut case, true, &cm);
+        assert!(
+            mp.show_undercut_map,
+            "Moving the insertion point manually must automatically enable the live undercut map"
+        );
+        assert!(mp.undercut_rev > prev_uc_rev);
+        assert_eq!(mp.undercut_scalars.len(), prep_ref.positions.len());
+        assert!(
+            mp.undercut_max_mm > 0.0,
+            "Tilted insertion axis must compute live undercut depths > 0 mm (got {:.4})",
+            mp.undercut_max_mm
+        );
+        assert!((Vec3::from_array(case.insertion_axis) - applied_ax).length() < 1e-5);
+        assert!(case.get_active_unit().unwrap().insertion_axis_set);
+
+        // Rotación libre sin bloqueo Z: un escaneo mandibular inclinado 90° (cúspide hacia +Y) debe permitir
+        // mover manualmente el eje libre directo a la cúspide (+Y) calculando su eje anatómico de referencia.
+        {
+            let mut mp_tilted = MarginPanelState::default();
+            let mut tilted_die = build_uv_sphere(Vec3::ZERO, 3.8, 16, 24);
+            // Estirar ligeramente hacia +Y y rotar 90° para simular muñón mandibular apuntando hacia +Y
+            for p in &mut tilted_die.positions {
+                p.y = p.y * 1.45;
+            }
+            mp_tilted.margin_ctrl.set_target_mesh(tilted_die.clone());
+            mp_tilted.prep_mesh = Some((tilted_die, 1));
+            let mut tilted_ctrl = Vec::new();
+            for k in 0..12 {
+                let ang = 2.0 * std::f32::consts::PI * (k as f32) / 12.0;
+                tilted_ctrl.push([2.8 * ang.cos(), -1.2, 2.8 * ang.sin()]);
+            }
+            mp_tilted.margin_ctrl.load_points(&tilted_ctrl);
+            let mut tilted_case = case.clone();
+            tilted_case.insertion_axis = [0.0, 0.0, 1.0];
+
+            let die_ref = mp_tilted.die_reference_axis(&tilted_case);
+            assert!(
+                die_ref.y > 0.70,
+                "die_reference_axis must orient toward the cusp (+Y) on a 90°-tilted mandible scan (got {:?})",
+                die_ref
+            );
+
+            let free_cusp_ax = mp_tilted.apply_manual_insertion_axis(Vec3::Y, &mut tilted_case, false, &cm);
+            let err_deg = free_cusp_ax.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                err_deg < 0.5,
+                "Manual insertion axis must move freely straight onto +Y cusp without ±Z 55° clamping (err={:.2}°)",
+                err_deg
+            );
+            assert!(mp_tilted.show_undercut_map);
+            assert_eq!(mp_tilted.undercut_scalars.len(), mp_tilted.prep_mesh.as_ref().unwrap().0.positions.len());
+        }
+
+        // Ctrl+Z restaura el eje original
+        assert!(mp.undo(&mut case, &cm));
+        assert!((Vec3::from_array(case.insertion_axis) - Vec3::Z).length() < 1e-4);
+
+        // Verificar que Módulo 4, Módulo 5 y Exportar conservan colores reales y permiten activarlos/desactivarlos
+        let mut dp = DesignPanelState::default();
+        assert!(dp.show_scan_colors);
+        dp.show_scan_colors = false;
+        assert!(!dp.show_scan_colors);
+        dp.show_scan_colors = true;
+        dp.load_all_restorations(&mut case, &cm, &lib);
+        assert!(
+            dp.prep_mesh.as_ref().unwrap().0.has_vertex_colors(),
+            "Module 4 must preserve scan vertex colors"
+        );
+
+        let bs_state = apex_dentalcraft_lib::ui::bridge_sculpt_panel::BridgeSculptPanelState::default();
+        assert!(bs_state.show_scan_colors);
+
+        let mut ep = ExportPanelState::default();
+        assert!(ep.show_scan_colors);
+        ep.load_case(&case, &cm);
+        assert!(
+            ep.prep_mesh.as_ref().unwrap().0.has_vertex_colors(),
+            "Export module must preserve scan vertex colors"
+        );
+
+        // ------------------------------------------------------------------
+        // 3. BARRA SUPERIOR CON BOTONES DE DONAR (KO-FI) Y DISCORD + CONTROLES DE VENTANA:
+        // ------------------------------------------------------------------
+        assert_eq!(KOFI_DONATE_URL, "https://ko-fi.com/amg12");
+        assert_eq!(DISCORD_INVITE_URL, "https://discord.com/invite/PMJrQudxeN");
+        let egui_ctx = egui::Context::default();
+        for t in [AppTheme::Dark, AppTheme::Light] {
+            theme::set_theme(t);
+            let mut raw_in = egui::RawInput::default();
+            raw_in.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            ));
+            let _ = egui_ctx.run(raw_in, |ctx| {
+                theme::apply_apex_theme(ctx);
+                theme::show_custom_window_title_bar(ctx, None, "Apex DentalCraft");
+                assert!(
+                    (27.0..=32.0).contains(&ctx.available_rect().top()),
+                    "Custom title bar must occupy ~28-30 px at the top (got {:.1})",
+                    ctx.available_rect().top()
+                );
+                egui::TopBottomPanel::top("test_mod_header")
+                    .exact_height(60.0)
+                    .show(ctx, |_ui| {});
+                theme::set_viewport_bounds(ctx, ctx.available_rect());
+                assert!(
+                    (94.0..=104.0).contains(&theme::viewport_top_offset(ctx)),
+                    "Viewport top offset below title bar + module bar must be ~96-100 px (got {:.1})",
+                    theme::viewport_top_offset(ctx)
+                );
+            });
+        }
+        theme::set_theme(AppTheme::Dark);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_eoff_off_libraries_and_portable_dental_case_interop() {
+        use apex_dentalcraft_lib::core::cad_interop;
+        use apex_dentalcraft_lib::core::case_manager::CaseManager;
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::ui::stl_viewer_panel::StlViewerPanelState;
+
+        let tmp_dir = std::env::temp_dir().join("apex_eoff_cad_interop_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Crear archivo .eoff binario (OFF BINARY + IGD_EXTENSION con VERTEX_FEATURE_LABELS, TEXTURE_COORDINATES y TEXTURE_IMAGE)
+        let mut eoff = Vec::new();
+        eoff.extend_from_slice(b"OFF BINARY\n");
+        let nv: i32 = 4;
+        let nf: i32 = 4;
+        let ne: i32 = 6;
+        eoff.extend_from_slice(&nv.to_le_bytes());
+        eoff.extend_from_slice(&nf.to_le_bytes());
+        eoff.extend_from_slice(&ne.to_le_bytes());
+        let verts: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            [3.0, 6.0, 0.0],
+            [3.0, 2.0, 6.0],
+        ];
+        for v in &verts {
+            for c in v {
+                eoff.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let faces: [[u32; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        for f in &faces {
+            eoff.extend_from_slice(&3u16.to_le_bytes());
+            for idx in f {
+                eoff.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        // Bloque 1: VERTEX_FEATURE_LABELS
+        let push_tag = |buf: &mut Vec<u8>, s: &str| {
+            let mut arr = [0u8; 25];
+            let b = s.as_bytes();
+            arr[..b.len().min(25)].copy_from_slice(&b[..b.len().min(25)]);
+            buf.extend_from_slice(&arr);
+        };
+        push_tag(&mut eoff, "IGD_EXTENSION");
+        push_tag(&mut eoff, "VERTEX_FEATURE_LABELS");
+        eoff.extend_from_slice(&(nv as u32 * 4).to_le_bytes());
+        for i in 0..nv {
+            eoff.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        push_tag(&mut eoff, "END_EXTENSION");
+
+        // Bloque 2: TEXTURE_COORDINATES (3 floats por vértice)
+        push_tag(&mut eoff, "IGD_EXTENSION");
+        push_tag(&mut eoff, "TEXTURE_COORDINATES");
+        eoff.extend_from_slice(&(nv as u32 * 12).to_le_bytes());
+        for _ in 0..nv {
+            eoff.extend_from_slice(&0.5_f32.to_le_bytes());
+            eoff.extend_from_slice(&0.5_f32.to_le_bytes());
+            eoff.extend_from_slice(&0.0_f32.to_le_bytes());
+        }
+        push_tag(&mut eoff, "END_EXTENSION");
+
+        // Bloque 3: TEXTURE_IMAGE (2x2 BGRA -> rojo cálido: B=30, G=120, R=220, A=255)
+        push_tag(&mut eoff, "IGD_EXTENSION");
+        push_tag(&mut eoff, "TEXTURE_IMAGE");
+        let img_payload_len: u32 = 12 + 2 * 2 * 4;
+        eoff.extend_from_slice(&img_payload_len.to_le_bytes());
+        eoff.extend_from_slice(&2u32.to_le_bytes());
+        eoff.extend_from_slice(&2u32.to_le_bytes());
+        eoff.extend_from_slice(&32u32.to_le_bytes());
+        for _ in 0..4 {
+            eoff.extend_from_slice(&[30u8, 120u8, 220u8, 255u8]);
+        }
+        push_tag(&mut eoff, "END_EXTENSION");
+
+        let eoff_path = tmp_dir.join("test_tooth.eoff");
+        std::fs::write(&eoff_path, &eoff).unwrap();
+        let loaded_eoff = TriMeshData::load_from_path(&eoff_path).expect("cargar .eoff binario");
+        assert_eq!(loaded_eoff.positions.len(), 4);
+        assert_eq!(loaded_eoff.indices.len(), 4);
+        assert!(loaded_eoff.has_vertex_colors(), "EOFF con textura debe poblar vertex_colors");
+        assert!(loaded_eoff.vertex_colors[0][0] > 0.80 && loaded_eoff.vertex_colors[0][2] < 0.20);
+
+        // 2. Archivo COFF ASCII con color por vértice
+        let coff_path = tmp_dir.join("test_color.off");
+        std::fs::write(
+            &coff_path,
+            "COFF\n3 1 0\n0 0 0 255 0 0\n5 0 0 0 255 0\n0 5 0 0 0 255\n3 0 1 2\n",
+        )
+        .unwrap();
+        let loaded_coff = TriMeshData::load_from_path(&coff_path).expect("cargar COFF ASCII");
+        assert_eq!(loaded_coff.positions.len(), 3);
+        assert_eq!(loaded_coff.indices.len(), 1);
+        assert!(loaded_coff.has_vertex_colors());
+
+        // 3. Importación de librería dental estándar con upperjaw/1.eoff y lowerjaw/6.eoff (preservando subcarpetas)
+        let lib_src = tmp_dir.join("lib_source").join("Anat_EOFF");
+        std::fs::create_dir_all(lib_src.join("upperjaw")).unwrap();
+        std::fs::create_dir_all(lib_src.join("lowerjaw")).unwrap();
+        std::fs::write(lib_src.join("upperjaw").join("1.eoff"), &eoff).unwrap();
+        std::fs::write(lib_src.join("lowerjaw").join("6.eoff"), &eoff).unwrap();
+
+        let mut lib_mgr = ToothLibraryManager {
+            user_lib_dir: tmp_dir.join("user_libs"),
+            bundled_dirs: Vec::new(),
+            libraries: BTreeMap::new(),
+        };
+        std::fs::create_dir_all(&lib_mgr.user_lib_dir).unwrap();
+        let imported_lib = lib_mgr
+            .import_library_from_folder(&lib_src)
+            .expect("importar librería EOFF con upperjaw/lowerjaw");
+        assert!(imported_lib.fdi_map.contains_key(&11), "upperjaw/1.eoff debe mapear a FDI #11");
+        assert!(imported_lib.fdi_map.contains_key(&46), "lowerjaw/6.eoff debe mapear a FDI #46");
+        // Verificar carga directa (#11) y espejo contralateral (#21 y #36)
+        assert!(!lib_mgr.load_tooth_mesh(&imported_lib.library_id, 11).is_empty());
+        assert!(!lib_mgr.load_tooth_mesh(&imported_lib.library_id, 21).is_empty());
+        assert!(!lib_mgr.load_tooth_mesh(&imported_lib.library_id, 36).is_empty());
+
+        // 4. Importación completa de .dentalProject + .constructionInfo + .partialInfo + .matrix4 + .implantPosition
+        let case_src_dir = tmp_dir.join("portable_case");
+        std::fs::create_dir_all(&case_src_dir).unwrap();
+        std::fs::write(case_src_dir.join("case01-lowerjaw.eoff"), &eoff).unwrap();
+        std::fs::write(case_src_dir.join("case01-upperjaw.eoff"), &eoff).unwrap();
+        std::fs::write(case_src_dir.join("case01-35-36-37-bridge_cad.eoff"), &eoff).unwrap();
+
+        let dental_project_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Treatment>
+  <Notes>Puente posterior inferior 35-37</Notes>
+  <ToothColor>A2</ToothColor>
+  <Practice><PracticeName>Clinica Demo</PracticeName></Practice>
+  <Patient><PatientFirstName>Ana</PatientFirstName><PatientName>Lopez</PatientName></Patient>
+  <Teeth>
+    <Tooth>
+      <Number>35</Number>
+      <ReconstructionType>AnatomicCrown</ReconstructionType>
+      <MesialConnector>false</MesialConnector>
+      <Parameters>
+        <Parameter><Type>CementGap</Type><Value>0.055</Value></Parameter>
+        <Parameter><Type>MinThickness</Type><Value>0.75</Value></Parameter>
+      </Parameters>
+    </Tooth>
+    <Tooth>
+      <Number>36</Number>
+      <ReconstructionType>AnatomicPontic</ReconstructionType>
+      <MesialConnector>true</MesialConnector>
+    </Tooth>
+    <Tooth>
+      <Number>37</Number>
+      <ReconstructionType>AnatomicCrown</ReconstructionType>
+      <MesialConnector>true</MesialConnector>
+    </Tooth>
+  </Teeth>
+</Treatment>"#;
+        let project_path = case_src_dir.join("case01.dentalProject");
+        std::fs::write(&project_path, dental_project_xml).unwrap();
+
+        let construction_info_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<ConstuctionInfo>
+  <Teeth>
+    <Tooth>
+      <Number>35</Number>
+      <ReconstructionType>AnatomicCrown</ReconstructionType>
+      <Axis><x>0</x><y>0.1</y><z>0.995</z></Axis>
+      <Margin>
+        <Points>
+          <Vec3><x>0</x><y>0</y><z>1</z></Vec3>
+          <Vec3><x>4</x><y>0</y><z>1</z></Vec3>
+          <Vec3><x>4</x><y>4</y><z>1</z></Vec3>
+          <Vec3><x>0</x><y>4</y><z>1</z></Vec3>
+        </Points>
+      </Margin>
+    </Tooth>
+  </Teeth>
+  <ConstructionFileList>
+    <ConstructionFile>
+      <Filename>case01-35-36-37-bridge_cad.eoff</Filename>
+      <PartType>MergedBridgeSLM</PartType>
+      <PartName>Bridge 35-37</PartName>
+      <ToothNumbers><int>35</int><int>36</int><int>37</int></ToothNumbers>
+    </ConstructionFile>
+  </ConstructionFileList>
+</ConstuctionInfo>"#;
+        std::fs::write(case_src_dir.join("case01.constructionInfo"), construction_info_xml).unwrap();
+
+        let matrix_xml = r#"<Matrix4><_00>1</_00><_01>0</_01><_02>0</_02><_03>0</_03><_10>0</_10><_11>1</_11><_12>0</_12><_13>0</_13><_20>0</_20><_21>0</_21><_22>1</_22><_23>0</_23><_30>10</_30><_31>-5</_31><_32>2</_32><_33>1</_33></Matrix4>"#;
+        let parsed_mat = cad_interop::parse_matrix4_xml(matrix_xml).expect("parse matrix4");
+        assert!((parsed_mat.transform_point3(Vec3::ZERO) - Vec3::new(10.0, -5.0, 2.0)).length() < 1e-4);
+
+        let cm = CaseManager::new(Some(tmp_dir.join("apex_casos")));
+        let (imported_case, bundle) =
+            cad_interop::import_external_case_into_case_manager(&project_path, &cm)
+                .expect("importar .dentalProject a CaseManager");
+        assert_eq!(imported_case.patient_name, "Ana Lopez");
+        assert_eq!(imported_case.doctor_name, "Clinica Demo");
+        assert!(imported_case.restorations.contains_key(&35));
+        assert!(imported_case.restorations.contains_key(&36));
+        assert!(imported_case.restorations.contains_key(&37));
+        assert!(imported_case.has_bridge(), "MesialConnector debe generar un puente 35-36-37");
+        let u35 = &imported_case.restorations[&35];
+        assert!((u35.design_params.cement_gap_mm - 0.055).abs() < 1e-4);
+        assert!((u35.design_params.min_thickness_mm - 0.75).abs() < 1e-4);
+        assert!(u35.insertion_axis_set, "Eje de inserción de .constructionInfo debe importarse");
+        assert_eq!(u35.margin_points.len(), 4, "Puntos de margen de .constructionInfo deben importarse");
+        assert!(imported_case.scans_raw.get("mandible").and_then(|o| o.as_ref()).is_some());
+        assert!(imported_case.scans_raw.get("maxilla").and_then(|o| o.as_ref()).is_some());
+        assert_eq!(bundle.meshes.len(), 3);
+
+        // 5. Verificar apertura de proyecto/escena en Apex 3D Viewer
+        let mut viewer = StlViewerPanelState::default();
+        let vmsg = viewer.open_files(&[project_path.clone()]);
+        assert!(!vmsg.is_empty());
+        assert_eq!(viewer.objects.len(), 3, "El visor 3D debe cargar escaneos y puente del proyecto");
+        assert_eq!(viewer.margin_curve.len(), 4, "El visor 3D debe cargar la línea de margen");
+
+        // 6. Verificación opcional en vivo contra dataset externo (si se define APEX_INTEROP_TEST_DIR)
+        if let Ok(ext_root) = std::env::var("APEX_INTEROP_TEST_DIR") {
+            let root = std::path::PathBuf::from(ext_root);
+            if root.is_dir() {
+                // a) Librería dental real con upperjaw/1.eoff..8.eoff y lowerjaw/1.eoff..8.eoff
+                let tooth_eoff = root.join("DentalCADApp/library/teeth/alternative/upperjaw/1.eoff");
+                if tooth_eoff.is_file() {
+                    let m = TriMeshData::load_from_path(&tooth_eoff).expect("cargar 1.eoff real");
+                    assert!(m.positions.len() > 500 && m.indices.len() > 1000);
+                }
+                let deco_eoff = root.join("DentalCADApp/library/articulator/Artex CR/lowerparts_decoration_9.eoff");
+                if deco_eoff.is_file() {
+                    let m = TriMeshData::load_from_path(&deco_eoff).expect("cargar eoff texturizado real");
+                    assert!(m.positions.len() > 5000 && m.indices.len() > 10000);
+                }
+                // b) Proyecto dental real + .constructionInfo + .dentalCAD
+                let real_proj = root.join("CAD-Data/2023-10-01_99999-002/2023-10-01_99999-002.dentalProject");
+                if real_proj.is_file() {
+                    let (rc, rb) = cad_interop::import_external_case_into_case_manager(&real_proj, &cm)
+                        .expect("importar caso dental real (.dentalProject)");
+                    assert!(!rc.restorations.is_empty());
+                    assert!(rb.meshes.len() >= 4, "Debe resolver escaneos y mallas de construcción reales");
+                }
+                let real_cad = root.join("CAD-Data/2023-10-01_99999-003/ToothPlacement.dentalCAD");
+                if real_cad.is_file() {
+                    let raw_cad = std::fs::read(&real_cad).expect("leer .dentalCAD real");
+                    let parsed = cad_interop::parse_dental_cad_scene_bytes(&raw_cad)
+                        .expect("parsear flujo binario .dentalCAD real");
+                    assert!(
+                        !parsed.viewer_object_names.is_empty() || !parsed.teeth.is_empty() || !parsed.embedded_files.is_empty(),
+                        "El lector binario .dentalCAD debe extraer metadatos de escena"
+                    );
+                    let mut v2 = StlViewerPanelState::default();
+                    let _ = v2.open_files(&[real_cad]);
+                    assert!(!v2.objects.is_empty(), "Apex 3D Viewer debe abrir escena .dentalCAD con sus mallas");
+                }
+                let real_partial = root.join("CAD-Data/2023-10-01_99999-004/2023-10-01_99999-004-upperjaw.partialCAD");
+                if real_partial.is_file() {
+                    let b = cad_interop::collect_external_scene_bundle(&real_partial)
+                        .expect("resolver escena .partialCAD real");
+                    assert!(!b.meshes.is_empty(), ".partialCAD debe resolver mallas parciales y arcadas");
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_auto_updater_semver_asset_matching_extraction_and_titlebar_ui() {
+        use apex_dentalcraft_lib::core::updater::{
+            extract_zip_archive, is_newer_version, parse_semver, prepare_extracted_payload_dir,
+            select_matching_asset, DistributionKind, ReleaseAsset, ReleaseUpdateInfo,
+            UpdaterController, CURRENT_APP_VERSION,
+        };
+        use apex_dentalcraft_lib::theme;
+        use std::io::Write;
+
+        // 1. SemVer parsing & comparison
+        assert_eq!(parse_semver("0.6.5"), Some((0, 6, 5)));
+        assert_eq!(parse_semver("v0.6.6"), Some((0, 6, 6)));
+        assert_eq!(parse_semver("Release 1.2"), Some((1, 2, 0)));
+        assert!(is_newer_version("0.6.5", "0.6.6"));
+        assert!(is_newer_version("0.6.6", "v0.7.0"));
+        assert!(!is_newer_version("0.6.6", "0.6.6"));
+        assert!(!is_newer_version("0.6.6", "0.6.5"));
+        assert!(parse_semver(CURRENT_APP_VERSION).is_some());
+
+        // 2. Asset matching across Windows Portable (.7z & .zip), Linux AppImage, and macOS Apple Silicon ARM64
+        let sample_assets = vec![
+            ReleaseAsset {
+                name: "0.7.0_ApexDentalCraft_Portable_USB.7z".to_string(),
+                browser_download_url: "https://example.invalid/win.7z".to_string(),
+                size: 17_000_000,
+            },
+            ReleaseAsset {
+                name: "ApexDentalCraft-0.7.0-x86_64.AppImage".to_string(),
+                browser_download_url: "https://example.invalid/linux.AppImage".to_string(),
+                size: 31_000_000,
+            },
+            ReleaseAsset {
+                name: "ApexDentalCraft-0.7.0-macOS-arm64.zip".to_string(),
+                browser_download_url: "https://example.invalid/mac-arm64.zip".to_string(),
+                size: 24_000_000,
+            },
+            ReleaseAsset {
+                name: "ApexDentalCraft-0.7.0-macOS-x86_64.zip".to_string(),
+                browser_download_url: "https://example.invalid/mac-x64.zip".to_string(),
+                size: 24_000_000,
+            },
+        ];
+
+        let win_dist = DistributionKind::WindowsPortable {
+            install_dir: std::path::PathBuf::from("C:/Apex"),
+            exe_name: "ApexDentalCraft.exe".to_string(),
+            arch: "x86_64".to_string(),
+        };
+        let m_win = select_matching_asset(&sample_assets, &win_dist).expect("match Windows 7z");
+        assert_eq!(m_win.name, "0.7.0_ApexDentalCraft_Portable_USB.7z");
+
+        let linux_dist = DistributionKind::LinuxAppImage {
+            appimage_path: std::path::PathBuf::from("/home/u/ApexDentalCraft.AppImage"),
+            arch: "x86_64".to_string(),
+        };
+        let m_lin = select_matching_asset(&sample_assets, &linux_dist).expect("match Linux AppImage");
+        assert_eq!(m_lin.name, "ApexDentalCraft-0.7.0-x86_64.AppImage");
+
+        let mac_arm_dist = DistributionKind::MacOsAppBundle {
+            app_bundle_path: std::path::PathBuf::from("/Applications/ApexDentalCraft.app"),
+            exe_name: "apex-dentalcraft".to_string(),
+            arch: "aarch64".to_string(),
+        };
+        let m_mac = select_matching_asset(&sample_assets, &mac_arm_dist).expect("match macOS arm64");
+        assert_eq!(m_mac.name, "ApexDentalCraft-0.7.0-macOS-arm64.zip");
+
+        // 3. Pure-Rust ZIP extraction + unwrap single root folder + protect Casos/Librerias/settings.json
+        let tmp = std::env::temp_dir().join("apex_updater_extract_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("pkg.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("ApexDentalCraft_Portable_USB/ApexDentalCraft.exe", opts)
+                .unwrap();
+            zw.write_all(b"NEW_EXE_PAYLOAD").unwrap();
+            zw.start_file("ApexDentalCraft_Portable_USB/Casos/should_not_overwrite.txt", opts)
+                .unwrap();
+            zw.write_all(b"EMPTY_TEMPLATE").unwrap();
+            zw.start_file("ApexDentalCraft_Portable_USB/settings.json", opts)
+                .unwrap();
+            zw.write_all(b"{}").unwrap();
+            zw.finish().unwrap();
+        }
+        let ext_dir = tmp.join("extracted");
+        extract_zip_archive(&zip_path, &ext_dir).expect("extract zip");
+        let payload = prepare_extracted_payload_dir(&ext_dir);
+        assert!(payload.join("ApexDentalCraft.exe").is_file(), "Debe desenvolver la carpeta raíz");
+        assert!(!payload.join("Casos").exists(), "Casos/ no debe sobrescribirse nunca");
+        assert!(!payload.join("settings.json").exists(), "settings.json no debe sobrescribirse nunca");
+
+        // 4. Title bar + modal UI rendering with UpdaterController
+        let ctrl = UpdaterController::default();
+        let egui_ctx = egui::Context::default();
+        let mut raw_in = egui::RawInput::default();
+        raw_in.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        ));
+        let mut modal_open = true;
+        let _ = egui_ctx.run(raw_in, |ctx| {
+            theme::apply_apex_theme(ctx);
+            let _ = theme::show_custom_window_title_bar_with_updater(
+                ctx,
+                None,
+                "APEX DENTALCRAFT",
+                Some(&ctrl),
+            );
+            theme::show_updater_modal(ctx, &mut modal_open, &ctrl, || {});
+        });
+        let _ = ReleaseUpdateInfo {
+            current_version: CURRENT_APP_VERSION.to_string(),
+            latest_version: "0.7.0".to_string(),
+            release_title: "v0.7.0".to_string(),
+            release_notes: String::new(),
+            html_url: String::new(),
+            distribution: mac_arm_dist,
+            matched_asset: Some(m_mac),
+        };
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

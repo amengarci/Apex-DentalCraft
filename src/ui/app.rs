@@ -3,15 +3,16 @@
 //! Integra los 5 módulos CAD dentales nativos en Rust, cabecera con identidad Apex DentalCraft,
 //! barra de etapas, atajo global `Ctrl + Z`, barra de estado y contexto OpenGL 3.3 `glow`.
 
+use crate::core::cad_interop;
 use crate::core::case_manager::{CaseManager, DentalCase};
 use crate::core::i18n::{self, tr, AppLanguage};
 use crate::core::library_manager::ToothLibraryManager;
 use crate::core::scene_file;
 use crate::core::settings::AppSettings;
+use crate::core::updater::{UpdaterController, UpdaterPhase};
 use crate::render::gl_renderer::GlViewportRenderer;
 use crate::theme::{
-    self, draw_apex_tooth_emblem, AMETHYST, AMETHYST_BRIGHT, BG_CARD, BG_DEEP, BG_WIDGET,
-    BORDER_PLUM, CREAM, CREAM_MUTED, CYAN, EMERALD,
+    self, draw_apex_tooth_emblem, AppTheme, AMETHYST, CREAM,
 };
 use crate::ui::bridge_sculpt_panel::{BridgeSculptAction, BridgeSculptPanelState};
 use crate::ui::case_panel::{CasePanelAction, CasePanelState};
@@ -41,6 +42,8 @@ pub struct ApexDentalCraftApp {
     pub library_manager: ToothLibraryManager,
     pub settings: AppSettings,
     pub show_settings_window: bool,
+    pub updater: UpdaterController,
+    pub show_updater_modal: bool,
     pub renderer: Arc<Mutex<GlViewportRenderer>>,
     pub app_icon_tex: Option<egui::TextureHandle>,
 
@@ -59,11 +62,18 @@ pub struct ApexDentalCraftApp {
 
 impl ApexDentalCraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let case_manager = CaseManager::new(None);
+        let settings = AppSettings::load_from_root(&case_manager.root_dir);
+        i18n::set_language(settings.language);
+        theme::set_theme(settings.theme);
+        theme::set_show_viewport_grid(settings.show_viewport_grid);
+        theme::set_viewport_grid_opacity(settings.viewport_grid_opacity);
         theme::apply_apex_theme(&cc.egui_ctx);
+
         let gl = cc
             .gl
             .as_ref()
-            .expect("Apex DentalCraft requiere el backend OpenGL Glow de eframe");
+            .expect("Apex DentalCraft requires eframe Glow OpenGL backend");
         let renderer = Arc::new(Mutex::new(GlViewportRenderer::new(gl)));
         let app_icon_tex = eframe::icon_data::from_png_bytes(include_bytes!(
             "../../assets/apex_dentalcraft.png"
@@ -81,9 +91,6 @@ impl ApexDentalCraftApp {
             )
         });
 
-        let case_manager = CaseManager::new(None);
-        let settings = AppSettings::load_from_root(&case_manager.root_dir);
-        i18n::set_language(settings.language);
         let library_manager = ToothLibraryManager::new();
         let case_panel = CasePanelState::new(&case_manager);
         let active_case = case_panel.current_case.clone();
@@ -103,11 +110,16 @@ impl ApexDentalCraftApp {
             library_manager.list_libraries().len()
         );
 
+        let updater = UpdaterController::default();
+        updater.check_in_background(true);
+
         let mut app = Self {
             case_manager,
             library_manager,
             settings,
             show_settings_window: false,
+            updater,
+            show_updater_modal: false,
             renderer,
             app_icon_tex,
             step: WorkflowStep::Cases,
@@ -125,7 +137,7 @@ impl ApexDentalCraftApp {
 
         app.status_message = status_message;
 
-        // Si se lanzó ApexDentalCraft.exe pasando una escena .apexscene o mallas .stl/.obj/.ply
+        // Si se lanzó ApexDentalCraft.exe pasando una escena, proyecto dental o mallas 3D
         // por línea de comandos ("Abrir con Apex DentalCraft"), abrirlas directamente!
         let cli_args: Vec<PathBuf> = std::env::args_os()
             .skip(1)
@@ -134,16 +146,15 @@ impl ApexDentalCraftApp {
             .collect();
         if let Some(scene_arg) = cli_args.iter().find(|p| scene_file::is_apex_scene_path(p)) {
             app.open_apex_scene_path(scene_arg);
+        } else if let Some(ext_arg) = cli_args
+            .iter()
+            .find(|p| cad_interop::is_portable_dental_case_path(p))
+        {
+            app.open_portable_dental_case_path(ext_arg);
         } else {
             let cli_meshes: Vec<PathBuf> = cli_args
                 .into_iter()
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|s| s.to_str())
-                            .map(|e| matches!(e.to_lowercase().as_str(), "stl" | "obj" | "ply"))
-                            .unwrap_or(false)
-                })
+                .filter(|p| cad_interop::is_supported_mesh_path(p))
                 .collect();
             if !cli_meshes.is_empty() {
                 app.status_message = app.stl_viewer_panel.open_files(&cli_meshes);
@@ -151,6 +162,75 @@ impl ApexDentalCraftApp {
             }
         }
         app
+    }
+
+    fn find_dropped_portable_case(paths: &[PathBuf]) -> Option<PathBuf> {
+        for p in paths {
+            if cad_interop::is_portable_dental_case_path(p) {
+                return Some(p.clone());
+            }
+            if p.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(p) {
+                    let mut cands: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|cp| cad_interop::is_portable_dental_case_path(cp))
+                        .collect();
+                    cands.sort();
+                    if let Some(pref) = cands.iter().find(|cp| {
+                        cp.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dentalproject"))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(pref.clone());
+                    }
+                    if let Some(first) = cands.into_iter().next() {
+                        return Some(first);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn open_portable_dental_case_path(&mut self, entry_path: &Path) {
+        match cad_interop::import_external_case_into_case_manager(entry_path, &self.case_manager) {
+            Ok((loaded, bundle)) => {
+                let patient = loaded.patient_name.clone();
+                let n_meshes = bundle.meshes.len();
+                self.case_panel.refresh_cases(&self.case_manager);
+                self.case_panel.set_active_case(loaded.clone());
+                self.active_case = Some(loaded);
+                self.design_panel.loaded_case_id = None;
+                self.bridge_sculpt_panel.loaded_case_id = None;
+                if n_meshes > 0 {
+                    let _ = self.stl_viewer_panel.open_external_scene(entry_path);
+                    self.step = WorkflowStep::StlViewer;
+                } else {
+                    self.step = WorkflowStep::Cases;
+                }
+                self.status_message = format!(
+                    "✔ {}: '{}' ({} {} | {})",
+                    tr("Caso/Escena CAD importado", "CAD Case/Scene imported", "Caso/Cena CAD importado"),
+                    patient,
+                    n_meshes,
+                    tr("mallas", "meshes", "malhas"),
+                    tr(
+                        "editable en Módulos 1–6 y Visor 3D",
+                        "editable in Modules 1–6 & 3D Viewer",
+                        "editável nos Módulos 1–6 e Visor 3D",
+                    )
+                );
+            }
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {}",
+                    tr("Error importando proyecto/escena CAD", "Error importing CAD project/scene", "Erro ao importar projeto/cena CAD"),
+                    e
+                );
+            }
+        }
     }
 
     fn find_dropped_apex_scene(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -207,7 +287,13 @@ impl ApexDentalCraftApp {
 
     pub fn apply_settings_everywhere(&mut self) {
         self.settings.clamp_all();
+        crate::render::gl_renderer::set_hardware_accel_enabled(
+            self.settings.hardware_acceleration_enabled,
+        );
         i18n::set_language(self.settings.language);
+        theme::set_theme(self.settings.theme);
+        theme::set_show_viewport_grid(self.settings.show_viewport_grid);
+        theme::set_viewport_grid_opacity(self.settings.viewport_grid_opacity);
         self.viewer_panel.camera.rotate_sensitivity = self.settings.camera_rotate_sensitivity;
         self.viewer_panel.camera.zoom_sensitivity = self.settings.camera_zoom_sensitivity;
         self.viewer_panel.camera.invert_zoom = self.settings.camera_invert_zoom;
@@ -217,7 +303,62 @@ impl ApexDentalCraftApp {
         self.margin_panel.apply_settings(&self.settings);
         self.design_panel.apply_settings(&self.settings);
         self.bridge_sculpt_panel.apply_settings(&self.settings);
+        self.export_panel.export_scene = self.settings.save_scene_enabled;
         self.stl_viewer_panel.apply_settings(&self.settings);
+    }
+
+    pub fn flush_active_step_to_disk(&mut self) {
+        if self.active_case.is_none() {
+            self.active_case = self.case_panel.current_case.clone();
+        }
+        let Some(case) = &mut self.active_case else {
+            return;
+        };
+        match self.step {
+            WorkflowStep::Margin => {
+                if self.margin_panel.margin_ctrl.control_points.len() >= 4 {
+                    self.margin_panel.persist_margin(case, &self.case_manager);
+                } else {
+                    case.sync_active_to_unit();
+                    let _ = self.case_manager.save_case(case);
+                }
+            }
+            WorkflowStep::Design => {
+                self.design_panel
+                    .save_all_restorations(case, &self.case_manager);
+            }
+            WorkflowStep::BridgeSculpt => {
+                self.bridge_sculpt_panel
+                    .save_all_bridges(case, &self.case_manager);
+            }
+            WorkflowStep::Cases
+            | WorkflowStep::Viewer
+            | WorkflowStep::Export
+            | WorkflowStep::StlViewer => {
+                case.sync_active_to_unit();
+                let _ = self.case_manager.save_case(case);
+            }
+        }
+    }
+
+    pub fn save_active_scene_to_dir(
+        &mut self,
+        custom_dir: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        self.flush_active_step_to_disk();
+        let Some(case) = &mut self.active_case else {
+            return Err(tr(
+                "No hay ningún caso dental activo para guardar como escena.",
+                "No active dental case to save as a scene.",
+                "Nenhum caso odontológico ativo para salvar como cena.",
+            )
+            .to_string());
+        };
+        let out_dir = custom_dir
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| scene_file::default_case_export_dir(case));
+        self.export_panel
+            .save_scene_snapshot_to_dir(case, &self.case_manager, &out_dir)
     }
 
     fn show_settings_modal(&mut self, ctx: &egui::Context) {
@@ -228,6 +369,9 @@ impl ApexDentalCraftApp {
         let mut changed = false;
         let mut apply_bevel_to_active = false;
         let mut reload_libs = false;
+        let mut save_scene_default = false;
+        let mut save_scene_custom = false;
+        let mut open_scene_dialog = false;
 
         Window::new(tr("⚙ Configuración — Apex DentalCraft", "⚙ Settings — Apex DentalCraft", "⚙ Configurações — Apex DentalCraft"))
             .id(egui::Id::new("apex_settings_window"))
@@ -238,7 +382,72 @@ impl ApexDentalCraftApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    ui.label(RichText::new(tr("0. Idioma de la Interfaz / Language", "0. Interface Language", "0. Idioma da Interface")).strong().color(CYAN));
+                    let has_active_case = self.active_case.is_some() || self.case_panel.current_case.is_some();
+                    Frame::NONE
+                        .fill(theme::bg_deep())
+                        .stroke(Stroke::new(1.2_f32, theme::accent_purple_bright()))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    "💾 Escena del Caso (.apexscene)",
+                                    "💾 Case Scene (.apexscene)",
+                                    "💾 Cena do Caso (.apexscene)",
+                                ))
+                                .strong()
+                                .color(theme::accent_purple_bright()),
+                            );
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.save_scene_enabled,
+                                    tr(
+                                        "Guardar archivo de escena (.apexscene) por defecto al exportar",
+                                        "Save scene file (.apexscene) by default on export",
+                                        "Salvar arquivo de cena (.apexscene) por padrão ao exportar",
+                                    ),
+                                )
+                                .changed();
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(has_active_case, |ui| {
+                                    if theme::accent_button(
+                                        ui,
+                                        tr(
+                                            "💾 Guardar Escena (.apexscene)",
+                                            "💾 Save Scene (.apexscene)",
+                                            "💾 Salvar Cena (.apexscene)",
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        save_scene_default = true;
+                                    }
+                                    if ui
+                                        .button(tr(
+                                            "📁 Guardar Escena Como...",
+                                            "📁 Save Scene As...",
+                                            "📁 Salvar Cena Como...",
+                                        ))
+                                        .clicked()
+                                    {
+                                        save_scene_custom = true;
+                                    }
+                                });
+                                if ui
+                                    .button(tr(
+                                        "📂 Abrir Escena (.apexscene)...",
+                                        "📂 Open Scene (.apexscene)...",
+                                        "📂 Abrir Cena (.apexscene)...",
+                                    ))
+                                    .clicked()
+                                {
+                                    open_scene_dialog = true;
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tr("0. Idioma y Apariencia", "0. Language & Appearance", "0. Idioma e Aparência")).strong().color(theme::accent_cyan()));
                     ui.horizontal(|ui| {
                         for lang in AppLanguage::ALL {
                             let lbl = format!("{}  {}", lang.code(), lang.label());
@@ -249,9 +458,52 @@ impl ApexDentalCraftApp {
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tr("Tema:", "Theme:", "Tema:")).size(11.0).color(theme::text_muted()));
+                        for th in AppTheme::ALL {
+                            if ui.selectable_label(self.settings.theme == th, th.label()).clicked() {
+                                self.settings.theme = th;
+                                theme::set_theme(th);
+                                theme::apply_apex_theme(ctx);
+                                changed = true;
+                            }
+                        }
+                    });
+                    if ui
+                        .checkbox(
+                            &mut self.settings.show_viewport_grid,
+                            tr(
+                                "Mostrar cuadrícula de fondo en el visor 3D",
+                                "Show background grid in 3D viewport",
+                                "Mostrar grade de fundo no visualizador 3D",
+                            ),
+                        )
+                        .changed()
+                    {
+                        theme::set_show_viewport_grid(self.settings.show_viewport_grid);
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 110.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.viewport_grid_opacity, 0.05..=0.35)
+                                    .custom_formatter(|v, _| format!("{:.2}", v))
+                                    .text(tr(
+                                        "Opacidad de Cuadrícula",
+                                        "Grid Opacity",
+                                        "Opacidade da Grade",
+                                    )),
+                            )
+                            .changed()
+                        {
+                            theme::set_viewport_grid_opacity(self.settings.viewport_grid_opacity);
+                            changed = true;
+                        }
+                    });
                     ui.separator();
 
-                    ui.label(RichText::new(tr("1. Línea de Margen (Etapa 3 y 4)", "1. Finish Line / Margin (Stage 3 & 4)", "1. Linha de Término / Margem (Etapa 3 e 4)")).strong().color(EMERALD));
+                    ui.label(RichText::new(tr("1. Línea de Margen (Etapa 3 y 4)", "1. Finish Line / Margin (Stage 3 & 4)", "1. Linha de Término / Margem (Etapa 3 e 4)")).strong().color(theme::accent_emerald()));
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.margin_line_radius_mm, 0.015..=0.120)
@@ -278,7 +530,7 @@ impl ApexDentalCraftApp {
                         .changed();
 
                     ui.separator();
-                    ui.label(RichText::new(tr("2. Cementado y Bisel Marginal por Defecto", "2. Default Cement Space & Margin Bevel", "2. Espaço de Cimento e Bisel Marginal Padrão")).strong().color(CYAN));
+                    ui.label(RichText::new(tr("2. Cementado y Bisel Marginal por Defecto", "2. Default Cement Space & Margin Bevel", "2. Espaço de Cimento e Bisel Marginal Padrão")).strong().color(theme::accent_cyan()));
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.default_margin_bevel_mm, 0.00..=0.25)
@@ -304,7 +556,7 @@ impl ApexDentalCraftApp {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new(tr("3. Transparencias Iniciales al Entrar a Etapa 4", "3. Initial Opacity When Entering Stage 4", "3. Transparências Iniciais ao Entrar na Etapa 4")).strong().color(AMETHYST_BRIGHT));
+                    ui.label(RichText::new(tr("3. Transparencias Iniciales al Entrar a Etapa 4", "3. Initial Opacity When Entering Stage 4", "3. Transparências Iniciais ao Entrar na Etapa 4")).strong().color(theme::accent_purple_bright()));
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.stage4_restoration_opacity, 0.10..=1.00)
@@ -344,7 +596,7 @@ impl ApexDentalCraftApp {
                         .changed();
 
                     ui.separator();
-                    ui.label(RichText::new(tr("4. Cámara 3D Libre 360° y Visor STL", "4. 360° 3D Camera & STL Viewer", "4. Câmera 3D Livre 360° e Visor STL")).strong().color(CREAM));
+                    ui.label(RichText::new(tr("4. Cámara 3D Libre 360° y Visor STL", "4. 360° 3D Camera & STL Viewer", "4. Câmera 3D Livre 360° e Visor STL")).strong().color(theme::text_primary()));
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.camera_rotate_sensitivity, 0.40..=2.20)
@@ -368,7 +620,49 @@ impl ApexDentalCraftApp {
                         .changed();
 
                     ui.separator();
-                    ui.label(RichText::new(tr("5. Almacenamiento y Portabilidad", "5. Storage & Portability", "5. Armazenamento e Portabilidade")).strong().color(CREAM));
+                    ui.label(
+                        RichText::new(tr(
+                            "5. Aceleración por Hardware y Rendimiento",
+                            "5. Hardware Acceleration & Performance",
+                            "5. Aceleração por Hardware e Desempenho",
+                        ))
+                        .strong()
+                        .color(theme::accent_cyan()),
+                    );
+                    if ui
+                        .checkbox(
+                            &mut self.settings.hardware_acceleration_enabled,
+                            tr(
+                                "⚡ Activar aceleración por hardware y cómputo paralelo (Zócalo, Hollow, Mapas de Proximidad, Espesores y Socavados)",
+                                "⚡ Enable hardware acceleration & multi-core compute (Solid/Hollow Base, Proximity, Thickness & Undercuts)",
+                                "⚡ Ativar aceleração por hardware e cálculo paralelo (Zócalo, Hollow, Proximidade, Espessura e Retenções)",
+                            ),
+                        )
+                        .on_hover_text(tr(
+                            "Acelera operaciones pesadas usando la GPU OpenGL y todos los núcleos del procesador. Si el equipo no cuenta con GPU dedicada o desactivas esta casilla, el programa usa automáticamente un modo compatible seguro sin perder ninguna función.",
+                            "Accelerates heavy operations using OpenGL GPU shaders and all CPU cores. Falls back safely on any hardware.",
+                            "Acelera operações pesadas com GPU OpenGL e múltiplos núcleos, com modo seguro automático caso não haja hardware dedicado.",
+                        ))
+                        .changed()
+                    {
+                        crate::render::gl_renderer::set_hardware_accel_enabled(
+                            self.settings.hardware_acceleration_enabled,
+                        );
+                        changed = true;
+                    }
+                    let hw_info = crate::render::gl_renderer::hardware_accel_info();
+                    ui.label(
+                        RichText::new(hw_info.detailed_summary())
+                            .size(10.0)
+                            .color(if self.settings.hardware_acceleration_enabled {
+                                theme::accent_emerald()
+                            } else {
+                                theme::text_muted()
+                            }),
+                    );
+
+                    ui.separator();
+                    ui.label(RichText::new(tr("6. Almacenamiento y Portabilidad", "6. Storage & Portability", "6. Armazenamento e Portabilidade")).strong().color(theme::text_primary()));
                     ui.label(
                         RichText::new(format!(
                             "{}: {}  |  {}: {}",
@@ -378,7 +672,7 @@ impl ApexDentalCraftApp {
                             self.case_manager.root_dir.display()
                         ))
                         .size(10.0)
-                        .color(CREAM_MUTED),
+                        .color(theme::text_muted()),
                     );
                     ui.horizontal(|ui| {
                         if ui.button(tr("↻ Recargar Librerías Dentales", "↻ Reload Tooth Libraries", "↻ Recarregar Bibliotecas Dentárias")).clicked() {
@@ -387,6 +681,10 @@ impl ApexDentalCraftApp {
                         if ui.button(tr("Restaurar Valores por Defecto", "Restore Defaults", "Restaurar Padrões")).clicked() {
                             self.settings = AppSettings::default();
                             i18n::set_language(self.settings.language);
+                            theme::set_theme(self.settings.theme);
+                            theme::set_show_viewport_grid(self.settings.show_viewport_grid);
+                            theme::set_viewport_grid_opacity(self.settings.viewport_grid_opacity);
+                            theme::apply_apex_theme(ctx);
                             changed = true;
                         }
                     });
@@ -416,6 +714,94 @@ impl ApexDentalCraftApp {
             });
 
         self.show_settings_window = open;
+        if save_scene_default {
+            match self.save_active_scene_to_dir(None) {
+                Ok(p) => {
+                    self.status_message = format!(
+                        "✔ {}: {}",
+                        tr("Escena guardada", "Scene saved", "Cena salva"),
+                        p.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_message = format!(
+                        "{}: {}",
+                        tr("Error guardando escena", "Error saving scene", "Erro ao salvar cena"),
+                        e
+                    );
+                }
+            }
+        }
+        if save_scene_custom {
+            let mut dlg = rfd::FileDialog::new().set_title(tr(
+                "Seleccionar carpeta para guardar Escena (.apexscene)",
+                "Select folder to save Scene (.apexscene)",
+                "Selecionar pasta para salvar Cena (.apexscene)",
+            ));
+            let casos_root = scene_file::default_casos_dir();
+            if casos_root.exists() {
+                dlg = dlg.set_directory(&casos_root);
+            }
+            if let Some(folder) = dlg.pick_folder() {
+                let case_sub = self
+                    .active_case
+                    .as_ref()
+                    .or(self.case_panel.current_case.as_ref())
+                    .map(|c| folder.join(&c.case_id));
+                match self.save_active_scene_to_dir(case_sub.as_deref()) {
+                    Ok(p) => {
+                        self.status_message = format!(
+                            "✔ {}: {}",
+                            tr("Escena guardada", "Scene saved", "Cena salva"),
+                            p.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_message = format!(
+                            "{}: {}",
+                            tr("Error guardando escena", "Error saving scene", "Erro ao salvar cena"),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        if open_scene_dialog {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title(tr(
+                    "Abrir Escena o Proyecto Dental (.apexscene / .dentalProject / .dentalCAD)",
+                    "Open Dental Scene or Project (.apexscene / .dentalProject / .dentalCAD)",
+                    "Abrir Cena ou Projeto Dental (.apexscene / .dentalProject / .dentalCAD)",
+                ))
+                .add_filter(
+                    tr("Escenas y Proyectos Dentales", "Dental Scenes & Projects", "Cenas e Projetos Dentais"),
+                    &[
+                        scene_file::APEX_SCENE_EXTENSION,
+                        "dentalproject",
+                        "constructioninfo",
+                        "dentalcad",
+                        "partialcad",
+                        "partialinfo",
+                        "scaninfo",
+                    ],
+                )
+                .add_filter(
+                    tr("Escena Apex DentalCraft", "Apex DentalCraft Scene", "Cena Apex DentalCraft"),
+                    &[scene_file::APEX_SCENE_EXTENSION],
+                );
+            let casos_root = scene_file::default_casos_dir();
+            if casos_root.exists() {
+                dlg = dlg.set_directory(&casos_root);
+            }
+            if let Some(file) = dlg.pick_file() {
+                self.show_settings_window = false;
+                if cad_interop::is_portable_dental_case_path(&file) {
+                    self.open_portable_dental_case_path(&file);
+                } else {
+                    self.open_apex_scene_path(&file);
+                }
+            }
+        }
         if reload_libs {
             let n = self.library_manager.refresh_libraries().len();
             self.status_message = format!("{} {}", tr("Librerías recargadas:", "Libraries reloaded:", "Bibliotecas recarregadas:"), n);
@@ -450,13 +836,30 @@ impl ApexDentalCraftApp {
         }
     }
 
-    pub fn switch_step(&mut self, target: WorkflowStep) {
+    pub fn switch_step(&mut self, mut target: WorkflowStep) {
+        let waxup_only = self
+            .active_case
+            .as_ref()
+            .or(self.case_panel.current_case.as_ref())
+            .map(|c| c.is_diagnostic_waxup_only())
+            .unwrap_or(false);
+        if target == WorkflowStep::Margin && waxup_only {
+            target = if self.step == WorkflowStep::Design {
+                WorkflowStep::Viewer
+            } else {
+                WorkflowStep::Design
+            };
+        }
         if target == self.step {
             return;
         }
 
         // Antes de salir de Etapa 4 (Diseño), persistir cualquier ajuste en disco
         // para que Puente Final / Etapa 5 vea siempre todas las coronas, pónticos y conectores al día.
+        if self.step == WorkflowStep::Viewer {
+            self.design_panel.loaded_case_id = None;
+            self.bridge_sculpt_panel.loaded_case_id = None;
+        }
         if self.step == WorkflowStep::Design {
             if let Some(case) = &mut self.active_case {
                 self.design_panel.save_all_restorations(case, &self.case_manager);
@@ -470,8 +873,11 @@ impl ApexDentalCraftApp {
 
         if self.step == WorkflowStep::Margin && target == WorkflowStep::Design {
             if let Some(c) = &mut self.active_case {
-                let is_pontic = c.get_active_unit().map(|u| u.is_pontic()).unwrap_or(false);
-                if !is_pontic {
+                let requires_margin = c
+                    .get_active_unit()
+                    .map(|u| u.requires_margin())
+                    .unwrap_or(true);
+                if requires_margin {
                     self.margin_panel.refresh_audit(c, false);
                     if self.margin_panel.margin_ctrl.control_points.len() >= 4
                         && self.margin_panel.margin_audit.blocks_design
@@ -479,8 +885,14 @@ impl ApexDentalCraftApp {
                         self.status_message = self.margin_panel.margin_audit.message.clone();
                         return;
                     }
+                    let axis_locked = c
+                        .get_active_unit()
+                        .map(|u| u.insertion_axis_set)
+                        .unwrap_or(false)
+                        || c.bridge_group_for_tooth(c.tooth_number).is_some();
                     if self.margin_panel.margin_ctrl.control_points.len() >= 4
                         && self.margin_panel.margin_audit.has_undercut_warning
+                        && !axis_locked
                     {
                         let _ = self
                             .margin_panel
@@ -642,7 +1054,7 @@ impl ApexDentalCraftApp {
 
 impl eframe::App for ApexDentalCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Arrastrar y soltar archivos .apexscene / .stl / .obj / .ply directamente en cualquier parte de Apex DentalCraft
+        // Arrastrar y soltar archivos de escena, proyectos dentales o mallas 3D (.apexscene/.dentalProject/.dentalCAD/.stl/.obj/.ply/.eoff/.off)
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -650,16 +1062,17 @@ impl eframe::App for ApexDentalCraftApp {
                 .filter_map(|f| f.path.clone())
                 .filter(|p| {
                     p.is_dir()
-                        || p.extension()
-                            .and_then(|s| s.to_str())
-                            .map(|e| matches!(e.to_lowercase().as_str(), "stl" | "obj" | "ply" | "apexscene"))
-                            .unwrap_or(false)
+                        || scene_file::is_apex_scene_path(p)
+                        || cad_interop::is_portable_dental_case_path(p)
+                        || cad_interop::is_supported_mesh_path(p)
                 })
                 .collect()
         });
         if !dropped_paths.is_empty() {
             if let Some(scene_p) = Self::find_dropped_apex_scene(&dropped_paths) {
                 self.open_apex_scene_path(&scene_p);
+            } else if let Some(ext_p) = Self::find_dropped_portable_case(&dropped_paths) {
+                self.open_portable_dental_case_path(&ext_p);
             } else {
                 self.status_message = self.stl_viewer_panel.open_files(&dropped_paths);
                 self.step = WorkflowStep::StlViewer;
@@ -673,14 +1086,48 @@ impl eframe::App for ApexDentalCraftApp {
         }
 
         // ==================================================================
+        // BARRA DE TÍTULO DE VENTANA: Actualizaciones + Discord + Donar (Ko-fi) + Minimizar / Expandir / Cerrar
+        // ==================================================================
+        if theme::show_custom_window_title_bar_with_updater(
+            ctx,
+            self.app_icon_tex.as_ref(),
+            "APEX DENTALCRAFT",
+            Some(&self.updater),
+        ) {
+            self.show_updater_modal = true;
+            if matches!(
+                self.updater.snapshot().phase,
+                UpdaterPhase::Idle | UpdaterPhase::UpToDate { .. } | UpdaterPhase::Error { .. }
+            ) {
+                self.updater.check_in_background(false);
+            }
+        }
+        let mut upd_open = self.show_updater_modal;
+        let upd_ctrl = self.updater.clone();
+        theme::show_updater_modal(ctx, &mut upd_open, &upd_ctrl, || {
+            self.flush_active_step_to_disk();
+            let _ = self.settings.save_to_root(&self.case_manager.root_dir);
+            if self.active_case.is_some() {
+                let _ = self.save_active_scene_to_dir(None);
+            }
+            self.status_message = tr(
+                "✔ Trabajo guardado. Descargando actualización...",
+                "✔ Work saved. Downloading update...",
+                "✔ Trabalho salvo. Baixando atualização...",
+            )
+            .to_string();
+        });
+        self.show_updater_modal = upd_open;
+
+        // ==================================================================
         // CABECERA SUPERIOR: Identidad Apex DentalCraft + Stepper 1..5 + Visor STL + Config + Ctrl+Z
         // ==================================================================
         egui::TopBottomPanel::top("apex_top_bar")
             .exact_height(60.0)
             .frame(
                 Frame::NONE
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x57, 0x1B, 0x6E)))
+                    .fill(theme::bg_card())
+                    .stroke(Stroke::new(1.0_f32, theme::topbar_border()))
                     .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
@@ -697,7 +1144,7 @@ impl eframe::App for ApexDentalCraftApp {
                         draw_apex_tooth_emblem(ui.painter(), emblem_rect);
                     }
 
-                    ui.label(RichText::new("APEX DENTALCRAFT").strong().size(15.0).color(CREAM));
+                    ui.label(RichText::new("APEX DENTALCRAFT").strong().size(15.0).color(theme::text_primary()));
 
                     ui.add_space(8.0);
 
@@ -705,6 +1152,11 @@ impl eframe::App for ApexDentalCraftApp {
                         .active_case
                         .as_ref()
                         .map(|c| c.has_bridge())
+                        .unwrap_or(false);
+                    let waxup_only = self
+                        .active_case
+                        .as_ref()
+                        .map(|c| c.is_diagnostic_waxup_only())
                         .unwrap_or(false);
                     let mut steps = vec![
                         (WorkflowStep::Cases, tr("1. Casos", "1. Cases", "1. Casos")),
@@ -720,25 +1172,43 @@ impl eframe::App for ApexDentalCraftApp {
                     }
                     steps.push((WorkflowStep::StlViewer, tr("🔍 Visor STL", "🔍 3D Viewer", "🔍 Visor STL")));
                     let mut wanted_step = None;
+                    let light = theme::is_light();
                     for (st, title) in steps {
                         let active = self.step == st;
                         let is_stl_v = st == WorkflowStep::StlViewer;
+                        let skipped_margin = st == WorkflowStep::Margin && waxup_only;
                         let (fill, txt_col, stroke) = if active {
-                            (CREAM, Color32::from_rgb(0x26, 0x04, 0x33), Stroke::new(1.2_f32, Color32::WHITE))
+                            if light {
+                                (theme::accent_purple(), Color32::from_rgb(0xFB, 0xF7, 0xEE), Stroke::new(1.2_f32, Color32::from_rgb(0x4C, 0x1D, 0x95)))
+                            } else {
+                                (CREAM, Color32::from_rgb(0x26, 0x04, 0x33), Stroke::new(1.2_f32, Color32::WHITE))
+                            }
                         } else if is_stl_v {
-                            (Color32::from_rgb(0x13, 0x31, 0x3D), CYAN, Stroke::new(1.0_f32, CYAN))
-                        } else {
-                            (BG_WIDGET, CREAM_MUTED, Stroke::new(1.0_f32, BORDER_PLUM))
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(title).strong().size(11.2).color(txt_col))
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(6)),
+                            if light {
+                                (Color32::from_rgb(0xE0, 0xF2, 0xFE), theme::accent_cyan(), Stroke::new(1.0_f32, theme::accent_cyan()))
+                            } else {
+                                (Color32::from_rgb(0x13, 0x31, 0x3D), theme::accent_cyan(), Stroke::new(1.0_f32, theme::accent_cyan()))
+                            }
+                        } else if skipped_margin {
+                            (
+                                theme::bg_deep(),
+                                theme::text_muted().gamma_multiply(0.55),
+                                Stroke::new(1.0_f32, theme::border_plum().gamma_multiply(0.5)),
                             )
-                            .clicked()
-                        {
+                        } else {
+                            (theme::bg_widget(), theme::text_muted(), Stroke::new(1.0_f32, theme::border_plum()))
+                        };
+                        let btn = egui::Button::new(RichText::new(title).strong().size(11.2).color(txt_col))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6));
+                        if skipped_margin {
+                            ui.add_enabled(false, btn).on_disabled_hover_text(tr(
+                                "Omitido en Encerado de Diagnóstico: continúa directo de 2. Modelo 3D a 4. Diseño.",
+                                "Skipped in Diagnostic Wax-Up: proceed directly from 2. 3D Model to 4. Design.",
+                                "Omitido no Enceramento Diagnóstico: siga direto de 2. Modelo 3D para 4. Desenho.",
+                            ));
+                        } else if ui.add(btn).clicked() {
                             wanted_step = Some(st);
                         }
                     }
@@ -747,17 +1217,17 @@ impl eframe::App for ApexDentalCraftApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Botón ⚙ Configuración
-                        let cfg_fill = if self.show_settings_window {
-                            AMETHYST
+                        // Settings button
+                        let (cfg_fill, cfg_txt) = if self.show_settings_window {
+                            (AMETHYST, Color32::WHITE)
                         } else {
-                            Color32::from_rgb(0x2B, 0x07, 0x38)
+                            (theme::bg_card(), theme::text_primary())
                         };
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(tr("⚙ Config.", "⚙ Settings", "⚙ Config.")).strong().size(11.0).color(CREAM))
+                                egui::Button::new(RichText::new(tr("⚙ Config.", "⚙ Settings", "⚙ Config.")).strong().size(11.0).color(cfg_txt))
                                     .fill(cfg_fill)
-                                    .stroke(Stroke::new(1.0_f32, AMETHYST_BRIGHT))
+                                    .stroke(Stroke::new(1.0_f32, theme::accent_purple_bright()))
                                     .corner_radius(CornerRadius::same(6)),
                             )
                             .on_hover_text(tr("Abrir configuración global de Apex DentalCraft", "Open Apex DentalCraft global settings", "Abrir configurações globais do Apex DentalCraft"))
@@ -769,9 +1239,9 @@ impl eframe::App for ApexDentalCraftApp {
                         ui.add_space(4.0);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("↶ Ctrl+Z").strong().size(11.0).color(CREAM))
-                                    .fill(Color32::from_rgb(0x2B, 0x07, 0x38))
-                                    .stroke(Stroke::new(1.0_f32, AMETHYST))
+                                egui::Button::new(RichText::new("↶ Ctrl+Z").strong().size(11.0).color(theme::text_primary()))
+                                    .fill(theme::bg_card())
+                                    .stroke(Stroke::new(1.0_f32, theme::accent_purple()))
                                     .corner_radius(CornerRadius::same(6)),
                             )
                             .on_hover_text(tr("Deshacer última acción (Ctrl + Z)", "Undo last action (Ctrl + Z)", "Desfazer última ação (Ctrl + Z)"))
@@ -782,13 +1252,14 @@ impl eframe::App for ApexDentalCraftApp {
 
                         if self.case_manager.is_portable {
                             ui.add_space(4.0);
+                            let em = theme::accent_emerald();
                             Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 28))
-                                .stroke(Stroke::new(1.0_f32, EMERALD))
+                                .fill(Color32::from_rgba_unmultiplied(em.r(), em.g(), em.b(), 28))
+                                .stroke(Stroke::new(1.0_f32, em))
                                 .corner_radius(CornerRadius::same(5))
                                 .inner_margin(Margin::symmetric(5, 2))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("USB").strong().size(9.5).color(EMERALD));
+                                    ui.label(RichText::new("USB").strong().size(9.5).color(em));
                                 });
                         }
 
@@ -798,9 +1269,9 @@ impl eframe::App for ApexDentalCraftApp {
                         } else if self.case_manager.is_portable {
                             "● Portable USB".to_string()
                         } else {
-                            "● Offline Nativo".to_string()
+                            "● Offline Native".to_string()
                         };
-                        ui.label(RichText::new(badge).strong().size(10.5).color(EMERALD));
+                        ui.label(RichText::new(badge).strong().size(10.5).color(theme::accent_emerald()));
                     });
                 });
             });
@@ -815,19 +1286,20 @@ impl eframe::App for ApexDentalCraftApp {
             .exact_height(24.0)
             .frame(
                 Frame::NONE
-                    .fill(BG_DEEP)
-                    .stroke(Stroke::new(1.0_f32, BORDER_PLUM))
+                    .fill(theme::bg_deep())
+                    .stroke(Stroke::new(1.0_f32, theme::border_plum()))
                     .inner_margin(Margin::symmetric(12, 3)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(&self.status_message).size(10.5).color(CREAM_MUTED));
+                    ui.label(RichText::new(&self.status_message).size(10.5).color(theme::text_muted()));
                 });
             });
 
         // ==================================================================
         // CONTENIDO PRINCIPAL DEL MÓDULO ACTIVO
         // ==================================================================
+        theme::set_viewport_bounds(ctx, ctx.available_rect());
         match self.step {
             WorkflowStep::Cases => {
                 match self
@@ -837,19 +1309,31 @@ impl eframe::App for ApexDentalCraftApp {
                     CasePanelAction::None => {}
                     CasePanelAction::CaseUpdated(c) => {
                         self.active_case = Some(c);
+                        self.design_panel.loaded_case_id = None;
+                        self.bridge_sculpt_panel.loaded_case_id = None;
                     }
                     CasePanelAction::OpenInViewer(c) => {
                         self.active_case = Some(c);
                         self.switch_step(WorkflowStep::Viewer);
                     }
+                    CasePanelAction::OpenInDesign(c) => {
+                        self.active_case = Some(c);
+                        self.switch_step(WorkflowStep::Design);
+                    }
                     CasePanelAction::OpenApexScene(c, scene_path) => {
                         let patient = c.patient_name.clone();
                         self.active_case = Some(c);
-                        let _ = self.stl_viewer_panel.open_apex_scene(&scene_path);
+                        self.design_panel.loaded_case_id = None;
+                        self.bridge_sculpt_panel.loaded_case_id = None;
+                        if cad_interop::is_portable_dental_case_path(&scene_path) {
+                            let _ = self.stl_viewer_panel.open_external_scene(&scene_path);
+                        } else {
+                            let _ = self.stl_viewer_panel.open_apex_scene(&scene_path);
+                        }
                         self.step = WorkflowStep::StlViewer;
                         self.status_message = format!(
                             "✔ {}: '{}' ({})",
-                            tr("Escena reabierta", "Scene reopened", "Cena reaberta"),
+                            tr("Escena abierta", "Scene opened", "Cena aberta"),
                             patient,
                             tr(
                                 "editable en Módulos 1–6 y Visor 3D",
@@ -872,6 +1356,7 @@ impl eframe::App for ApexDentalCraftApp {
                     match act {
                         ViewerAction::None => {}
                         ViewerAction::ProceedToMargin => self.switch_step(WorkflowStep::Margin),
+                        ViewerAction::ProceedToDesign => self.switch_step(WorkflowStep::Design),
                         ViewerAction::StatusMessage(m) => self.status_message = m,
                     }
                 }

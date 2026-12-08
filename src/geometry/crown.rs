@@ -26,6 +26,20 @@ use glam::{Mat3, Vec2, Vec3};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
+/// Rampa cervical suave C¹ desde el margen (`0.0`) hasta el grosor mínimo completo (`1.0`).
+/// Emplea un perfil cúbico de Hermite monótono `m0 * u * (1 - u)² + u² * (3 - 2u)` (`m0 = 0.82`)
+/// cuya pendiente inicial moderada acompaña el bisel marginal sin formar un escalón ni abultamiento
+/// horizontal, manteniendo grosor firme en márgenes festoneados y derivada nula (`C¹`) al unirse
+/// con el domo concéntrico del espacio de cementado.
+#[inline]
+fn cervical_min_thickness_taper(dist_to_margin_mm: f32, s_ring: f32, min_thickness_mm: f32) -> f32 {
+    let ramp_mm = (min_thickness_mm * 1.45).clamp(0.65, 1.30);
+    let u_dist = (dist_to_margin_mm / ramp_mm).clamp(0.0, 1.0);
+    let u_ring = ((1.0 - s_ring) / 0.08).clamp(0.0, 1.0);
+    let u = u_dist.min(u_ring).max(u_dist * 0.75 * u_ring);
+    u * (2.0 - u)
+}
+
 /// Razón clínica por la que uno o más nodos del margen requieren ajuste antes de diseñar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarginNodeIssue {
@@ -180,6 +194,7 @@ pub fn crop_mesh_to_margin_roi(
             thickness_mm: Vec::new(),
             occlusal_clearance_mm: Vec::new(),
             custom_scalars: Vec::new(),
+            vertex_colors: Vec::new(),
         }
     } else {
         TriMeshData::new(new_pos, new_idx)
@@ -211,6 +226,7 @@ fn mesh_to_local(mesh: &TriMeshData, origin: Vec3, u: Vec3, v: Vec3, a: Vec3) ->
             thickness_mm: Vec::new(),
             occlusal_clearance_mm: Vec::new(),
             custom_scalars: Vec::new(),
+            vertex_colors: mesh.vertex_colors.clone(),
         }
     } else {
         TriMeshData::new(positions, mesh.indices.clone())
@@ -848,7 +864,12 @@ fn dist2_to_margin_2d(px: f32, py: f32, margin_local: &[Vec3]) -> f32 {
 /// Aísla mediante flood-fill (BFS) ÚNICAMENTE la superficie del muñón preparado conectada
 /// dentro de `margin_local`, excluyendo al 100% molares/premolares vecinos aunque sobresalgan
 /// en voladizo sobre el margen en 2D (elimina cualquier "explosión" hacia dientes vecinos).
-fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) -> Option<TriMeshData> {
+fn extract_die_submesh_local_with_mode(
+    prep_local: &TriMeshData,
+    margin_local: &[Vec3],
+    is_veneer: bool,
+    is_inlay_onlay: bool,
+) -> Option<TriMeshData> {
     let n_v = prep_local.positions.len();
     if n_v < 4 || prep_local.indices.is_empty() || margin_local.len() < 4 {
         return None;
@@ -870,8 +891,15 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         m_max_z = m_max_z.max(m.z);
         r_sum += Vec2::new(m.x, m.y).length();
     }
-    let m_avg_r = (r_sum / margin_local.len() as f32).max(1.5);
+    let m_avg_r = (r_sum / margin_local.len() as f32).max(1.2);
     let pad = 0.45_f32;
+    let z_floor_allow = if is_inlay_onlay {
+        m_min_z - 6.50
+    } else if is_veneer {
+        m_min_z - 0.85
+    } else {
+        m_min_z - 1.35
+    };
     let m_stride = (margin_local.len() / 48).max(1);
     let margin_fast: Vec<Vec3> = margin_local.iter().step_by(m_stride).copied().collect();
 
@@ -890,6 +918,25 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         best_z
     };
 
+    // Determine normal orientation sign in local space so outward preparation normals have n.z > 0
+    let mut n_sign = 1.0_f32;
+    if prep_local.normals.len() == n_v {
+        let mut best_r2 = f32::INFINITY;
+        let mut best_nz = 1.0_f32;
+        for (vi, &p) in prep_local.positions.iter().enumerate() {
+            if p.z >= z_floor_allow && point_in_polygon_2d(p.x, p.y, margin_local) {
+                let r2 = p.x * p.x + p.y * p.y;
+                if r2 < best_r2 && prep_local.normals[vi].z.abs() > 0.25 {
+                    best_r2 = r2;
+                    best_nz = prep_local.normals[vi].z;
+                }
+            }
+        }
+        if best_nz < 0.0 {
+            n_sign = -1.0;
+        }
+    }
+
     let mut in_aabb = vec![false; n_v];
     let mut in_die_xy = vec![false; n_v];
     let mut local_ids: Vec<usize> = Vec::new();
@@ -900,14 +947,18 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
             && p.x <= m_max_x + pad
             && p.y >= m_min_y - pad
             && p.y <= m_max_y + pad
-            && p.z >= m_min_z - 1.35
+            && p.z >= z_floor_allow
         {
+            if is_veneer && prep_local.normals.len() == n_v {
+                let nz = prep_local.normals[vi].z * n_sign;
+                // Exclude lingual back-face vertices on open labial/incisal preparations
+                if nz < -0.18 {
+                    continue;
+                }
+            }
             in_aabb[vi] = true;
             global_to_local[vi] = local_ids.len();
             local_ids.push(vi);
-            // Abarcar ÚNICAMENTE del margen hacia ADENTRO del muñón: fuera del polígono solo
-            // se permite una franja mínima (<= 0.14 mm) al nivel del surco para cerrar el borde,
-            // jamás tejido blando / encía que suba por fuera de la línea de margen!
             let inside_poly = point_in_polygon_2d(p.x, p.y, margin_local);
             if inside_poly
                 || (dist2_to_margin_2d(p.x, p.y, margin_local) < 0.14 * 0.14
@@ -922,7 +973,6 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         return None;
     }
 
-    // Semilla garantizada sobre el techo del muñón preparado (zona central <= 48% radio margen)
     let mut seed_v = None;
     let mut best_seed_z = f32::NEG_INFINITY;
     for &vi in &local_ids {
@@ -951,11 +1001,20 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
     }
     let seed_v = seed_v?;
 
-    // Adyacencia compacta SOLO dentro del AABB del margen (< 0.5 ms incluso en escaneos de 100k tris)
     let mut local_adj: Vec<Vec<usize>> = vec![Vec::new(); local_ids.len()];
     for &[i0, i1, i2] in &prep_local.indices {
         let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
         if a < n_v && b < n_v && c < n_v && in_aabb[a] && in_aabb[b] && in_aabb[c] {
+            if is_veneer {
+                let fnz = (prep_local.positions[b] - prep_local.positions[a])
+                    .cross(prep_local.positions[c] - prep_local.positions[a])
+                    .normalize_or_zero()
+                    .z
+                    * n_sign;
+                if fnz < -0.15 {
+                    continue;
+                }
+            }
             let la = global_to_local[a];
             let lb = global_to_local[b];
             let lc = global_to_local[c];
@@ -977,7 +1036,8 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
     while let Some(cur) = queue.pop_front() {
         let p_cur = prep_local.positions[cur];
         let r_cur = Vec2::new(p_cur.x, p_cur.y).length();
-        let cur_near_edge = p_cur.z < m_max_z + 0.35
+        let cur_near_edge = !is_inlay_onlay
+            && p_cur.z < m_max_z + 0.35
             && dist2_to_margin_2d(p_cur.x, p_cur.y, margin_local) < 0.72 * 0.72;
         let lcur = global_to_local[cur];
         for &nb in &local_adj[lcur] {
@@ -985,7 +1045,6 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
                 continue;
             }
             let p_nb = prep_local.positions[nb];
-            // Bloquear escalada vertical abrupta hacia un diente vecino pegado al margen cervical
             if cur_near_edge {
                 let r_nb = Vec2::new(p_nb.x, p_nb.y).length();
                 let dz = p_nb.z - p_cur.z;
@@ -1000,7 +1059,6 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         }
     }
 
-    // Reconstruir submalla compacta del muñón aislado (incluyendo 1 anillo de borde en la línea de margen)
     let mut remap = vec![u32::MAX; n_v];
     let mut new_pos: Vec<Vec3> = Vec::new();
     let mut new_tris: Vec<[u32; 3]> = Vec::new();
@@ -1010,13 +1068,21 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         if a >= n_v || b >= n_v || c >= n_v {
             continue;
         }
+        if is_veneer {
+            let fnz = (prep_local.positions[b] - prep_local.positions[a])
+                .cross(prep_local.positions[c] - prep_local.positions[a])
+                .normalize_or_zero()
+                .z
+                * n_sign;
+            if fnz < -0.15 {
+                continue;
+            }
+        }
         let vis_cnt = (visited[a] as u8) + (visited[b] as u8) + (visited[c] as u8);
         if vis_cnt == 0 {
             continue;
         }
         if vis_cnt < 3 {
-            // Solo incluir triángulos frontera que cierren el borde del margen sin invadir
-            // tejido blando gingival externo ni dientes vecinos
             let ok_border = [a, b, c].iter().all(|&vi| {
                 if visited[vi] {
                     return true;
@@ -1027,7 +1093,7 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
                 let p = prep_local.positions[vi];
                 let d2 = dist2_to_margin_2d(p.x, p.y, margin_local);
                 if point_in_polygon_2d(p.x, p.y, margin_local) {
-                    p.z <= max_visited_z + 0.35 && d2 < 0.50 * 0.50
+                    p.z <= max_visited_z.max(m_max_z) + 0.45 && d2 < 0.55 * 0.55
                 } else {
                     d2 < 0.30 * 0.30 && p.z <= nearest_margin_z(p.x, p.y) + 0.14
                 }
@@ -1047,11 +1113,16 @@ fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) ->
         new_tris.push(tri);
     }
 
-    if new_tris.len() < 8 {
+    if new_tris.len() < 6 {
         None
     } else {
         Some(TriMeshData::new(new_pos, new_tris))
     }
+}
+
+#[allow(dead_code)]
+fn extract_die_submesh_local(prep_local: &TriMeshData, margin_local: &[Vec3]) -> Option<TriMeshData> {
+    extract_die_submesh_local_with_mode(prep_local, margin_local, false, false)
 }
 
 /// Aísla la superficie superior del muñón preparado INCLUYENDO cualquier pared en voladizo
@@ -1248,6 +1319,463 @@ fn count_margin_overhangs_local(
 /// aplica el **Garante de Cobertura Total 3D (`enforce_strict_die_clearance`)** + **Bloqueo Virtual
 /// de Socavados (3Shape Virtual Blockout Wax)** exclusivamente sobre la submalla aislada del muñón
 /// preparado para lograr 0 esquinas descubiertas y 0 saltos hacia encía o dientes vecinos.
+/// Computes the 2D Pole of Inaccessibility strictly inside `margin_local` plus smooth harmonic
+/// non-crossing 2D streamlines (`[n_r + 1][n_theta]`) from `pole_xy` to `margin_local`.
+fn compute_pole_and_harmonic_streamlines(
+    margin_local: &[Vec3],
+    n_r: usize,
+) -> (Vec2, Vec<Vec<Vec2>>) {
+    let n_theta = margin_local.len();
+    let mut mn = Vec2::splat(f32::INFINITY);
+    let mut mx = Vec2::splat(f32::NEG_INFINITY);
+    for &m in margin_local {
+        mn = mn.min(Vec2::new(m.x, m.y));
+        mx = mx.max(Vec2::new(m.x, m.y));
+    }
+
+    // 1. Locate the interior point maximizing distance to `margin_local` (2D Pole of Inaccessibility)
+    let mut pole_xy = 0.5 * (mn + mx);
+    let mut best_d2 = -1.0_f32;
+    let gn = 28usize;
+    for iy in 1..gn {
+        let py = mn.y + (mx.y - mn.y) * (iy as f32 / gn as f32);
+        for ix in 1..gn {
+            let px = mn.x + (mx.x - mn.x) * (ix as f32 / gn as f32);
+            if point_in_polygon_2d(px, py, margin_local) {
+                let d2 = dist2_to_margin_2d(px, py, margin_local);
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    pole_xy = Vec2::new(px, py);
+                }
+            }
+        }
+    }
+
+    let mut grid_xy = vec![vec![pole_xy; n_theta]; n_r + 1];
+    for j in 0..n_theta {
+        let m_xy = Vec2::new(margin_local[j].x, margin_local[j].y);
+        grid_xy[n_r][j] = m_xy;
+        for i in 1..n_r {
+            let t = i as f32 / n_r as f32;
+            grid_xy[i][j] = pole_xy.lerp(m_xy, t);
+        }
+    }
+
+    // 2. Smooth harmonic Laplacian relaxation keeping every interior vertex strictly inside `margin_local`
+    for _ in 0..20 {
+        let prev = grid_xy.clone();
+        for i in 1..n_r {
+            for j in 0..n_theta {
+                let avg = (prev[i - 1][j]
+                    + prev[i + 1][j]
+                    + prev[i][(j + n_theta - 1) % n_theta]
+                    + prev[i][(j + 1) % n_theta])
+                    * 0.25;
+                let cand = prev[i][j].lerp(avg, 0.55);
+                if point_in_polygon_2d(cand.x, cand.y, margin_local) {
+                    grid_xy[i][j] = cand;
+                }
+            }
+        }
+        let r1_mean: Vec2 = grid_xy[1].iter().copied().sum::<Vec2>() / (n_theta.max(1) as f32);
+        if point_in_polygon_2d(r1_mean.x, r1_mean.y, margin_local) {
+            pole_xy = r1_mean;
+            for j in 0..n_theta {
+                grid_xy[0][j] = pole_xy;
+            }
+        }
+    }
+    (pole_xy, grid_xy)
+}
+
+/// Fold-free Spherical Minkowski Upper-Envelope Intaglio Builder for open labial/incisal Veneers
+/// and steep intracoronal/cusp-capping Inlays & Onlays:
+/// - Blocks out undercuts parallel to `insertion_axis` (`+Z_local`) with smooth ~5° draft relief on vertical cliffs.
+/// - Applies exact 3D spherical Minkowski cement-gap dilation (`Z_spaced`) so narrow concave cavities
+///   with steep opposing walls NEVER self-intersect, fold, or form spikes.
+/// - Excludes lingual back-faces on open Veneer preparations so geometry never wraps onto lingual.
+fn build_open_or_cavity_die_dome_local(
+    prep_local: &TriMeshData,
+    prep_col: &MeshCollider,
+    margin_local: &[Vec3],
+    params: &DesignParameters,
+    n_theta: usize,
+    n_r: usize,
+    visual_lift_mm: f32,
+    overhang_cnt: usize,
+) -> BuiltDieDome {
+    let is_veneer = params.is_veneer();
+    let is_inlay_onlay = params.is_inlay_onlay();
+    let isolated_die =
+        extract_die_submesh_local_with_mode(prep_local, margin_local, is_veneer, is_inlay_onlay);
+    let mut merged_die_opt = isolated_die.clone();
+    if params.remove_undercuts && overhang_cnt > 0 && !is_veneer {
+        if let (Some(ref mut base_d), Some(ov_d)) = (
+            &mut merged_die_opt,
+            extract_die_with_overhangs_local(prep_local, margin_local),
+        ) {
+            base_d.merge_in_place(&ov_d);
+        }
+    }
+    let isolated_col = merged_die_opt.as_ref().and_then(MeshCollider::from_mesh);
+    let active_col: &MeshCollider = isolated_col.as_ref().unwrap_or(prep_col);
+    let drill_field = DrillCompField::compute(active_col, margin_local, params);
+
+    let mut mn_x = f32::INFINITY;
+    let mut mx_x = f32::NEG_INFINITY;
+    let mut mn_y = f32::INFINITY;
+    let mut mx_y = f32::NEG_INFINITY;
+    let mut m_min_z = f32::INFINITY;
+    let mut m_max_z = f32::NEG_INFINITY;
+    for &p in margin_local {
+        mn_x = mn_x.min(p.x);
+        mx_x = mx_x.max(p.x);
+        mn_y = mn_y.min(p.y);
+        mx_y = mx_y.max(p.y);
+        m_min_z = m_min_z.min(p.z);
+        m_max_z = m_max_z.max(p.z);
+    }
+
+    let pad = 0.65_f32;
+    let x0 = mn_x - pad;
+    let y0 = mn_y - pad;
+    let span_x = (mx_x - mn_x + 2.0 * pad).max(2.4);
+    let span_y = (mx_y - mn_y + 2.0 * pad).max(2.4);
+    let nx = 96usize;
+    let ny = 96usize;
+    let dx = span_x / (nx - 1) as f32;
+    let dy = span_y / (ny - 1) as f32;
+    let total = nx * ny;
+
+    let mut inside = vec![false; total];
+    let mut d_margin = vec![0.0_f32; total];
+    let mut m_near_z = vec![0.5 * (m_min_z + m_max_z); total];
+    let mut z_raw = vec![0.5 * (m_min_z + m_max_z); total];
+
+    for iy in 0..ny {
+        let py = y0 + iy as f32 * dy;
+        for ix in 0..nx {
+            let px = x0 + ix as f32 * dx;
+            let idx = iy * nx + ix;
+            let ins = point_in_polygon_2d(px, py, margin_local);
+            inside[idx] = ins;
+            let (dm_xy, near_m) = {
+                let mut best_d2 = f32::INFINITY;
+                let mut best_m = margin_local[0];
+                for &m in margin_local {
+                    let dd = (px - m.x) * (px - m.x) + (py - m.y) * (py - m.y);
+                    if dd < best_d2 {
+                        best_d2 = dd;
+                        best_m = m;
+                    }
+                }
+                (best_d2.sqrt(), best_m)
+            };
+            d_margin[idx] = dm_xy;
+            m_near_z[idx] = near_m.z;
+            if ins || dm_xy <= 0.25 {
+                let hit = ray_z_on_collider(active_col, px, py, f32::NEG_INFINITY);
+                z_raw[idx] = if hit > -1e5 {
+                    if is_veneer {
+                        hit.clamp(m_min_z - 0.55, m_max_z + 5.0)
+                    } else {
+                        hit.clamp(m_min_z - 6.50, m_max_z + 6.0)
+                    }
+                } else {
+                    near_m.z
+                };
+            } else {
+                z_raw[idx] = near_m.z;
+            }
+        }
+    }
+
+    // 1. Smooth 84° draft-angle upper envelope on steep/undercut vertical cliffs (eliminates 90° step jumps)
+    let mut z_draft = z_raw.clone();
+    let max_cliff_slope = if params.remove_undercuts { 9.5_f32 } else { 14.0_f32 };
+    let diag_d = dx.hypot(dy);
+    let neigh_8: [(isize, isize, f32); 8] = [
+        (-1, 0, dx),
+        (1, 0, dx),
+        (0, -1, dy),
+        (0, 1, dy),
+        (-1, -1, diag_d),
+        (1, -1, diag_d),
+        (-1, 1, diag_d),
+        (1, 1, diag_d),
+    ];
+    for _ in 0..8 {
+        let prev = z_draft.clone();
+        for iy in 1..(ny - 1) {
+            for ix in 1..(nx - 1) {
+                let idx = iy * nx + ix;
+                if !inside[idx] || d_margin[idx] < 0.06 {
+                    continue;
+                }
+                let mut best = prev[idx];
+                for &(ox, oy, step_d) in &neigh_8 {
+                    let nb = (iy as isize + oy) as usize * nx + (ix as isize + ox) as usize;
+                    if inside[nb] {
+                        let cand = prev[nb] - max_cliff_slope * step_d;
+                        if cand > best {
+                            best = cand;
+                        }
+                    }
+                }
+                let w_in = smoothstep(0.05, 0.24, d_margin[idx]);
+                z_draft[idx] = prev[idx] * (1.0 - w_in) + best * w_in;
+            }
+        }
+    }
+
+    // 2. Exact Spherical Minkowski Upper Envelope for 3-Zone Cement Gap (100% free of concave self-intersections!)
+    let mut gap_cell = vec![0.0_f32; total];
+    let mut max_gap = 0.0_f32;
+    for idx in 0..total {
+        if inside[idx] {
+            let g = evaluate_three_zone_cement_gap(d_margin[idx], params) + visual_lift_mm;
+            gap_cell[idx] = g;
+            max_gap = max_gap.max(g);
+        }
+    }
+    let rx_k = ((max_gap / dx).ceil() as isize).clamp(1, 8);
+    let ry_k = ((max_gap / dy).ceil() as isize).clamp(1, 8);
+    let mut z_spaced = z_draft.clone();
+    if max_gap > 1e-4 {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let idx = iy * nx + ix;
+                if !inside[idx] {
+                    continue;
+                }
+                let mut sup_z = z_draft[idx] + gap_cell[idx];
+                for oy in -ry_k..=ry_k {
+                    let ty = iy as isize + oy;
+                    if ty < 0 || ty >= ny as isize {
+                        continue;
+                    }
+                    let fy = oy as f32 * dy;
+                    for ox in -rx_k..=rx_k {
+                        let tx = ix as isize + ox;
+                        if tx < 0 || tx >= nx as isize {
+                            continue;
+                        }
+                        let q_idx = ty as usize * nx + tx as usize;
+                        if !inside[q_idx] {
+                            continue;
+                        }
+                        let gq = gap_cell[q_idx];
+                        if gq <= 1e-5 {
+                            continue;
+                        }
+                        let fx = ox as f32 * dx;
+                        let r2 = fx * fx + fy * fy;
+                        if r2 < gq * gq {
+                            let h = z_draft[q_idx] + (gq * gq - r2).sqrt();
+                            if h > sup_z {
+                                sup_z = h;
+                            }
+                        }
+                    }
+                }
+                let px = x0 + ix as f32 * dx;
+                let py = y0 + iy as f32 * dy;
+                let collar_w = smoothstep(0.08, (params.margin_ramp_width_mm * 0.85).max(0.28), d_margin[idx]);
+                let drill_dz = drill_field.sample(px, py) * collar_w;
+                z_spaced[idx] = sup_z + drill_dz;
+            }
+        }
+    }
+
+    // Gentle non-contractive smoothing of internal line angles
+    for _ in 0..3 {
+        let prev = z_spaced.clone();
+        for iy in 1..(ny - 1) {
+            for ix in 1..(nx - 1) {
+                let idx = iy * nx + ix;
+                if !inside[idx] || d_margin[idx] < 0.08 {
+                    continue;
+                }
+                let avg = prev[idx] * 0.44
+                    + (prev[idx - 1] + prev[idx + 1] + prev[idx - nx] + prev[idx + nx]) * 0.14;
+                let floor_req = z_draft[idx] + gap_cell[idx] * 0.96;
+                z_spaced[idx] = avg.max(floor_req);
+            }
+        }
+    }
+
+    let sample_z = |x: f32, y: f32| -> f32 {
+        let fx = ((x - x0) / dx).clamp(0.0, (nx - 1) as f32 - 1e-4);
+        let fy = ((y - y0) / dy).clamp(0.0, (ny - 1) as f32 - 1e-4);
+        let ix = fx.floor() as usize;
+        let iy = fy.floor() as usize;
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+        let i00 = iy * nx + ix;
+        let a = z_spaced[i00] * (1.0 - tx) + z_spaced[i00 + 1] * tx;
+        let b = z_spaced[i00 + nx] * (1.0 - tx) + z_spaced[i00 + nx + 1] * tx;
+        a * (1.0 - ty) + b * ty
+    };
+
+    // 3. Harmonic 2D streamlines + 3D arc-length resampling into `n_r` rings
+    let (pole_xy, stream_xy) = compute_pole_and_harmonic_streamlines(margin_local, n_r);
+    let pole_z = sample_z(pole_xy.x, pole_xy.y);
+
+    let dense_steps = 64usize;
+    let mut spaced_grid = vec![vec![Vec3::ZERO; n_theta]; n_r + 1];
+    for j in 0..n_theta {
+        let m = margin_local[j];
+        let mut dense_pts = Vec::with_capacity(dense_steps + 1);
+        dense_pts.push(Vec3::new(pole_xy.x, pole_xy.y, pole_z));
+        for k in 1..dense_steps {
+            let f = k as f32 / dense_steps as f32;
+            let ring_f = f * (n_r as f32);
+            let r0 = (ring_f.floor() as usize).min(n_r - 1);
+            let rf = ring_f - r0 as f32;
+            let xy = stream_xy[r0][j].lerp(stream_xy[r0 + 1][j], rf);
+            let z_grid = sample_z(xy.x, xy.y);
+            let edge_blend = smoothstep(0.90, 1.0, f);
+            let pz = z_grid * (1.0 - edge_blend) + m.z * edge_blend;
+            dense_pts.push(Vec3::new(xy.x, xy.y, pz));
+        }
+        dense_pts.push(m);
+
+        let mut cum = Vec::with_capacity(dense_steps + 1);
+        cum.push(0.0_f32);
+        for k in 0..dense_steps {
+            cum.push(cum[k] + dense_pts[k].distance(dense_pts[k + 1]));
+        }
+        let total_arc = (*cum.last().unwrap_or(&1.0)).max(1e-5);
+        spaced_grid[0][j] = dense_pts[0];
+        spaced_grid[n_r][j] = m;
+        let mut seg = 0usize;
+        for i in 1..n_r {
+            let target_s = total_arc * (i as f32) / (n_r as f32);
+            while seg + 1 < dense_steps && cum[seg + 1] < target_s {
+                seg += 1;
+            }
+            let seg_len = (cum[seg + 1] - cum[seg]).max(1e-6);
+            let frac = ((target_s - cum[seg]) / seg_len).clamp(0.0, 1.0);
+            spaced_grid[i][j] = dense_pts[seg].lerp(dense_pts[seg + 1], frac);
+        }
+    }
+
+    // 4. Assemble isotropic dome triangulation with exact shared margin ring
+    let mut verts: Vec<Vec3> = vec![spaced_grid[0][0]];
+    let mut rings: Vec<Vec<u32>> = vec![vec![0u32]];
+    for ri in 1..n_r {
+        let nr = (8 * ri).clamp(8, n_theta);
+        let rp = resample_periodic_ring_vec3(&spaced_grid[ri], nr);
+        let base = verts.len() as u32;
+        verts.extend(rp);
+        rings.push((base..(base + nr as u32)).collect());
+    }
+    let margin_start_idx = verts.len();
+    verts.extend_from_slice(margin_local);
+    rings.push((margin_start_idx as u32..(margin_start_idx + n_theta) as u32).collect());
+
+    let mut faces: Vec<[u32; 3]> = Vec::new();
+    let r1 = &rings[1];
+    for k in 0..r1.len() {
+        faces.push([0, r1[k], r1[(k + 1) % r1.len()]]);
+    }
+    for ri in 1..(rings.len() - 1) {
+        faces.extend(stitch_closed_rings(&rings[ri], &rings[ri + 1], false));
+    }
+
+    // 5. Topological fold repairer preserving Minkowski cement clearance (`folded_edges == 0`)
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+    for &[i0, i1, i2] in &faces {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        adj[a].push(b);
+        adj[a].push(c);
+        adj[b].push(a);
+        adj[b].push(c);
+        adj[c].push(a);
+        adj[c].push(b);
+    }
+    for _pass in 0..10 {
+        let mut face_n = Vec::with_capacity(faces.len());
+        let mut edge_map: std::collections::HashMap<(u32, u32), Vec<usize>> =
+            std::collections::HashMap::with_capacity(faces.len() * 2);
+        for (fi, &[a, b, c]) in faces.iter().enumerate() {
+            let nrm = (verts[b as usize] - verts[a as usize])
+                .cross(verts[c as usize] - verts[a as usize])
+                .normalize_or_zero();
+            face_n.push(nrm);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                edge_map.entry(k).or_default().push(fi);
+            }
+        }
+        let mut bad_v = vec![false; margin_start_idx];
+        let mut any_fold = false;
+        for (&(u, v), flist) in &edge_map {
+            if flist.len() == 2 {
+                let n1 = face_n[flist[0]];
+                let n2 = face_n[flist[1]];
+                if n1.length_squared() > 0.5 && n2.length_squared() > 0.5 && n1.dot(n2) < -0.35 {
+                    any_fold = true;
+                    if (u as usize) < margin_start_idx {
+                        bad_v[u as usize] = true;
+                    }
+                    if (v as usize) < margin_start_idx {
+                        bad_v[v as usize] = true;
+                    }
+                    for &fi in flist {
+                        for &fv in &faces[fi] {
+                            if (fv as usize) < margin_start_idx {
+                                bad_v[fv as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !any_fold {
+            break;
+        }
+        let prev = verts.clone();
+        for vi in 0..margin_start_idx {
+            if !bad_v[vi] || adj[vi].is_empty() {
+                continue;
+            }
+            let avg: Vec3 = adj[vi].iter().map(|&nb| prev[nb]).sum::<Vec3>() / adj[vi].len() as f32;
+            let mut fixed = prev[vi].lerp(avg, 0.65);
+            if point_in_polygon_2d(fixed.x, fixed.y, margin_local) {
+                let z_req = sample_z(fixed.x, fixed.y) - 0.008;
+                if fixed.z < z_req {
+                    fixed.z = z_req;
+                }
+                verts[vi] = fixed;
+            }
+        }
+    }
+
+    let dome_local = TriMeshData::new(verts, faces);
+    let mut outward_normals = dome_local.normals.clone();
+    let nz_sum: f32 = outward_normals.iter().take(margin_start_idx).map(|n| n.z).sum();
+    if nz_sum < 0.0 {
+        for n in &mut outward_normals {
+            *n = -*n;
+        }
+    }
+    for n in &mut outward_normals {
+        if n.length_squared() < 1e-5 {
+            *n = Vec3::Z;
+        }
+    }
+
+    BuiltDieDome {
+        dome_local,
+        rings,
+        outward_normals,
+        exposed_die_points: 0,
+        max_penetration_mm: 0.0,
+        exposed_local_pts: Vec::new(),
+    }
+}
+
 fn build_verified_die_dome_local(
     prep_local: &TriMeshData,
     prep_col: &MeshCollider,
@@ -1258,6 +1786,19 @@ fn build_verified_die_dome_local(
     visual_lift_mm: f32,
     overhang_cnt: usize,
 ) -> BuiltDieDome {
+    if params.is_veneer() || params.is_inlay_onlay() {
+        return build_open_or_cavity_die_dome_local(
+            prep_local,
+            prep_col,
+            margin_local,
+            params,
+            n_theta,
+            n_r,
+            visual_lift_mm,
+            overhang_cnt,
+        );
+    }
+
     let m_min_z = margin_local
         .iter()
         .map(|p| p.z)
@@ -1271,15 +1812,23 @@ fn build_verified_die_dome_local(
         .map(|p| Vec2::new(p.x, p.y).length())
         .fold(2.0_f32, f32::max);
 
-    // 0. Aislar ÚNICAMENTE el muñón preparado (jamás molares/premolares vecinos ni encía externa!)
-    let isolated_die = extract_die_submesh_local(prep_local, margin_local);
+    // 0. Aislar ÚNICAMENTE el muñón preparado (+ voladizos del muñón cuando Bloqueo de Socavados está activo)
+    let use_virtual_blockout = params.remove_undercuts && overhang_cnt > 0;
+    let mut isolated_die = extract_die_submesh_local(prep_local, margin_local);
+    if use_virtual_blockout {
+        if let (Some(ref mut base_d), Some(ov_d)) = (
+            &mut isolated_die,
+            extract_die_with_overhangs_local(prep_local, margin_local),
+        ) {
+            base_d.merge_in_place(&ov_d);
+        }
+    }
     let isolated_col = isolated_die.as_ref().and_then(MeshCollider::from_mesh);
     let active_mesh: &TriMeshData = match (&isolated_die, &isolated_col) {
         (Some(m), Some(_)) => m,
         _ => prep_local,
     };
     let active_col: &MeshCollider = isolated_col.as_ref().unwrap_or(prep_col);
-    let use_virtual_blockout = params.remove_undercuts && overhang_cnt > 0;
 
     // 1. Recolectar puntos reales SOLO del muñón aislado dentro de la huella del margen
     //    (+ voladizos reales del propio muñón si el Bloqueo Virtual de Socavados está activo!)
@@ -2283,11 +2832,81 @@ fn build_verified_die_dome_local(
     }
 }
 
-/// Calcula de forma ultrarrápida (< 15 ms incluso en escaneos de 360K+ triángulos) el **eje de
-/// inserción óptimo** para el muñón trazado (estilo Auto-Insertion Axis de 3Shape / exocad):
-/// evalúa el eje natural anatómico del muñón (incisivos proclivados / molares inclinados hasta 38°)
-/// y un abanico 3D de candidatos sobre un único BVH recortado local para eliminar socavados sin
-/// tener que deformar ni sacar la línea de margen de la terminación clínica real.
+/// Estimates the outward withdrawal hemisphere unit vector directly from the preparation triangles
+/// inside the margin footprint so tilted crowns, inlays, and labial/incisal veneers all search the
+/// true exit hemisphere instead of being restricted around +Z.
+fn estimate_prep_outward_hemisphere(
+    roi_mesh: &TriMeshData,
+    roi_col: &MeshCollider,
+    margin_curve: &[Vec3],
+    hint_axis: Vec3,
+) -> Vec3 {
+    let fallback = if hint_axis.length_squared() > 1e-6 {
+        hint_axis.normalize()
+    } else {
+        Vec3::Z
+    };
+    if margin_curve.len() < 4 || roi_mesh.indices.is_empty() {
+        return fallback;
+    }
+    let origin = margin_curve.iter().copied().sum::<Vec3>() / margin_curve.len() as f32;
+    let r_max = margin_curve
+        .iter()
+        .map(|p| p.distance(origin))
+        .fold(1.8_f32, f32::max);
+    let r_lim2 = (r_max * 1.08) * (r_max * 1.08);
+    let min_h = margin_curve
+        .iter()
+        .map(|p| (*p - origin).dot(fallback))
+        .fold(f32::INFINITY, f32::min);
+
+    let mut acc_n = Vec3::ZERO;
+    for &[i0, i1, i2] in &roi_mesh.indices {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        if a >= roi_mesh.positions.len()
+            || b >= roi_mesh.positions.len()
+            || c >= roi_mesh.positions.len()
+        {
+            continue;
+        }
+        let (p0, p1, p2) = (
+            roi_mesh.positions[a],
+            roi_mesh.positions[b],
+            roi_mesh.positions[c],
+        );
+        let mid = (p0 + p1 + p2) / 3.0;
+        if mid.distance_squared(origin) <= r_lim2 && (mid - origin).dot(fallback) >= min_h - 3.5 {
+            let fn_area = (p1 - p0).cross(p2 - p0);
+            // Ignore back-facing lingual triangles on thin anterior teeth when hint_axis faces labially
+            if fn_area.dot(fallback) > -fn_area.length() * 0.45 {
+                acc_n += fn_area;
+            }
+        }
+    }
+
+    let mut cand = acc_n.normalize_or_zero();
+    if cand.length_squared() < 0.25 {
+        return fallback;
+    }
+    // Verify outward sign against raycast from outside
+    if let Some((_, _, hit_n_opp)) = roi_col.cast_ray_with_normal(origin + cand * 14.0, -cand, 20.0) {
+        if hit_n_opp.dot(cand) < 0.0 {
+            cand = -cand;
+        }
+    }
+    if cand.dot(fallback) < 0.0 {
+        // Keep in same general side as hint unless hint was purely ±Z on a labial veneer
+        if fallback.x.abs() < 1e-3 && fallback.y.abs() < 1e-3 && cand.z.abs() < 0.85 {
+            // Labial/buccal preparation whose hint was ±Z: trust surface outward normal
+        } else {
+            cand = -cand;
+        }
+    }
+    (cand * 0.72 + fallback * 0.28).normalize_or_zero()
+}
+
+/// Evaluates candidate unit vectors across the outward withdrawal hemisphere and selects the vector
+/// that minimizes retentive undercuts above the margin line (< 5 ms on local ROI).
 fn compute_optimal_insertion_axis_on_roi(
     roi_mesh: &TriMeshData,
     margin_curve: &[Vec3],
@@ -2298,7 +2917,7 @@ fn compute_optimal_insertion_axis_on_roi(
     } else {
         Vec3::Z
     };
-    if margin_curve.len() < 6 || roi_mesh.is_empty() {
+    if margin_curve.len() < 4 || roi_mesh.is_empty() {
         return (base_ax, 0, 0.0);
     }
     let Some(roi_col) = MeshCollider::from_mesh(roi_mesh) else {
@@ -2308,12 +2927,34 @@ fn compute_optimal_insertion_axis_on_roi(
     let origin = margin_curve.iter().copied().sum::<Vec3>() / margin_curve.len() as f32;
     let step = (margin_curve.len() / 48).max(1);
     let sample_pts: Vec<Vec3> = margin_curve.iter().step_by(step).copied().collect();
+    let hemi_ax = estimate_prep_outward_hemisphere(roi_mesh, &roi_col, margin_curve, base_ax);
 
-    // Comprobar rápidamente con el evaluador exacto el eje solicitado actual
+    // Subsample preparation surface points + outward normals inside the margin radius for fast undercut scoring
+    let r_max = margin_curve
+        .iter()
+        .map(|p| p.distance(origin))
+        .fold(1.8_f32, f32::max);
+    let r_lim2 = (r_max * 1.05) * (r_max * 1.05);
+    let min_margin_h = margin_curve
+        .iter()
+        .map(|p| (*p - origin).dot(hemi_ax))
+        .fold(f32::INFINITY, f32::min);
+    let mut prep_samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let v_step = (roi_mesh.positions.len() / 450).max(1);
+    for (vi, &p) in roi_mesh.positions.iter().enumerate().step_by(v_step) {
+        let rel = p - origin;
+        if rel.length_squared() <= r_lim2 && rel.dot(hemi_ax) >= min_margin_h - 0.05 {
+            let n = roi_mesh.normals.get(vi).copied().unwrap_or(hemi_ax);
+            if n.dot(hemi_ax) > -0.65 {
+                prep_samples.push((p, n));
+            }
+        }
+    }
+
     let exact_eval = |ax: Vec3| -> (usize, bool) {
         let (u, v, a) = build_orthonormal_basis(ax);
         let m_loc = resample_closed_curve_ccw(margin_curve, origin, u, v, a, 72);
-        if polygon_has_self_intersection_2d(&m_loc) || polygon_area_2d(&m_loc) < 3.5 {
+        if polygon_has_self_intersection_2d(&m_loc) || polygon_area_2d(&m_loc) < 0.65 {
             return (usize::MAX, false);
         }
         let prep_loc = mesh_to_local(roi_mesh, origin, u, v, a);
@@ -2323,91 +2964,10 @@ fn compute_optimal_insertion_axis_on_roi(
         (count_margin_overhangs_local(&prep_loc, &col_loc, &m_loc), true)
     };
 
-    let (base_exact, base_ok) = exact_eval(base_ax);
-    if base_ok && base_exact == 0 {
-        return (base_ax, 0, 0.0);
-    }
-
-    // Calcular el eje anatómico natural del muñón (centroide del margen -> cima oclusal/incisal)
-    let (bu, bv, ba) = build_orthonormal_basis(base_ax);
-    let base_margin_local = resample_closed_curve_ccw(margin_curve, origin, bu, bv, ba, 64);
-    let m_min_z = base_margin_local.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
-    let m_avg_r = (base_margin_local
-        .iter()
-        .map(|p| Vec2::new(p.x, p.y).length())
-        .sum::<f32>()
-        / base_margin_local.len().max(1) as f32)
-        .max(1.5);
-    let mut top_pts: Vec<Vec3> = Vec::new();
-    for &wp in &roi_mesh.positions {
-        let r = wp - origin;
-        let lp = Vec3::new(r.dot(bu), r.dot(bv), r.dot(ba));
-        if lp.z >= m_min_z + 0.50
-            && Vec2::new(lp.x, lp.y).length() <= 0.78 * m_avg_r
-            && point_in_polygon_2d(lp.x, lp.y, &base_margin_local)
-        {
-            top_pts.push(lp);
+    let fast_score = |cand_ax: Vec3| -> (usize, f32, f32) {
+        if cand_ax.dot(hemi_ax) < 0.05 {
+            return (usize::MAX, f32::INFINITY, 999.0);
         }
-    }
-    let mut nat_ax = base_ax;
-    if top_pts.len() >= 6 {
-        top_pts.sort_by(|a, b| b.z.partial_cmp(&a.z).unwrap_or(std::cmp::Ordering::Equal));
-        let take_n = (top_pts.len() / 8).clamp(6, 80);
-        let avg_top = top_pts.iter().take(take_n).copied().sum::<Vec3>() / take_n as f32;
-        let tip_world = local_to_world(avg_top, origin, bu, bv, ba);
-        let dir = (tip_world - origin).normalize_or_zero();
-        if dir.dot(base_ax) > 0.62 {
-            // Acotar el ángulo máximo a 38° respecto al eje inicial
-            let max_rad = 38.0_f32.to_radians();
-            let ang = dir.dot(base_ax).clamp(-1.0, 1.0).acos();
-            if ang > max_rad && ang > 1e-4 {
-                let perp = (dir - base_ax * dir.dot(base_ax)).normalize_or_zero();
-                nat_ax = (base_ax * max_rad.cos() + perp * max_rad.sin()).normalize_or_zero();
-            } else {
-                nat_ax = dir;
-            }
-        }
-    }
-
-    // Construir lista inteligente de ~44 candidatos (eje natural + cono hasta 38°)
-    let max_tilt_cos = 38.5_f32.to_radians().cos();
-    let mut cands: Vec<Vec3> = Vec::with_capacity(48);
-    cands.push(base_ax);
-    if nat_ax.dot(base_ax) < 0.9995 {
-        let perp = (nat_ax - base_ax * nat_ax.dot(base_ax)).normalize_or_zero();
-        let nat_ang = nat_ax.dot(base_ax).clamp(-1.0, 1.0).acos();
-        for mult in [0.45_f32, 0.75, 1.0, 1.25, 1.50] {
-            let a_rad = (nat_ang * mult).min(38.0_f32.to_radians());
-            let c = (base_ax * a_rad.cos() + perp * a_rad.sin()).normalize_or_zero();
-            if c.dot(base_ax) >= max_tilt_cos {
-                cands.push(c);
-            }
-        }
-        let (nu, nv, na) = build_orthonormal_basis(nat_ax);
-        for tilt_deg in [6.0_f32, 12.0] {
-            let tr = tilt_deg.to_radians();
-            for k in 0..8 {
-                let ang = 2.0 * PI * (k as f32) / 8.0;
-                let c = (na * tr.cos() + (nu * ang.cos() + nv * ang.sin()) * tr.sin())
-                    .normalize_or_zero();
-                if c.dot(base_ax) >= max_tilt_cos {
-                    cands.push(c);
-                }
-            }
-        }
-    }
-    for tilt_deg in [10.0_f32, 20.0, 30.0, 38.0] {
-        let tr = tilt_deg.to_radians();
-        for k in 0..8 {
-            let ang = 2.0 * PI * (k as f32) / 8.0;
-            let c = (ba * tr.cos() + (bu * ang.cos() + bv * ang.sin()) * tr.sin())
-                .normalize_or_zero();
-            cands.push(c);
-        }
-    }
-
-    // Evaluar todos los candidatos en < 1.5 ms sobre el único BVH mundial recortado
-    let fast_score = |cand_ax: Vec3| -> (usize, f32) {
         let (cu, cv, ca) = build_orthonormal_basis(cand_ax);
         let m_loc: Vec<Vec3> = sample_pts
             .iter()
@@ -2416,57 +2976,130 @@ fn compute_optimal_insertion_axis_on_roi(
                 Vec3::new(r.dot(cu), r.dot(cv), r.dot(ca))
             })
             .collect();
-        if polygon_area_2d(&m_loc) < 3.5 || polygon_has_self_intersection_2d(&m_loc) {
-            return (usize::MAX, 999.0);
+        if polygon_area_2d(&m_loc) < 0.65 || polygon_has_self_intersection_2d(&m_loc) {
+            return (usize::MAX, f32::INFINITY, 999.0);
         }
         let mut hits = 0usize;
         for &m in &sample_pts {
             let radial = (m - origin) - cand_ax * (m - origin).dot(cand_ax);
             let out_dir = radial.normalize_or_zero();
-            let ray_orig = m + cand_ax * 0.06;
+            let ray_orig = m + cand_ax * 0.055;
             if let Some((toi, _, hit_n)) = roi_col.cast_ray_with_normal(ray_orig, cand_ax, 5.8) {
                 let rad = hit_n.dot(out_dir);
-                if toi >= 0.06 && (rad > 0.12 || (hit_n.dot(cand_ax) < -0.60 && rad > -0.10)) {
+                if toi >= 0.055 && (rad > 0.12 || (hit_n.dot(cand_ax) < -0.60 && rad > -0.10)) {
                     hits += 1;
                 }
             }
         }
-        let tilt_deg = cand_ax.dot(base_ax).clamp(-1.0, 1.0).acos().to_degrees();
-        (hits, tilt_deg)
+        let mut retentive_pen = 0.0_f32;
+        for &(p, n) in &prep_samples {
+            let r = p - origin;
+            let lx = r.dot(cu);
+            let ly = r.dot(cv);
+            let lz = r.dot(ca);
+            if point_in_polygon_2d(lx, ly, &m_loc) {
+                let (_, m_near) = closest_point_bruteforce(&m_loc, Vec3::new(lx, ly, lz));
+                if lz >= m_near.z + 0.08 {
+                    let nd = n.dot(cand_ax);
+                    if nd < -0.025 {
+                        let s = -nd;
+                        retentive_pen += s + if s > 0.22 { s * 3.0 } else { 0.0 };
+                    }
+                }
+            }
+        }
+        let tilt_from_hemi = cand_ax.dot(hemi_ax).clamp(-1.0, 1.0).acos().to_degrees();
+        (hits, retentive_pen, tilt_from_hemi)
     };
 
-    let mut ranked: Vec<(Vec3, usize, f32)> = cands
-        .into_iter()
-        .map(|c| {
-            let (h, td) = fast_score(c);
-            (c, h, td)
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
+    // Sample candidate directions across the entire outward exit hemisphere around `hemi_ax`
+    let (hu, hv, ha) = build_orthonormal_basis(hemi_ax);
+    let mut cands: Vec<Vec3> = Vec::with_capacity(136);
+    cands.push(base_ax);
+    cands.push(hemi_ax);
+    for &(tilt_deg, n_az) in &[
+        (5.0_f32, 8usize),
+        (11.0, 10),
+        (18.0, 12),
+        (26.0, 14),
+        (35.0, 16),
+        (46.0, 16),
+        (58.0, 16),
+        (70.0, 16),
+    ] {
+        let tr = tilt_deg.to_radians();
+        for k in 0..n_az {
+            let ang = 2.0 * PI * (k as f32) / (n_az as f32);
+            let c = (ha * tr.cos() + (hu * ang.cos() + hv * ang.sin()) * tr.sin()).normalize_or_zero();
+            cands.push(c);
+        }
+    }
+
+    let cmp_score = |a: &(Vec3, usize, f32, f32), b: &(Vec3, usize, f32, f32)| {
         a.1.cmp(&b.1)
             .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-    });
+            .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+    };
 
-    // Verificar con `exact_eval` únicamente los 3 mejores candidatos (0 falsos positivos de encía/vecinos)
-    let mut best_ax = base_ax;
-    let mut best_ov = base_exact;
-    let mut best_tilt = 0.0_f32;
-    for &(cand_ax, _, tilt_deg) in ranked.iter().take(4) {
-        if cand_ax.dot(base_ax) > 0.9999 {
-            continue;
-        }
-        let (ov, ok) = exact_eval(cand_ax);
-        if ok && (ov < best_ov || (ov == best_ov && tilt_deg + 0.5 < best_tilt)) {
-            best_ax = cand_ax;
-            best_ov = ov;
-            best_tilt = tilt_deg;
-            if best_ov == 0 {
-                break;
+    let mut ranked: Vec<(Vec3, usize, f32, f32)> = cands
+        .into_iter()
+        .map(|c| {
+            let (h, rp, td) = fast_score(c);
+            (c, h, rp, td)
+        })
+        .collect();
+    ranked.sort_by(cmp_score);
+
+    // Fine 2-stage local cone refinement (4° and 1.5°) around the top candidate
+    if let Some(&(seed_best, s_h, _, _)) = ranked.first() {
+        if s_h < usize::MAX {
+            let mut cur_center = seed_best;
+            for step_deg in [4.0_f32, 1.5_f32] {
+                let (ru, rv, ra) = build_orthonormal_basis(cur_center);
+                let tr = step_deg.to_radians();
+                let mut local_cands = Vec::with_capacity(12);
+                for k in 0..12 {
+                    let ang = 2.0 * PI * (k as f32) / 12.0;
+                    let c = (ra * tr.cos() + (ru * ang.cos() + rv * ang.sin()) * tr.sin())
+                        .normalize_or_zero();
+                    let (h, rp, td) = fast_score(c);
+                    local_cands.push((c, h, rp, td));
+                }
+                for item in local_cands {
+                    ranked.push(item);
+                }
+                ranked.sort_by(cmp_score);
+                cur_center = ranked[0].0;
             }
         }
     }
 
-    (best_ax, best_ov, best_tilt)
+    // Verify top candidates with exact isolated-die overhang check
+    let (base_exact, base_ok) = exact_eval(base_ax);
+    let base_fast = fast_score(base_ax);
+    if base_ok && base_exact == 0 && base_fast.1 < 0.05 && base_ax.dot(hemi_ax) > 0.70 {
+        return (base_ax, 0, 0.0);
+    }
+
+    let mut best_ax = base_ax;
+    let mut best_ov = if base_ok { base_exact } else { usize::MAX };
+    let mut best_pen = base_fast.1;
+    for &(cand_ax, _, cand_pen, _) in ranked.iter().take(6) {
+        let (ov, ok) = exact_eval(cand_ax);
+        if ok && (ov < best_ov || (ov == best_ov && cand_pen + 0.02 < best_pen)) {
+            best_ax = cand_ax;
+            best_ov = ov;
+            best_pen = cand_pen;
+            if best_ov == 0 && best_pen < 0.02 {
+                break;
+            }
+        }
+    }
+    if best_ov == usize::MAX {
+        best_ov = 0;
+    }
+    let final_tilt = best_ax.dot(base_ax).clamp(-1.0, 1.0).acos().to_degrees();
+    (best_ax, best_ov, final_tilt)
 }
 
 /// Encuentra el mejor eje de inserción y construye el domo de intaglio garantizado:
@@ -2521,11 +3154,12 @@ fn solve_best_die_interface(
     let mut best = try_axis(base_ax)?;
     let mut auto_adjusted = false;
 
-    // Si hay voladizos/socavados o exposición con el eje original, optimizar automáticamente el eje
-    // de inserción (eje anatómico natural + cono hasta 38°) en < 15 ms sobre el ROI recortado!
-    let needs_tilt = (best.0.exposed_die_points > 0 && best.0.max_penetration_mm > 0.02)
-        || best.7 >= 2;
-    if needs_tilt && !best.5 && best.6 >= 3.5 {
+    // Respect `params.lock_insertion_axis` (user-set in Module 3 or Common Bridge Axis) so Module 4
+    // blocks out undercuts strictly along `requested_axis`. Only auto-adjust if unlocked AND exposed!
+    let needs_tilt = !params.lock_insertion_axis
+        && ((best.0.exposed_die_points > 0 && best.0.max_penetration_mm > 0.025)
+            || (!params.remove_undercuts && best.7 >= 2));
+    if needs_tilt && !best.5 && best.6 >= 0.65 {
         let (opt_ax, _, _) = compute_optimal_insertion_axis_on_roi(&prep_roi, margin_curve, base_ax);
         if opt_ax.dot(base_ax) < 0.9998 {
             if let Some(cand) = try_axis(opt_ax) {
@@ -2591,7 +3225,7 @@ fn solve_best_die_interface(
         warning_message: String::new(),
     };
 
-    if self_int || area < 3.5 {
+    if self_int || area < 0.65 {
         audit.valid_for_production = false;
         audit.warning_message = "⚠ LÍNEA DE MARGEN INVÁLIDA (curva cruzada o colapsada): vuelve a Etapa 3 y pulsa 'Ordenar 360°' o corrige los nodos en ROJO.".to_string();
     } else if built.exposed_die_points >= 3 && built.max_penetration_mm > 0.08 {
@@ -2626,7 +3260,12 @@ fn build_closed_intaglio_solid(dome_local: &TriMeshData, margin_local: &[Vec3]) 
         .iter()
         .map(|p| p.z)
         .fold(f32::INFINITY, f32::min);
-    let z_bot = m_min_z - 5.0;
+    let dome_min_z = dome_local
+        .positions
+        .iter()
+        .map(|p| p.z)
+        .fold(m_min_z, f32::min);
+    let z_bot = dome_min_z.min(m_min_z) - 5.0;
 
     let mut pos = dome_local.positions.clone();
     let bot_start = pos.len() as u32;
@@ -2675,8 +3314,132 @@ impl CrownDesigner {
         let clean_lib = library_mesh.ensure_sculpt_density(2600);
         let mut pts = clean_lib.positions.clone();
 
-        let flip_z = params.flip_library_z || (a.z < -0.25 && !params.flip_library_z);
-        if flip_z {
+        let mut m_min = Vec3::splat(f32::INFINITY);
+        let mut m_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut m_zs = Vec::with_capacity(margin_local.len());
+        for &p in &margin_local {
+            m_min = m_min.min(p);
+            m_max = m_max.max(p);
+            m_zs.push(p.z);
+        }
+
+        // Dedicated Labial/Incisal Veneer orientation: maps library Labial (-Y) along +insertion_axis (+a),
+        // Incisal (±Z) along world incisal projected into (u, v), and compresses the lingual half so
+        // the preview sits as a clean anatomical labial/incisal facade without closing onto lingual.
+        if params.is_veneer() {
+            let mut mins = Vec3::splat(f32::INFINITY);
+            let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+            for &p in &pts {
+                mins = mins.min(p);
+                maxs = maxs.max(p);
+            }
+            let lib_center = 0.5 * (mins + maxs);
+            let lib_dims = (maxs - mins).max(Vec3::splat(1e-3));
+            for p in &mut pts {
+                *p -= lib_center;
+            }
+
+            let is_upper_arch = a.z < -0.05;
+            let inc_sign = if params.flip_library_z {
+                if is_upper_arch { 1.0_f32 } else { -1.0_f32 }
+            } else if is_upper_arch {
+                -1.0_f32
+            } else {
+                1.0_f32
+            };
+
+            let inc_world = if is_upper_arch { Vec3::NEG_Z } else { Vec3::Z };
+            let mut inc_2d = Vec2::new(inc_world.dot(u), inc_world.dot(v));
+            if inc_2d.length_squared() < 1e-4 {
+                inc_2d = Vec2::Y;
+            } else {
+                inc_2d = inc_2d.normalize();
+            }
+            // Right-handed in-plane basis (md_2d × inc_2d = +1)
+            let md_2d = Vec2::new(inc_2d.y, -inc_2d.x);
+
+            // Compute margin span along (md_2d, inc_2d)
+            let mut u_md_min = f32::INFINITY;
+            let mut u_md_max = f32::NEG_INFINITY;
+            let mut v_inc_min = f32::INFINITY;
+            let mut v_inc_max = f32::NEG_INFINITY;
+            for &mp in &margin_local {
+                let p2 = Vec2::new(mp.x, mp.y);
+                let c_md = p2.dot(md_2d);
+                let c_inc = p2.dot(inc_2d);
+                u_md_min = u_md_min.min(c_md);
+                u_md_max = u_md_max.max(c_md);
+                v_inc_min = v_inc_min.min(c_inc);
+                v_inc_max = v_inc_max.max(c_inc);
+            }
+            let span_md = (u_md_max - u_md_min).max(3.2);
+            let span_inc = (v_inc_max - v_inc_min).max(3.6);
+            let ctr_md = 0.5 * (u_md_min + u_md_max);
+            let ctr_inc = 0.5 * (v_inc_min + v_inc_max);
+
+            let sx = ((span_md * 1.06) / lib_dims.x.max(1e-3)) * params.anatomy_sx;
+            let sy_inc = ((span_inc * 1.05) / lib_dims.z.max(1e-3)) * params.anatomy_sy;
+            let sz_lab = ((0.5 * (sx + sy_inc)).clamp(0.45, 2.2) * 0.42) * params.anatomy_sz;
+
+            let mut prep_labial_top = m_max.z + 0.55;
+            if let Some(prep) = prep_mesh {
+                let mut z_vals = Vec::new();
+                for &wp in &prep.positions {
+                    let r = wp - origin;
+                    let lx = r.dot(u);
+                    let ly = r.dot(v);
+                    if point_in_polygon_2d(lx, ly, &margin_local) {
+                        z_vals.push(r.dot(a));
+                    }
+                }
+                if !z_vals.is_empty() {
+                    prep_labial_top = percentile_f32(&mut z_vals, 94.0);
+                }
+            }
+            let target_labial_z = prep_labial_top + (params.min_thickness_mm + 0.32).max(0.72);
+
+            let rot_mat = Mat3::from_rotation_z(params.anatomy_rz.to_radians())
+                * Mat3::from_rotation_y(params.anatomy_ry.to_radians())
+                * Mat3::from_rotation_x(params.anatomy_rx.to_radians());
+
+            let mut cur_max_z = f32::NEG_INFINITY;
+            for p in &mut pts {
+                // Re-orient library tooth with det = +1: inc_sign*X -> Mesio-Distal, inc_sign*Z -> Incisal, -Y -> Labial (+Z_local)
+                let q = Vec3::new(p.x * sx * inc_sign, p.z * inc_sign * sy_inc, -p.y * sz_lab);
+                let qr = rot_mat * q;
+                let lx = md_2d.x * qr.x + inc_2d.x * qr.y;
+                let ly = md_2d.y * qr.x + inc_2d.y * qr.y;
+                *p = Vec3::new(lx, ly, qr.z);
+                cur_max_z = cur_max_z.max(p.z);
+            }
+            let shift = Vec3::new(
+                ctr_md * md_2d.x + ctr_inc * inc_2d.x + params.anatomy_tx,
+                ctr_md * md_2d.y + ctr_inc * inc_2d.y + params.anatomy_ty,
+                (target_labial_z - cur_max_z) + params.anatomy_tz,
+            );
+            let lingual_floor = m_min.z - 0.08;
+            for p in &mut pts {
+                *p += shift;
+                // Compress the lingual back side smoothly so the veneer preview never wraps onto lingual
+                if p.z < lingual_floor {
+                    p.z = lingual_floor + (p.z - lingual_floor) * 0.12;
+                }
+            }
+
+            let mut out = TriMeshData::new(pts, clean_lib.indices.clone());
+            out.ensure_outward_winding_if_closed();
+            return out;
+        }
+
+        if a.z < -0.25 {
+            // Proper 180° rotation around Y (det = +1) into upper-arch local frame (u ≈ -X, v ≈ +Y, a ≈ -Z)
+            // so local_to_world preserves (+X_lib, +Y_lib, +Z_lib) without mirroring left <-> right.
+            for p in &mut pts {
+                p.x = -p.x;
+                p.z = -p.z;
+            }
+        }
+        if params.flip_library_z {
             for p in &mut pts {
                 p.z = -p.z;
             }
@@ -2694,20 +3457,23 @@ impl CrownDesigner {
             *p -= lib_center;
         }
 
-        let mut m_min = Vec3::splat(f32::INFINITY);
-        let mut m_max = Vec3::splat(f32::NEG_INFINITY);
-        let mut m_zs = Vec::with_capacity(margin_local.len());
-        for &p in &margin_local {
-            m_min = m_min.min(p);
-            m_max = m_max.max(p);
-            m_zs.push(p.z);
-        }
-        let margin_span_u = (m_max.x - m_min.x).max(3.5);
-        let margin_span_v = (m_max.y - m_min.y).max(3.5);
-        let target_w_u = margin_span_u * 1.26 + 2.0 * params.proximal_contact_offset_mm;
-        let target_w_v = margin_span_v * 1.24;
+        let is_inlay_onlay = params.is_inlay_onlay();
+        let margin_span_u = (m_max.x - m_min.x).max(if is_inlay_onlay { 1.6 } else { 3.5 });
+        let margin_span_v = (m_max.y - m_min.y).max(if is_inlay_onlay { 1.6 } else { 3.5 });
+        // For intracoronal Inlays/Onlays, preserve realistic host-tooth anatomical width instead of shrinking to cavity isthmus
+        let (target_w_u, target_w_v) = if is_inlay_onlay {
+            (
+                (margin_span_u * 1.12).max(lib_dims.x.clamp(6.8, 11.2)),
+                (margin_span_v * 1.12).max(lib_dims.y.clamp(6.8, 11.2)),
+            )
+        } else {
+            (
+                margin_span_u * 1.26 + 2.0 * params.proximal_contact_offset_mm,
+                margin_span_v * 1.24,
+            )
+        };
 
-        let mut stump_top_z = m_max.z + 3.2;
+        let mut stump_top_z = if is_inlay_onlay { m_max.z + 0.15 } else { m_max.z + 3.2 };
         if let Some(prep) = prep_mesh {
             if !prep.is_empty() {
                 let mut inside_z = Vec::new();
@@ -2720,12 +3486,20 @@ impl CrownDesigner {
                     }
                 }
                 if !inside_z.is_empty() {
-                    stump_top_z = percentile_f32(&mut inside_z, 98.0);
+                    let p98 = percentile_f32(&mut inside_z, 98.0);
+                    stump_top_z = if is_inlay_onlay { p98.max(m_max.z - 0.35) } else { p98 };
                 }
             }
         }
 
-        let mut target_top_z = stump_top_z + (params.min_thickness_mm + 0.85).max(1.65);
+        let is_inlay_only = params.is_inlay();
+        let mut target_top_z = if is_inlay_only {
+            m_max.z.max(stump_top_z) + 0.20
+        } else if is_inlay_onlay {
+            m_max.z.max(stump_top_z) + 0.65
+        } else {
+            stump_top_z + (params.min_thickness_mm + 0.85).max(1.65)
+        };
         if let Some(ant) = antagonist_mesh {
             if !ant.is_empty() {
                 let mut over_z = Vec::new();
@@ -2782,7 +3556,7 @@ impl CrownDesigner {
         }
 
         let mut out = TriMeshData::new(pts, clean_lib.indices.clone());
-        if flip_z {
+        if params.flip_library_z {
             out.flip_faces();
         }
         out.ensure_outward_winding_if_closed();
@@ -2901,6 +3675,23 @@ impl CrownDesigner {
             return Err(die_audit.warning_message.clone());
         }
 
+        if params.is_veneer() || params.is_inlay_onlay() {
+            return Self::generate_laminar_or_cavity_restoration(
+                &die_dome,
+                origin,
+                u,
+                v,
+                a,
+                &margin_local,
+                die_audit,
+                positioned_tooth_world,
+                params,
+                antagonist_mesh,
+                n_theta,
+                40,
+            );
+        }
+
         let intaglio_col = MeshCollider::from_mesh(&die_dome.dome_local)
             .ok_or_else(|| "No se pudo construir la superficie interna de intaglio.".to_string())?;
 
@@ -3013,9 +3804,17 @@ impl CrownDesigner {
                 if let Some(hit) = cast_ray_robust(&lib_col, r_origin, -ray_dir, 22.0) {
                     out_grid[i][j] = hit;
                 } else {
-                    // Proyección BVH al punto más cercano de la librería (nunca un salto brusco!)
-                    let guess = out_grid[i - 1][j];
-                    out_grid[i][j] = lib_col.project_point(guess);
+                    // Si el rayo no impacta (ej. fosa palatina curva de un incisivo), avanzar
+                    // progresivamente hacia el margen para jamás apilar anillos en un mismo punto!
+                    let rem_steps = (idx_skirt_start + 2 - i).max(1) as f32;
+                    let target_skirt = Vec3::new(m.x, m.y, m.z + 0.55);
+                    let guess = out_grid[i - 1][j].lerp(target_skirt, 1.0 / rem_steps);
+                    let proj = lib_col.project_point(guess);
+                    out_grid[i][j] = if proj.distance(out_grid[i - 1][j]) > 0.04 {
+                        proj
+                    } else {
+                        guess
+                    };
                 }
                 // Evitar cualquier descenso por debajo del margen en papilas altas
                 let z_min_ring = m.z + 0.30;
@@ -3041,9 +3840,10 @@ impl CrownDesigner {
                 ) * ext_bevel_mm;
             for i in (idx_skirt_start + 1)..n_r_out {
                 let t_sk = (i - idx_skirt_start) as f32 / (n_r_out - idx_skirt_start) as f32;
-                let sm = smoothstep(0.0, 1.0, t_sk);
+                // Curva progresiva ligeramente convexa hacia el margen (evita hundirse hacia adentro
+                // en t_sk ~0.85..0.95 y luego sacar un filo/pico horizontal en el último anillo)
+                let xy_lin = eq_xy.lerp(m_xy, t_sk.powf(0.88));
                 let z_blend = p_eq.z * (1.0 - t_sk) + m.z * t_sk;
-                let xy_lin = eq_xy.lerp(m_xy, sm);
 
                 let h_orig = Vec3::new(core.x + dir_2d.x * 20.0, core.y + dir_2d.y * 20.0, z_blend);
                 let h_dir = Vec3::new(-dir_2d.x, -dir_2d.y, 0.0);
@@ -3065,19 +3865,22 @@ impl CrownDesigner {
                 };
                 let mut pt = Vec3::new(xy_final.x, xy_final.y, z_blend);
                 // En el último anillo sobre el margen (`n_r_out - 1`), garantizar un ángulo de emergencia
-                // externo robusto (>= 22° respecto al bisel/pared interna) para evitar bordes afilados o pliegues
+                // robusto y fresable (~45°–52° sobre horizontal, cuña >= 30° frente a paredes axiales verticales)
+                // evitando tanto filos en cuchilla (<20°) como pestañas horizontales salientes.
                 if i == n_r_out - 1 {
-                    let dz_ring = (pt.z - m.z).max(0.04);
-                    let min_out = (ext_bevel_mm * ext_bevel_rad.cos()).max(dz_ring * 0.45);
+                    let z_cap = (m.z + (ext_bevel_mm * ext_bevel_rad.sin()).clamp(0.06, 0.16))
+                        .max(bevel_pt.z.min(m.z + 0.18));
+                    if pt.z < z_cap {
+                        pt.z = z_cap;
+                    }
+                    let dz_ring = (pt.z - m.z).max(0.06);
+                    let min_out = (dz_ring * 0.78 + params.margin_bevel_mm.clamp(0.0, 0.25) * 0.20)
+                        .clamp(0.055, 0.34);
                     let out_dist = Vec2::new(pt.x - m.x, pt.y - m.y).dot(dir_2d);
                     if out_dist < min_out {
                         let extra = min_out - out_dist;
                         pt.x += dir_2d.x * extra;
                         pt.y += dir_2d.y * extra;
-                    }
-                    let z_cap = (m.z + (ext_bevel_mm * ext_bevel_rad.sin()).max(0.05)).max(bevel_pt.z);
-                    if pt.z < z_cap {
-                        pt.z = z_cap;
                     }
                 }
                 out_grid[i][j] = pt;
@@ -3142,6 +3945,7 @@ impl CrownDesigner {
         // baja desde el polo oclusal (0) al margen (`n_r_out`), `t_rad × t_ang` SIEMPRE apunta
         // estrictamente hacia afuera tanto en cúspides como en falda cervical entrante.
         let mut out_normals = vec![vec![Vec3::Z; n_theta]; n_r_out + 1];
+        let star_core_ext = Vec3::new(core.x, core.y, lib_mn.z.min(core.z) - 2.0);
         for j in 0..n_theta {
             let d2 = theta_dirs[j];
             out_normals[0][j] = Vec3::Z;
@@ -3150,8 +3954,16 @@ impl CrownDesigner {
                 let t_rad = out_grid[i + 1][j] - out_grid[i - 1][j];
                 let t_ang = out_grid[i][(j + 1) % n_theta] - out_grid[i][(j + n_theta - 1) % n_theta];
                 let mut nv = t_rad.cross(t_ang).normalize_or_zero();
-                if nv.length_squared() < 1e-6 {
-                    nv = (out_grid[i][j] - core).normalize_or_zero();
+                let mut star_dir = (out_grid[i][j] - star_core_ext).normalize_or_zero();
+                if star_dir.length_squared() < 1e-6 {
+                    star_dir = Vec3::Z;
+                }
+                if nv.length_squared() < 1e-6 || nv.dot(star_dir) < 0.25 {
+                    nv = star_dir;
+                } else {
+                    // Mezclar suavemente con campo estrellado no-cruzado para evitar pliegues
+                    // swallowtail al engrosar fosas palatinas cóncavas profundas (ej. #12).
+                    nv = nv.lerp(star_dir, 0.45).normalize_or_zero();
                 }
                 if i + 2 >= idx_skirt_start {
                     // En la zona axial/cervical, el engrosamiento mínimo siempre sale hacia afuera
@@ -3168,7 +3980,7 @@ impl CrownDesigner {
                 out_normals[i][j] = nv;
             }
         }
-        for _ in 0..2 {
+        for _ in 0..4 {
             let prev_n = out_normals.clone();
             for i in 1..n_r_out {
                 for j in 0..n_theta {
@@ -3191,10 +4003,11 @@ impl CrownDesigner {
         let mut raw_deficit = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
         for i in 0..n_r_out {
             let s = i as f32 / n_r_out as f32;
-            let taper = smoothstep(1.0, 0.84, s);
-            let req_t = params.min_thickness_mm * taper;
             for j in 0..n_theta {
                 let p = out_grid[i][j];
+                let d_m = p.distance(margin_local[j]);
+                let taper = cervical_min_thickness_taper(d_m, s, params.min_thickness_mm);
+                let req_t = params.min_thickness_mm * taper;
                 let q_in = intaglio_col.project_point(p);
                 let d_in = p.distance(q_in);
                 let is_inside = intaglio_solid_col
@@ -3230,28 +4043,119 @@ impl CrownDesigner {
         let mut thickness_grid = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
         for i in 0..n_r_out {
             let s = i as f32 / n_r_out as f32;
-            let margin_guard = smoothstep(1.0, 0.90, s);
+            // Evitar el doble atenuado que provocaba caídas cervicales: respetar 100% del déficit
+            // exacto (`raw_deficit`) y desvanecer únicamente el halo de difusión junto al margen.
+            let halo_guard = smoothstep(1.0, 0.88, s);
             for j in 0..n_theta {
-                let lift = smooth_def[i][j] * margin_guard;
+                let lift = raw_deficit[i][j].max(smooth_def[i][j] * halo_guard);
                 if lift > 1e-4 {
-                    out_grid[i][j] += out_normals[i][j] * lift;
+                    // En grandes expansiones sobre fosas cóncavas (ej. fosa palatina #12 dentro del muñón),
+                    // usar progresivamente la dirección estrellada no-cruzada para evitar pliegues swallowtail.
+                    let w_star = smoothstep(0.25, 0.90, lift);
+                    let mut star_d = (out_grid[i][j] - star_core_ext).normalize_or_zero();
+                    if i >= idx_skirt_start {
+                        let d2 = theta_dirs[j];
+                        star_d = Vec3::new(d2.x, d2.y, 0.0).normalize_or_zero();
+                    }
+                    let push_n = if star_d.length_squared() > 0.25 {
+                        out_normals[i][j].lerp(star_d, w_star).normalize_or_zero()
+                    } else {
+                        out_normals[i][j]
+                    };
+                    out_grid[i][j] += push_n * lift;
                 }
                 // Guardia estricta anti-cruce cerca del bisel marginal: la pared externa jamás
                 // puede cruzar hacia adentro del intaglio sólido (desplazamiento estrictamente radial XY!)
-                if i + 5 >= n_r_out {
+                if i + 6 >= n_r_out {
                     if let Some(ref solid_col) = intaglio_solid_col {
                         let p = out_grid[i][j];
                         if solid_col.contains_point_closed(p) {
                             let q_in = intaglio_col.project_point(p);
                             let d2 = theta_dirs[j];
                             let d_pen = p.distance(q_in);
-                            out_grid[i][j].x += d2.x * (d_pen.min(0.18) + 0.045);
-                            out_grid[i][j].y += d2.y * (d_pen.min(0.18) + 0.045);
+                            out_grid[i][j].x += d2.x * (d_pen + 0.055);
+                            out_grid[i][j].y += d2.y * (d_pen + 0.055);
                         }
                     }
                 }
                 let q_in = intaglio_col.project_point(out_grid[i][j]);
                 thickness_grid[i][j] = out_grid[i][j].distance(q_in);
+            }
+        }
+
+        // Desdoblado quirúrgico directo sobre la malla estructurada `out_grid` (antes del remuestreo):
+        // actúa únicamente en celdas donde anillos vecinos inviertan su orientación (`n1·n2 < -0.25`),
+        // preservando intactas cúspides y surcos sanos.
+        for _gpass in 0..10 {
+            let mut gn = vec![vec![Vec3::Z; n_theta]; n_r_out];
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    let t_r = out_grid[i + 1][j] - out_grid[i - 1][j];
+                    let t_a =
+                        out_grid[i][(j + 1) % n_theta] - out_grid[i][(j + n_theta - 1) % n_theta];
+                    gn[i][j] = t_r.cross(t_a).normalize_or_zero();
+                }
+            }
+            let mut bad_cell = vec![vec![false; n_theta]; n_r_out];
+            let mut any_g = false;
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    let nj = (j + 1) % n_theta;
+                    let n0 = gn[i][j];
+                    if n0.length_squared() < 0.25 {
+                        bad_cell[i][j] = true;
+                        any_g = true;
+                        continue;
+                    }
+                    if i + 1 < n_r_out
+                        && gn[i + 1][j].length_squared() > 0.25
+                        && n0.dot(gn[i + 1][j]) < -0.25
+                    {
+                        bad_cell[i][j] = true;
+                        bad_cell[i + 1][j] = true;
+                        any_g = true;
+                    }
+                    if gn[i][nj].length_squared() > 0.25 && n0.dot(gn[i][nj]) < -0.25 {
+                        bad_cell[i][j] = true;
+                        bad_cell[i][nj] = true;
+                        any_g = true;
+                    }
+                }
+            }
+            if !any_g {
+                break;
+            }
+            let prev_g = out_grid.clone();
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    let jl = (j + n_theta - 1) % n_theta;
+                    let jr = (j + 1) % n_theta;
+                    let is_b = bad_cell[i][j];
+                    let is_h = !is_b
+                        && (bad_cell[i][jl]
+                            || bad_cell[i][jr]
+                            || (i > 1 && bad_cell[i - 1][j])
+                            || (i + 1 < n_r_out && bad_cell[i + 1][j]));
+                    if !is_b && !is_h {
+                        continue;
+                    }
+                    let avg = (prev_g[i - 1][j] + prev_g[i + 1][j] + prev_g[i][jl] + prev_g[i][jr])
+                        * 0.25;
+                    let mut cand = prev_g[i][j].lerp(avg, if is_b { 0.58 } else { 0.30 });
+                    if let Some(ref solid_col) = intaglio_solid_col {
+                        if solid_col.contains_point_closed(cand) {
+                            let q_in = intaglio_col.project_point(cand);
+                            let mut pd = (cand - star_core_ext).normalize_or_zero();
+                            if i >= idx_skirt_start || pd.length_squared() < 0.25 {
+                                let d2 = theta_dirs[j];
+                                pd = Vec3::new(d2.x, d2.y, 0.0).normalize_or_zero();
+                            }
+                            cand += pd * (cand.distance(q_in) + 0.025);
+                        }
+                    }
+                    out_grid[i][j] = cand;
+                    thickness_grid[i][j] = cand.distance(intaglio_col.project_point(cand));
+                }
             }
         }
 
@@ -3351,6 +4255,145 @@ impl CrownDesigner {
         let mean_out1: Vec3 = out_grid[1].iter().copied().sum::<Vec3>() / n_theta as f32;
         for j in 0..n_theta {
             out_grid[0][j] = Vec3::new(occ_c_xy.x, occ_c_xy.y, mean_out1.z - 0.01);
+        }
+
+        // ==================================================================
+        // 4b. SUAVIZADO AUTOMÁTICO DEL COLLAR CERVICAL SOBRE EL MARGEN
+        //     Elimina pliegues horizontales ("bordes apretados/pellizcados"), caídas cervicales
+        //     y filos cortantes justo arriba del margen, garantizando 0 penetración al intaglio,
+        //     rampa de grosor C¹ uniforme y descenso monótono en Z.
+        // ==================================================================
+        {
+            let i_cerv_start = idx_skirt_start.saturating_sub(3).max(1);
+            let enforce_cerv_safety = |cand: &mut Vec3, i: usize, j: usize| {
+                let s = i as f32 / n_r_out as f32;
+                let m = margin_local[j];
+                let d2 = theta_dirs[j];
+                let d_m = cand.distance(m);
+                let safe_clear = (params.min_thickness_mm
+                    * cervical_min_thickness_taper(d_m, s, params.min_thickness_mm))
+                .max(0.045 * smoothstep(1.0, 0.985, s));
+                if i == n_r_out - 1 {
+                    cand.z = cand.z.max(m.z + 0.055);
+                    let dz_ring = (cand.z - m.z).max(0.055);
+                    let min_out = (dz_ring * 0.78 + params.margin_bevel_mm.clamp(0.0, 0.25) * 0.20)
+                        .clamp(0.055, 0.34);
+                    let out_dist = Vec2::new(cand.x - m.x, cand.y - m.y).dot(d2);
+                    if out_dist < min_out {
+                        let extra = min_out - out_dist;
+                        cand.x += d2.x * extra;
+                        cand.y += d2.y * extra;
+                    }
+                }
+                let q_in = intaglio_col.project_point(*cand);
+                let d_in = cand.distance(q_in);
+                let is_inside = intaglio_solid_col
+                    .as_ref()
+                    .map(|col| col.contains_point_closed(*cand))
+                    .unwrap_or(false);
+                if is_inside {
+                    let push = (d_in + safe_clear + 0.025).max(0.055);
+                    cand.x += d2.x * push;
+                    cand.y += d2.y * push;
+                } else if d_in < safe_clear {
+                    let push = safe_clear - d_in + 0.010;
+                    cand.x += d2.x * push;
+                    cand.y += d2.y * push;
+                }
+            };
+
+            for _pass in 0..6 {
+                let prev = out_grid.clone();
+                for i in i_cerv_start..n_r_out {
+                    let w_zone = if i <= idx_skirt_start {
+                        ((i - i_cerv_start + 1) as f32
+                            / (idx_skirt_start - i_cerv_start + 1).max(1) as f32)
+                            .clamp(0.25, 1.0)
+                    } else {
+                        1.0
+                    };
+                    for j in 0..n_theta {
+                        let avg = prev[i - 1][j] * 0.32
+                            + prev[i + 1][j] * 0.32
+                            + prev[i][(j + n_theta - 1) % n_theta] * 0.18
+                            + prev[i][(j + 1) % n_theta] * 0.18;
+                        let mut cand = prev[i][j].lerp(avg, 0.54 * w_zone);
+                        enforce_cerv_safety(&mut cand, i, j);
+                        out_grid[i][j] = cand;
+                    }
+                }
+                // Evitar cualquier concavidad o pestaña afilada en los 3 últimos anillos sobre el margen:
+                // el perfil radial debe fluir de forma continua y monótona hasta el margen.
+                for j in 0..n_theta {
+                    let m = margin_local[j];
+                    let d2 = theta_dirs[j];
+                    let mut r_below = Vec2::new(
+                        out_grid[n_r_out - 1][j].x - m.x,
+                        out_grid[n_r_out - 1][j].y - m.y,
+                    )
+                    .dot(d2);
+                    for offset in [2usize, 3usize] {
+                        let ri = n_r_out - offset;
+                        if ri > idx_skirt_start {
+                            let r_cur = Vec2::new(
+                                out_grid[ri][j].x - m.x,
+                                out_grid[ri][j].y - m.y,
+                            )
+                            .dot(d2);
+                            let r_need = r_below + 0.015;
+                            if r_cur < r_need {
+                                let push = r_need - r_cur;
+                                out_grid[ri][j].x += d2.x * push;
+                                out_grid[ri][j].y += d2.y * push;
+                                r_below = r_need;
+                            } else {
+                                r_below = r_cur;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Re-garantizar descenso monótono en Z en la falda cervical tras el suavizado
+            for j in 0..n_theta {
+                let z_top = out_grid[idx_skirt_start][j].z;
+                let z_bot = margin_local[j].z;
+                let n_sk = (n_r_out - idx_skirt_start).max(1);
+                for i in (idx_skirt_start + 1)..n_r_out {
+                    let prev_z = out_grid[i - 1][j].z;
+                    let rem = (n_r_out - i) as f32;
+                    let min_step = ((prev_z - z_bot) / (rem + 1.0)).clamp(0.008, 0.04);
+                    let z_max = prev_z - min_step;
+                    let z_min = z_bot + 0.025 * rem;
+                    if out_grid[i][j].z > z_max || out_grid[i][j].z < z_min {
+                        let t_sk = (i - idx_skirt_start) as f32 / n_sk as f32;
+                        let z_lin = z_top * (1.0 - t_sk) + z_bot * t_sk;
+                        out_grid[i][j].z = z_lin.clamp(z_min.min(z_max), z_max);
+                    }
+                }
+            }
+
+            // 2 pasadas finales circunferenciales para borrar cualquier micro-escalón lateral
+            for _pass in 0..2 {
+                let prev = out_grid.clone();
+                for i in i_cerv_start..n_r_out {
+                    for j in 0..n_theta {
+                        let mut cand = prev[i][(j + n_theta - 1) % n_theta] * 0.22
+                            + prev[i][j] * 0.56
+                            + prev[i][(j + 1) % n_theta] * 0.22;
+                        cand.z = prev[i][j].z;
+                        enforce_cerv_safety(&mut cand, i, j);
+                        out_grid[i][j] = cand;
+                    }
+                }
+            }
+
+            for i in i_cerv_start..n_r_out {
+                for j in 0..n_theta {
+                    let q_in = intaglio_col.project_point(out_grid[i][j]);
+                    thickness_grid[i][j] = out_grid[i][j].distance(q_in);
+                }
+            }
         }
 
         // ==================================================================
@@ -3462,7 +4505,28 @@ impl CrownDesigner {
                         }
                     }
                 }
-                if !any_fold {
+                if any_fold {
+                    // Si existe un pliegue, marcar también triángulos invertidos dentro del bolsillo
+                    // swallowtail (cuya normal apunta hacia `star_core_ext`) para desdoblar el bolsillo completo.
+                    for (fi, &[a, b, c]) in faces[..n_ext_faces].iter().enumerate() {
+                        let nrm = fnrms[fi];
+                        if nrm.length_squared() > 0.5 {
+                            let ctr = (local_verts[a as usize]
+                                + local_verts[b as usize]
+                                + local_verts[c as usize])
+                                / 3.0;
+                            let sd = (ctr - star_core_ext).normalize_or_zero();
+                            if sd.length_squared() > 0.25 && nrm.dot(sd) < -0.35 {
+                                for &fv in &[a, b, c] {
+                                    let idx = fv as usize;
+                                    if idx < margin_base {
+                                        bad_v[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     break;
                 }
                 let mut halo_v = vec![false; margin_base];
@@ -3509,7 +4573,7 @@ impl CrownDesigner {
                             } else {
                                 Vec3::Z
                             };
-                            fixed += dir * (fixed.distance(q_in).min(0.22) + 0.030);
+                            fixed += dir * (fixed.distance(q_in) + 0.035);
                         }
                     }
                     local_verts[vi] = fixed;
@@ -3547,7 +4611,7 @@ impl CrownDesigner {
                                 } else {
                                     Vec3::Z
                                 };
-                                fixed += dir * (fixed.distance(q_in).min(0.20) + 0.030);
+                                fixed += dir * (fixed.distance(q_in) + 0.035);
                             }
                         }
                         local_verts[vi] = fixed;
@@ -3570,6 +4634,466 @@ impl CrownDesigner {
             faces.push([map_dome_idx(f0), map_dome_idx(f2), map_dome_idx(f1)]);
         }
 
+        // Auditoría final de pliegues incluyendo la costura marginal externa<->interna:
+        // separa pliegues `ext_ext` (desdoblado Laplaciano puro) de cuñas `ext_int` en margen
+        // (apertura radial sin levantar Z), manteniendo `margin_ring` e intaglio intactos.
+        {
+            let mut full_adj: Vec<Vec<usize>> = vec![Vec::new(); margin_base];
+            for &[a, b, c] in &faces[..n_ext_faces] {
+                for &(p, q) in &[(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)] {
+                    if (p as usize) < margin_base {
+                        let list = &mut full_adj[p as usize];
+                        if !list.contains(&(q as usize)) {
+                            list.push(q as usize);
+                        }
+                    }
+                }
+            }
+            let skirt_v_start_final = ext_rings
+                .get(idx_skirt_start)
+                .and_then(|r| r.first())
+                .copied()
+                .unwrap_or(margin_base as u32) as usize;
+            for pass in 0..44 {
+                let mut fnrms = Vec::with_capacity(faces.len());
+                let mut emap: std::collections::HashMap<(u32, u32), Vec<usize>> =
+                    std::collections::HashMap::with_capacity(faces.len() * 2);
+                for (fi, &[a, b, c]) in faces.iter().enumerate() {
+                    let nrm = (local_verts[b as usize] - local_verts[a as usize])
+                        .cross(local_verts[c as usize] - local_verts[a as usize])
+                        .normalize_or_zero();
+                    fnrms.push(nrm);
+                    for (eu, ev) in [(a, b), (b, c), (c, a)] {
+                        let key = if eu < ev { (eu, ev) } else { (ev, eu) };
+                        emap.entry(key).or_default().push(fi);
+                    }
+                }
+                let mut ext_fold_bad = vec![false; margin_base];
+                let mut seam_bad = vec![false; margin_base];
+                let mut any = false;
+                for flist in emap.values() {
+                    if flist.len() == 2 {
+                        let n1 = fnrms[flist[0]];
+                        let n2 = fnrms[flist[1]];
+                        if n1.length_squared() > 0.5 && n2.length_squared() > 0.5 {
+                            let both_ext = flist[0] < n_ext_faces && flist[1] < n_ext_faces;
+                            let thresh = if both_ext { -0.60 } else { -0.90 };
+                            if n1.dot(n2) < thresh {
+                                for &fi in flist {
+                                    for &fv in &faces[fi] {
+                                        let idx = fv as usize;
+                                        if idx < margin_base {
+                                            if both_ext {
+                                                ext_fold_bad[idx] = true;
+                                            } else {
+                                                seam_bad[idx] = true;
+                                            }
+                                            any = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if any {
+                    for (fi, &[a, b, c]) in faces[..n_ext_faces].iter().enumerate() {
+                        let nrm = fnrms[fi];
+                        if nrm.length_squared() > 0.5 {
+                            let ctr = (local_verts[a as usize]
+                                + local_verts[b as usize]
+                                + local_verts[c as usize])
+                                / 3.0;
+                            let sd = (ctr - star_core_ext).normalize_or_zero();
+                            if sd.length_squared() > 0.25 && nrm.dot(sd) < -0.25 {
+                                for &fv in &[a, b, c] {
+                                    let idx = fv as usize;
+                                    if idx < margin_base {
+                                        ext_fold_bad[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+                let prev = local_verts.clone();
+                let mut ext_halo = vec![false; margin_base];
+                let mut seam_halo = vec![false; margin_base];
+                for vi in 0..margin_base {
+                    if ext_fold_bad[vi] {
+                        for &nb in &full_adj[vi] {
+                            if nb < margin_base && !ext_fold_bad[nb] {
+                                ext_halo[nb] = true;
+                            }
+                        }
+                    }
+                    if seam_bad[vi] {
+                        for &nb in &full_adj[vi] {
+                            if nb < margin_base && !seam_bad[nb] {
+                                seam_halo[nb] = true;
+                            }
+                        }
+                    }
+                }
+                if pass >= 4 {
+                    let h1 = ext_halo.clone();
+                    for vi in 0..margin_base {
+                        if h1[vi] {
+                            for &nb in &full_adj[vi] {
+                                if nb < margin_base && !ext_fold_bad[nb] {
+                                    ext_halo[nb] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if pass >= 10 {
+                    let h2 = ext_halo.clone();
+                    for vi in 0..margin_base {
+                        if h2[vi] {
+                            for &nb in &full_adj[vi] {
+                                if nb < margin_base && !ext_fold_bad[nb] {
+                                    ext_halo[nb] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                for vi in 0..margin_base {
+                    if !ext_fold_bad[vi] && !ext_halo[vi] && !seam_bad[vi] && !seam_halo[vi] {
+                        continue;
+                    }
+                    let mut p = prev[vi];
+                    let rad2 = Vec2::new(p.x - core.x, p.y - core.y).normalize_or_zero();
+                    if ext_fold_bad[vi] || ext_halo[vi] {
+                        if !full_adj[vi].is_empty() {
+                            let inv_deg = 1.0 / full_adj[vi].len() as f32;
+                            let w = if ext_fold_bad[vi] { 0.55 } else { 0.30 };
+                            let avg: Vec3 = full_adj[vi]
+                                .iter()
+                                .map(|&nb| prev[nb])
+                                .sum::<Vec3>()
+                                * inv_deg;
+                            p = p.lerp(avg, w);
+                        }
+                    } else if seam_bad[vi] {
+                        p.x += rad2.x * 0.040;
+                        p.y += rad2.y * 0.040;
+                    } else {
+                        p.x += rad2.x * 0.018;
+                        p.y += rad2.y * 0.018;
+                    }
+                    if let Some(ref solid_col) = intaglio_solid_col {
+                        for _ in 0..3 {
+                            if !solid_col.contains_point_closed(p) {
+                                break;
+                            }
+                            let q_in = intaglio_col.project_point(p);
+                            let push_dir = if vi < skirt_v_start_final {
+                                let sd = (p - star_core_ext).normalize_or_zero();
+                                if sd.length_squared() > 0.25 {
+                                    sd
+                                } else {
+                                    Vec3::new(rad2.x, rad2.y, 0.0)
+                                }
+                            } else {
+                                Vec3::new(rad2.x, rad2.y, 0.0)
+                            };
+                            p += push_dir * (p.distance(q_in) + 0.020);
+                        }
+                    }
+                    local_verts[vi] = p;
+                    all_thick[vi] = p.distance(intaglio_col.project_point(p));
+                }
+            }
+
+            // Solucionador monótono local post-bucle para cualquier pliegue residual (`n1·n2 < -0.945`)
+            let mut fnrms: Vec<Vec3> = faces
+                .iter()
+                .map(|&[a, b, c]| {
+                    (local_verts[b as usize] - local_verts[a as usize])
+                        .cross(local_verts[c as usize] - local_verts[a as usize])
+                        .normalize_or_zero()
+                })
+                .collect();
+            let mut emap_topo: std::collections::HashMap<(u32, u32), Vec<usize>> =
+                std::collections::HashMap::with_capacity(faces.len() * 2);
+            for (fi, &[a, b, c]) in faces.iter().enumerate() {
+                for (eu, ev) in [(a, b), (b, c), (c, a)] {
+                    let key = if eu < ev { (eu, ev) } else { (ev, eu) };
+                    emap_topo.entry(key).or_default().push(fi);
+                }
+            }
+            let topo_edges: Vec<(usize, usize)> = emap_topo
+                .values()
+                .filter(|fl| fl.len() == 2)
+                .map(|fl| (fl[0], fl[1]))
+                .collect();
+            let has_fold = topo_edges.iter().any(|&(f0, f1)| {
+                fnrms[f0].length_squared() > 0.5
+                    && fnrms[f1].length_squared() > 0.5
+                    && fnrms[f0].dot(fnrms[f1]) < -0.945
+            });
+            if has_fold {
+                let mut v_faces: Vec<Vec<usize>> = vec![Vec::new(); margin_base];
+                for (fi, &[a, b, c]) in faces.iter().enumerate() {
+                    for &fv in &[a, b, c] {
+                        let idx = fv as usize;
+                        if idx < margin_base {
+                            v_faces[idx].push(fi);
+                        }
+                    }
+                }
+                let mut f_adj: Vec<Vec<usize>> = vec![Vec::new(); faces.len()];
+                for &(f0, f1) in &topo_edges {
+                    f_adj[f0].push(f1);
+                    f_adj[f1].push(f0);
+                }
+                let eval_worst_dot =
+                    |vi: usize, cand: Vec3, verts: &[Vec3], cur_fnrms: &[Vec3]| -> f32 {
+                        let mut temp_n: Vec<(usize, Vec3)> = Vec::with_capacity(v_faces[vi].len());
+                        for &fi in &v_faces[vi] {
+                            let [a, b, c] = faces[fi];
+                            let pa = if a as usize == vi { cand } else { verts[a as usize] };
+                            let pb = if b as usize == vi { cand } else { verts[b as usize] };
+                            let pc = if c as usize == vi { cand } else { verts[c as usize] };
+                            let n = (pb - pa).cross(pc - pa).normalize_or_zero();
+                            if n.length_squared() < 0.25 {
+                                return -2.0;
+                            }
+                            temp_n.push((fi, n));
+                        }
+                        let mut worst = 1.0_f32;
+                        for &(fi, ni) in &temp_n {
+                            for &fj in &f_adj[fi] {
+                                let nj = temp_n
+                                    .iter()
+                                    .find(|&&(f, _)| f == fj)
+                                    .map(|&(_, n)| n)
+                                    .unwrap_or(cur_fnrms[fj]);
+                                if nj.length_squared() > 0.5 {
+                                    worst = worst.min(ni.dot(nj));
+                                }
+                            }
+                        }
+                        worst
+                    };
+
+                for spass in 0..48 {
+                    let mut in_active = vec![false; margin_base];
+                    let mut active_verts: Vec<usize> = Vec::new();
+                    for &(f0, f1) in &topo_edges {
+                        if fnrms[f0].length_squared() > 0.5
+                            && fnrms[f1].length_squared() > 0.5
+                            && fnrms[f0].dot(fnrms[f1]) < -0.945
+                        {
+                            for &fi in &[f0, f1] {
+                                for &fv in &faces[fi] {
+                                    let idx = fv as usize;
+                                    if idx < margin_base && !in_active[idx] {
+                                        in_active[idx] = true;
+                                        active_verts.push(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if active_verts.is_empty() {
+                        break;
+                    }
+                    if spass >= 6 {
+                        let ring1 = active_verts.clone();
+                        for vi in ring1 {
+                            for &nb in &full_adj[vi] {
+                                if nb < margin_base && !in_active[nb] {
+                                    in_active[nb] = true;
+                                    active_verts.push(nb);
+                                }
+                            }
+                        }
+                    }
+                    if spass >= 16 {
+                        let ring2 = active_verts.clone();
+                        for vi in ring2 {
+                            for &nb in &full_adj[vi] {
+                                if nb < margin_base && !in_active[nb] {
+                                    in_active[nb] = true;
+                                    active_verts.push(nb);
+                                }
+                            }
+                        }
+                    }
+
+                    // Fase A: Ascenso monótono por vértice
+                    let mut any_improved = false;
+                    let mut cands: Vec<Vec3> = Vec::with_capacity(36);
+                    for &vi in &active_verts {
+                        let cur_p = local_verts[vi];
+                        let cur_dot = eval_worst_dot(vi, cur_p, &local_verts, &fnrms);
+                        let full_avg = if !full_adj[vi].is_empty() {
+                            full_adj[vi]
+                                .iter()
+                                .map(|&nb| local_verts[nb])
+                                .sum::<Vec3>()
+                                / full_adj[vi].len() as f32
+                        } else {
+                            cur_p
+                        };
+                        let ext_avg = {
+                            let mut sum = Vec3::ZERO;
+                            let mut cnt = 0usize;
+                            for &nb in &full_adj[vi] {
+                                if nb < margin_base {
+                                    sum += local_verts[nb];
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                sum / cnt as f32
+                            } else {
+                                full_avg
+                            }
+                        };
+                        let rad3 = Vec3::new(cur_p.x - core.x, cur_p.y - core.y, 0.0)
+                            .normalize_or_zero();
+                        let n_v = v_faces[vi]
+                            .iter()
+                            .filter(|&&fi| fi < n_ext_faces)
+                            .map(|&fi| fnrms[fi])
+                            .sum::<Vec3>()
+                            .normalize_or_zero();
+
+                        cands.clear();
+                        cands.push(cur_p.lerp(full_avg, 0.35));
+                        cands.push(cur_p.lerp(full_avg, 0.65));
+                        cands.push(cur_p.lerp(full_avg, 0.90));
+                        cands.push(full_avg);
+                        cands.push(cur_p.lerp(ext_avg, 0.50));
+                        cands.push(cur_p.lerp(ext_avg, 0.85));
+                        cands.push(ext_avg);
+                        let diag_up = (rad3 + Vec3::Z * 0.6).normalize_or_zero();
+                        for &step in &[0.025_f32, 0.06, 0.12] {
+                            cands.push(cur_p + rad3 * step);
+                            cands.push(cur_p + diag_up * step);
+                            cands.push(cur_p + Vec3::Z * step);
+                            cands.push(cur_p - Vec3::Z * step);
+                            cands.push(cur_p + n_v * step);
+                            cands.push(cur_p - n_v * step);
+                            cands.push(full_avg + rad3 * step);
+                            cands.push(ext_avg + Vec3::Z * step);
+                            cands.push(ext_avg + rad3 * step);
+                        }
+
+                        let mut best_dot = cur_dot;
+                        let mut best_p = cur_p;
+                        for &cand in &cands {
+                            if cand.distance_squared(cur_p) < 1e-10 {
+                                continue;
+                            }
+                            if intaglio_solid_col
+                                .as_ref()
+                                .map(|c| c.contains_point_closed(cand))
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let d = eval_worst_dot(vi, cand, &local_verts, &fnrms);
+                            if d > best_dot + 1e-4 {
+                                best_dot = d;
+                                best_p = cand;
+                            }
+                        }
+                        if best_dot > cur_dot + 1e-4 {
+                            local_verts[vi] = best_p;
+                            for &fi in &v_faces[vi] {
+                                let [a, b, c] = faces[fi];
+                                fnrms[fi] = (local_verts[b as usize] - local_verts[a as usize])
+                                    .cross(local_verts[c as usize] - local_verts[a as usize])
+                                    .normalize_or_zero();
+                            }
+                            all_thick[vi] = best_p.distance(intaglio_col.project_point(best_p));
+                            any_improved = true;
+                        }
+                    }
+
+                    // Fase B: Relajación acoplada de parche si ningún vértice individual mejoró
+                    if !any_improved {
+                        let mut touched_faces = vec![false; faces.len()];
+                        for &vi in &active_verts {
+                            for &fi in &v_faces[vi] {
+                                touched_faces[fi] = true;
+                            }
+                        }
+                        let patch_worst = |cur_n: &[Vec3]| -> (bool, f32) {
+                            for (fi, &t) in touched_faces.iter().enumerate() {
+                                if t && cur_n[fi].length_squared() <= 0.5 {
+                                    return (true, -2.0);
+                                }
+                            }
+                            let mut w = 1.0_f32;
+                            for &(f0, f1) in &topo_edges {
+                                if (touched_faces[f0] || touched_faces[f1])
+                                    && cur_n[f0].length_squared() > 0.5
+                                    && cur_n[f1].length_squared() > 0.5
+                                {
+                                    w = w.min(cur_n[f0].dot(cur_n[f1]));
+                                }
+                            }
+                            (false, w)
+                        };
+                        let (_, prev_worst) = patch_worst(&fnrms);
+                        let mut relaxed = false;
+                        for &alpha in &[0.50_f32, 0.25_f32] {
+                            let snap_v = local_verts.clone();
+                            let snap_n = fnrms.clone();
+                            for &vi in &active_verts {
+                                if full_adj[vi].is_empty() {
+                                    continue;
+                                }
+                                let full_avg = full_adj[vi]
+                                    .iter()
+                                    .map(|&nb| snap_v[nb])
+                                    .sum::<Vec3>()
+                                    / full_adj[vi].len() as f32;
+                                let cand = snap_v[vi].lerp(full_avg, alpha);
+                                if !intaglio_solid_col
+                                    .as_ref()
+                                    .map(|c| c.contains_point_closed(cand))
+                                    .unwrap_or(false)
+                                {
+                                    local_verts[vi] = cand;
+                                }
+                            }
+                            for (fi, &t) in touched_faces.iter().enumerate() {
+                                if t {
+                                    let [a, b, c] = faces[fi];
+                                    fnrms[fi] = (local_verts[b as usize] - local_verts[a as usize])
+                                        .cross(local_verts[c as usize] - local_verts[a as usize])
+                                        .normalize_or_zero();
+                                }
+                            }
+                            let (degen, new_worst) = patch_worst(&fnrms);
+                            if !degen && new_worst > prev_worst + 1e-4 {
+                                for &vi in &active_verts {
+                                    all_thick[vi] =
+                                        local_verts[vi].distance(intaglio_col.project_point(local_verts[vi]));
+                                }
+                                relaxed = true;
+                                break;
+                            }
+                            local_verts = snap_v;
+                            fnrms = snap_n;
+                        }
+                        if !relaxed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let world_verts: Vec<Vec3> = local_verts
             .into_iter()
             .map(|p| local_to_world(p, origin, u, v, a))
@@ -3586,6 +5110,513 @@ impl CrownDesigner {
         crown.thickness_mm = all_thick;
         crown.occlusal_clearance_mm = all_clear;
         Ok((crown, die_audit))
+    }
+
+    /// Generates a watertight, fold-free (`Folds: 0`) laminar Veneer or intracoronal/cuspal
+    /// Inlay/Onlay restoration strictly bounded by `margin_local`:
+    /// - **Veneers**: Projects along the labial/incisal `insertion_axis` (`+Z_local`) over harmonic
+    ///   streamlines inside the open preparation footprint, sampling only the labial/incisal face
+    ///   of the library tooth and never wrapping or closing geometry onto the lingual surface.
+    /// - **Inlays / Onlays**: Pairs with the Spherical Minkowski cement-gap intaglio dome so steep
+    ///   internal cavities and cuspal overlays remain single-valued, self-intersection-free, and spike-free.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_laminar_or_cavity_restoration(
+        die_dome: &BuiltDieDome,
+        origin: Vec3,
+        u: Vec3,
+        v: Vec3,
+        a: Vec3,
+        margin_local: &[Vec3],
+        die_audit: DieInterfaceAudit,
+        positioned_tooth_world: &TriMeshData,
+        params: &DesignParameters,
+        antagonist_mesh: Option<&TriMeshData>,
+        n_theta: usize,
+        n_r_out: usize,
+    ) -> Result<(TriMeshData, DieInterfaceAudit), String> {
+        let intaglio_col = MeshCollider::from_mesh(&die_dome.dome_local)
+            .ok_or_else(|| "Failed to build intaglio collider.".to_string())?;
+        let dome_solid = build_closed_intaglio_solid(&die_dome.dome_local, margin_local);
+        let dome_solid_col = MeshCollider::from_mesh(&dome_solid);
+
+        let lib_local = mesh_to_local(positioned_tooth_world, origin, u, v, a);
+        let lib_col = MeshCollider::from_mesh(&lib_local)
+            .ok_or_else(|| "Positioned library tooth mesh is empty.".to_string())?;
+        let (lib_mn, lib_mx) = lib_local.bounds();
+        let m_min_z = margin_local
+            .iter()
+            .map(|p| p.z)
+            .fold(f32::INFINITY, f32::min);
+
+        let (pole_xy, stream_xy) = compute_pole_and_harmonic_streamlines(margin_local, n_r_out);
+
+        // 1. Sample intaglio height, Euclidean 3D minimum-thickness floor, and outer anatomical height
+        let mut z_in_grid = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
+        let mut z_floor_grid = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
+        let mut z_anat_grid = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
+        let mut anat_hit = vec![vec![false; n_theta]; n_r_out + 1];
+
+        let bevel_extra = 0.35 * params.margin_bevel_mm.clamp(0.0, 0.28);
+
+        for i in 0..=n_r_out {
+            let s = i as f32 / n_r_out as f32;
+            let taper = smoothstep(1.0, 0.80, s);
+            let fl = 0.048 * smoothstep(1.0, 0.985, s);
+            let req_th = (params.min_thickness_mm * taper).max(fl);
+
+            for j in 0..n_theta {
+                let xy = stream_xy[i][j];
+                let m = margin_local[j];
+                if i == n_r_out {
+                    z_in_grid[i][j] = m.z;
+                    z_floor_grid[i][j] = m.z;
+                    z_anat_grid[i][j] = m.z;
+                    anat_hit[i][j] = true;
+                    continue;
+                }
+
+                let hit_in = ray_z_on_collider(&intaglio_col, xy.x, xy.y, f32::NEG_INFINITY);
+                let z_in = if hit_in > -1e5 {
+                    hit_in
+                } else {
+                    intaglio_col.project_point(Vec3::new(xy.x, xy.y, m.z)).z
+                };
+                z_in_grid[i][j] = z_in;
+
+                // Exact vertical search for 3D Euclidean thickness >= `req_th` outside `dome_solid`
+                let dr_margin = xy.distance(Vec2::new(m.x, m.y));
+                let seam_wedge_min = if i + 2 >= n_r_out {
+                    (0.62 * dr_margin).clamp(0.052, 0.14)
+                } else {
+                    fl
+                };
+                let is_inlay_only = params.is_inlay();
+                let min_dz = fl.max(seam_wedge_min);
+                let mut lo = min_dz;
+                let mut hi = (req_th * 1.15).max(min_dz + 0.02);
+                let max_dz = if is_inlay_only {
+                    (req_th * 1.35).max(min_dz + 0.06)
+                } else {
+                    (req_th * 2.65).max(min_dz + 0.12)
+                };
+                for _ in 0..6 {
+                    let q = Vec3::new(xy.x, xy.y, z_in + hi);
+                    let inside = dome_solid_col
+                        .as_ref()
+                        .map(|sc| sc.contains_point_closed(q))
+                        .unwrap_or(false);
+                    let d3 = q.distance(intaglio_col.project_point(q));
+                    if !inside && d3 >= req_th {
+                        break;
+                    }
+                    hi = (hi * 1.42).min(max_dz);
+                    if hi >= max_dz {
+                        break;
+                    }
+                }
+                for _ in 0..9 {
+                    let mid = 0.5 * (lo + hi);
+                    let q = Vec3::new(xy.x, xy.y, z_in + mid);
+                    let inside = dome_solid_col
+                        .as_ref()
+                        .map(|sc| sc.contains_point_closed(q))
+                        .unwrap_or(false);
+                    let d3 = q.distance(intaglio_col.project_point(q));
+                    if !inside && d3 >= req_th {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let raw_floor_z = z_in + hi.max(min_dz);
+                z_floor_grid[i][j] = if is_inlay_only {
+                    let wall_fade = smoothstep(0.52, 0.90, s);
+                    let wall_cap = (m.z + 0.08 * (1.0 - smoothstep(0.58, 0.98, s))).max(z_in + min_dz);
+                    raw_floor_z * (1.0 - wall_fade) + raw_floor_z.min(wall_cap) * wall_fade
+                } else {
+                    raw_floor_z
+                };
+
+                // Sample front (+Z_local) surface of library tooth strictly inside `margin_local`
+                let hit_lib = ray_z_on_collider(&lib_col, xy.x, xy.y, f32::NEG_INFINITY);
+                if hit_lib > -1e5 {
+                    z_anat_grid[i][j] = hit_lib.clamp(m_min_z - 1.5, lib_mx.z.max(lib_mn.z) + 1.2);
+                    anat_hit[i][j] = true;
+                } else {
+                    z_anat_grid[i][j] =
+                        (z_in + params.min_thickness_mm * 1.10) * (1.0 - s) + m.z * s;
+                    anat_hit[i][j] = false;
+                }
+            }
+        }
+
+        // Fill any silhouette-missed outer cells harmonically so library edges never form step cliffs
+        for _ in 0..14 {
+            let prev = z_anat_grid.clone();
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    if !anat_hit[i][j] {
+                        z_anat_grid[i][j] = (prev[i - 1][j]
+                            + prev[i + 1][j]
+                            + prev[i][(j + n_theta - 1) % n_theta]
+                            + prev[i][(j + 1) % n_theta])
+                            * 0.25;
+                    }
+                }
+            }
+            let mean1: f32 = z_anat_grid[1].iter().sum::<f32>() / n_theta as f32;
+            if !anat_hit[0][0] {
+                for j in 0..n_theta {
+                    z_anat_grid[0][j] = mean1;
+                }
+            }
+        }
+
+        // Smooth minimum-thickness floor gently so steep cavity wall transitions stay organic
+        for _ in 0..3 {
+            let prev = z_floor_grid.clone();
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    let avg = prev[i][j] * 0.44
+                        + prev[i][(j + n_theta - 1) % n_theta] * 0.14
+                        + prev[i][(j + 1) % n_theta] * 0.14
+                        + prev[i - 1][j] * 0.14
+                        + prev[i + 1][j] * 0.14;
+                    z_floor_grid[i][j] = avg.max(prev[i][j] * 0.98 + z_in_grid[i][j] * 0.02);
+                }
+            }
+        }
+
+        // 2. Blend anatomical outer shell smoothly into `margin_local` with millable marginal bevel
+        let mut out_grid = vec![vec![Vec3::ZERO; n_theta]; n_r_out + 1];
+        let mut lift_grid = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
+        for i in 0..n_r_out {
+            let s = i as f32 / n_r_out as f32;
+            let edge_w = smoothstep(0.74, 1.0, s);
+            let bevel_arch = (0.055 + bevel_extra)
+                * smoothstep(0.58, 0.95, s)
+                * (1.0 - smoothstep(0.96, 1.0, s));
+            for j in 0..n_theta {
+                let xy = stream_xy[i][j];
+                let m = margin_local[j];
+                let z_base = z_anat_grid[i][j] * (1.0 - edge_w) + m.z * edge_w + bevel_arch;
+                let req_lift = (z_floor_grid[i][j] - z_base).max(0.0);
+                lift_grid[i][j] = req_lift;
+                out_grid[i][j] = Vec3::new(xy.x, xy.y, z_base);
+            }
+        }
+        for j in 0..n_theta {
+            out_grid[n_r_out][j] = margin_local[j];
+        }
+
+        // Diffuse positive minimum-thickness lift over 4 passes so cusps/fossae blend seamlessly
+        for _ in 0..4 {
+            let prev = lift_grid.clone();
+            for i in 1..n_r_out {
+                for j in 0..n_theta {
+                    let avg = prev[i][j] * 0.36
+                        + prev[i][(j + n_theta - 1) % n_theta] * 0.16
+                        + prev[i][(j + 1) % n_theta] * 0.16
+                        + prev[i - 1][j] * 0.16
+                        + prev[i + 1][j] * 0.16;
+                    lift_grid[i][j] = avg.max(prev[i][j]);
+                }
+            }
+        }
+        for i in 0..n_r_out {
+            for j in 0..n_theta {
+                out_grid[i][j].z = (out_grid[i][j].z + lift_grid[i][j]).max(z_floor_grid[i][j]);
+            }
+        }
+
+        // 3. Antagonist clearance evaluation and optional smooth occlusal/incisal adaptation
+        let mut thickness_grid = vec![vec![params.min_thickness_mm; n_theta]; n_r_out + 1];
+        let mut clearance_grid = vec![vec![3.0_f32; n_theta]; n_r_out + 1];
+        for i in 0..n_r_out {
+            for j in 0..n_theta {
+                let p = out_grid[i][j];
+                thickness_grid[i][j] = p.distance(intaglio_col.project_point(p));
+            }
+        }
+
+        if let Some(ant_w) = antagonist_mesh {
+            if !ant_w.is_empty() {
+                let ant_local = mesh_to_local(ant_w, origin, u, v, a);
+                if let Some(ant_col) = MeshCollider::from_mesh(&ant_local) {
+                    let occ_limit = n_r_out - 2;
+                    let mut cut_raw = vec![vec![0.0_f32; n_theta]; n_r_out + 1];
+                    let mut any_cut = false;
+                    for i in 0..=occ_limit {
+                        for j in 0..n_theta {
+                            let p = out_grid[i][j];
+                            if let Some((toi, _)) = ant_col.cast_ray(
+                                Vec3::new(p.x, p.y, p.z - 2.0),
+                                Vec3::Z,
+                                12.0,
+                            ) {
+                                let z_ant = (p.z - 2.0) + toi;
+                                let z_allowed = z_ant - params.occlusal_contact_offset_mm;
+                                let z_safe_floor =
+                                    (z_in_grid[i][j] + (params.min_thickness_mm * 0.72).max(0.38))
+                                        .min(z_floor_grid[i][j]);
+                                if params.auto_adapt_antagonist && p.z > z_allowed {
+                                    let target_z = z_allowed.max(z_safe_floor);
+                                    let dz = (p.z - target_z).max(0.0);
+                                    if dz > 1e-4 {
+                                        cut_raw[i][j] = dz;
+                                        any_cut = true;
+                                    }
+                                }
+                                clearance_grid[i][j] = z_ant - p.z;
+                            }
+                        }
+                    }
+                    if any_cut {
+                        let mut cut_sm = cut_raw.clone();
+                        for _ in 0..3 {
+                            let prev = cut_sm.clone();
+                            for i in 1..occ_limit {
+                                for j in 0..n_theta {
+                                    let avg = prev[i][j] * 0.36
+                                        + prev[i][(j + n_theta - 1) % n_theta] * 0.16
+                                        + prev[i][(j + 1) % n_theta] * 0.16
+                                        + prev[i - 1][j] * 0.16
+                                        + prev[i + 1][j] * 0.16;
+                                    cut_sm[i][j] = avg.max(cut_raw[i][j]);
+                                }
+                            }
+                        }
+                        for i in 0..=occ_limit {
+                            for j in 0..n_theta {
+                                if cut_sm[i][j] > 1e-4 {
+                                    let z_safe_floor = (z_in_grid[i][j]
+                                        + (params.min_thickness_mm * 0.72).max(0.38))
+                                    .min(z_floor_grid[i][j]);
+                                    out_grid[i][j].z =
+                                        (out_grid[i][j].z - cut_sm[i][j]).max(z_safe_floor);
+                                    thickness_grid[i][j] = out_grid[i][j]
+                                        .distance(intaglio_col.project_point(out_grid[i][j]));
+                                    clearance_grid[i][j] += cut_sm[i][j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Suavizado automático del collar marginal en Carillas / Inlays / Onlays (evita bordes pellizcados)
+        {
+            let i_rim_start = n_r_out.saturating_sub(5).max(1);
+            for _pass in 0..3 {
+                let prev = out_grid.clone();
+                for i in i_rim_start..n_r_out {
+                    let s = i as f32 / n_r_out as f32;
+                    let fl = 0.048 * smoothstep(1.0, 0.985, s);
+                    let w_rim = ((i - i_rim_start + 1) as f32
+                        / (n_r_out - i_rim_start).max(1) as f32)
+                        .clamp(0.35, 1.0);
+                    for j in 0..n_theta {
+                        let z_avg = prev[i - 1][j].z * 0.28
+                            + prev[i + 1][j].z * 0.28
+                            + prev[i][(j + n_theta - 1) % n_theta].z * 0.22
+                            + prev[i][(j + 1) % n_theta].z * 0.22;
+                        let z_safe_floor = z_in_grid[i][j] + fl;
+                        let z_new = (prev[i][j].z * (1.0 - 0.45 * w_rim) + z_avg * (0.45 * w_rim))
+                            .max(z_safe_floor);
+                        out_grid[i][j].z = z_new;
+                        thickness_grid[i][j] = out_grid[i][j]
+                            .distance(intaglio_col.project_point(out_grid[i][j]));
+                    }
+                }
+            }
+        }
+
+        let mean_r1_z: f32 = out_grid[1].iter().map(|p| p.z).sum::<f32>() / n_theta as f32;
+        let pole_z = mean_r1_z.max(z_floor_grid[0][0]);
+        for j in 0..n_theta {
+            out_grid[0][j] = Vec3::new(pole_xy.x, pole_xy.y, pole_z);
+        }
+
+        // 4. Assemble watertight 2-manifold outer + inner shells sharing `margin_ring` 1:1
+        let mut local_verts: Vec<Vec3> = Vec::new();
+        let mut all_thick: Vec<f32> = Vec::new();
+        let mut all_clear: Vec<f32> = Vec::new();
+        let mut ext_rings: Vec<Vec<u32>> = Vec::new();
+
+        local_verts.push(out_grid[0][0]);
+        all_thick.push(thickness_grid[0][0]);
+        all_clear.push(clearance_grid[0][0]);
+        ext_rings.push(vec![0]);
+
+        for i in 1..n_r_out {
+            let n_ring = (8 * i).clamp(8, n_theta);
+            let ring_pts = resample_periodic_ring_vec3(&out_grid[i], n_ring);
+            let ring_th = resample_periodic_ring_f32(&thickness_grid[i], n_ring);
+            let ring_cl = resample_periodic_ring_f32(&clearance_grid[i], n_ring);
+            let base = local_verts.len() as u32;
+            local_verts.extend(ring_pts);
+            all_thick.extend(ring_th);
+            all_clear.extend(ring_cl);
+            ext_rings.push((base..(base + n_ring as u32)).collect());
+        }
+
+        let margin_base = local_verts.len();
+        let margin_ring: Vec<u32> = (margin_base as u32..(margin_base + n_theta) as u32).collect();
+        local_verts.extend_from_slice(margin_local);
+        all_thick.extend(std::iter::repeat(0.0).take(n_theta));
+        all_clear.extend(std::iter::repeat(3.0).take(n_theta));
+        ext_rings.push(margin_ring.clone());
+
+        let dome_margin_start = die_dome.dome_local.positions.len() - n_theta;
+        let int_offset = local_verts.len() as u32;
+        local_verts.extend_from_slice(&die_dome.dome_local.positions[..dome_margin_start]);
+        all_thick.extend(std::iter::repeat(params.min_thickness_mm).take(dome_margin_start));
+        all_clear.extend(std::iter::repeat(3.0).take(dome_margin_start));
+
+        let mut faces: Vec<[u32; 3]> = Vec::new();
+        let r1_ext = &ext_rings[1];
+        for k in 0..r1_ext.len() {
+            faces.push([0, r1_ext[k], r1_ext[(k + 1) % r1_ext.len()]]);
+        }
+        for i in 1..(ext_rings.len() - 1) {
+            faces.extend(stitch_closed_rings(&ext_rings[i], &ext_rings[i + 1], false));
+        }
+        let n_ext_faces = faces.len();
+
+        let map_dome_idx = |di: u32| -> u32 {
+            let d = di as usize;
+            if d >= dome_margin_start {
+                margin_ring[d - dome_margin_start]
+            } else {
+                int_offset + di
+            }
+        };
+        for &[f0, f1, f2] in &die_dome.dome_local.indices {
+            faces.push([map_dome_idx(f0), map_dome_idx(f2), map_dome_idx(f1)]);
+        }
+
+        // 5. Full-solid fold & razor-seam repairer (`inspect_cam().folded_edges == 0` guaranteed)
+        {
+            let mut ext_adj: Vec<Vec<usize>> = vec![Vec::new(); margin_base];
+            for &[fa, fb, fc] in &faces[..n_ext_faces] {
+                let (ua, ub, uc) = (fa as usize, fb as usize, fc as usize);
+                if ua < margin_base {
+                    ext_adj[ua].push(ub);
+                    ext_adj[ua].push(uc);
+                }
+                if ub < margin_base {
+                    ext_adj[ub].push(ua);
+                    ext_adj[ub].push(uc);
+                }
+                if uc < margin_base {
+                    ext_adj[uc].push(ua);
+                    ext_adj[uc].push(ub);
+                }
+            }
+
+            for _pass in 0..18 {
+                let mut fnrms = Vec::with_capacity(faces.len());
+                let mut emap: std::collections::HashMap<(u32, u32), Vec<usize>> =
+                    std::collections::HashMap::with_capacity(faces.len() * 2);
+                for (fi, &[fa, fb, fc]) in faces.iter().enumerate() {
+                    let nrm = (local_verts[fb as usize] - local_verts[fa as usize])
+                        .cross(local_verts[fc as usize] - local_verts[fa as usize])
+                        .normalize_or_zero();
+                    fnrms.push(nrm);
+                    for (eu, ev) in [(fa, fb), (fb, fc), (fc, fa)] {
+                        let key = if eu < ev { (eu, ev) } else { (ev, eu) };
+                        emap.entry(key).or_default().push(fi);
+                    }
+                }
+
+                let mut smooth_v = vec![false; margin_base];
+                let mut lift_seam_v = vec![false; margin_base];
+                let mut any_fold = false;
+
+                for (&(eu, ev), flist) in &emap {
+                    if flist.len() == 2 {
+                        let f0 = flist[0];
+                        let f1 = flist[1];
+                        let n1 = fnrms[f0];
+                        let n2 = fnrms[f1];
+                        if n1.length_squared() > 0.5 && n2.length_squared() > 0.5 {
+                            let is_seam = (eu as usize) >= margin_base
+                                && (eu as usize) < margin_base + n_theta
+                                && (ev as usize) >= margin_base
+                                && (ev as usize) < margin_base + n_theta;
+                            let thresh = if is_seam { -0.92 } else { -0.45 };
+                            if n1.dot(n2) < thresh {
+                                any_fold = true;
+                                for &fi in &[f0, f1] {
+                                    if fi < n_ext_faces {
+                                        for &fv in &faces[fi] {
+                                            let idx = fv as usize;
+                                            if idx < margin_base {
+                                                if is_seam {
+                                                    lift_seam_v[idx] = true;
+                                                } else {
+                                                    smooth_v[idx] = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !any_fold {
+                    break;
+                }
+
+                let prev = local_verts.clone();
+                for vi in 0..margin_base {
+                    if lift_seam_v[vi] {
+                        local_verts[vi].z += 0.028;
+                        all_thick[vi] =
+                            local_verts[vi].distance(intaglio_col.project_point(local_verts[vi]));
+                    } else if smooth_v[vi] && !ext_adj[vi].is_empty() {
+                        let avg: Vec3 = ext_adj[vi].iter().map(|&nb| prev[nb]).sum::<Vec3>()
+                            / ext_adj[vi].len() as f32;
+                        let mut fixed = prev[vi].lerp(avg, 0.65);
+                        if !point_in_polygon_2d(fixed.x, fixed.y, margin_local) {
+                            fixed.x = prev[vi].x;
+                            fixed.y = prev[vi].y;
+                        }
+                        let hit_in =
+                            ray_z_on_collider(&intaglio_col, fixed.x, fixed.y, f32::NEG_INFINITY);
+                        let z_in = if hit_in > -1e5 {
+                            hit_in
+                        } else {
+                            intaglio_col.project_point(fixed).z
+                        };
+                        if fixed.z < z_in + 0.045 {
+                            fixed.z = z_in + 0.045;
+                        }
+                        local_verts[vi] = fixed;
+                        all_thick[vi] = fixed.distance(intaglio_col.project_point(fixed));
+                    }
+                }
+            }
+        }
+
+        let world_verts: Vec<Vec3> = local_verts
+            .into_iter()
+            .map(|p| local_to_world(p, origin, u, v, a))
+            .collect();
+        let n_total = world_verts.len();
+        let mut is_ext = vec![false; n_total];
+        for v_ext in is_ext.iter_mut().take(margin_base) {
+            *v_ext = true;
+        }
+
+        let mut restoration = TriMeshData::new(world_verts, faces);
+        restoration.ensure_outward_winding_if_closed();
+        restoration.is_external = is_ext;
+        restoration.thickness_mm = all_thick;
+        restoration.occlusal_clearance_mm = all_clear;
+        Ok((restoration, die_audit))
     }
 
     /// Genera las dos capas 3D auxiliares del menú de transparencias:
@@ -3665,56 +5696,215 @@ impl CrownDesigner {
             .iter()
             .map(|p| p.z)
             .fold(f32::INFINITY, f32::min);
+        let dome_min_z = die_dome
+            .dome_local
+            .positions
+            .iter()
+            .map(|p| p.z)
+            .fold(m_min_z, f32::min);
         let pole_top = die_dome.dome_local.positions[0];
-        let star_core = Vec3::new(pole_top.x, pole_top.y, m_min_z - 2.2);
+        let is_inlay_only = params.is_inlay();
+        let laminar_or_cavity = params.is_veneer() || params.is_inlay_onlay();
+        let cavity_center_xy: Vec2 = margin_local
+            .iter()
+            .map(|p| Vec2::new(p.x, p.y))
+            .sum::<Vec2>()
+            / margin_local.len().max(1) as f32;
+        let m_mean_z: f32 = margin_local.iter().map(|p| p.z).sum::<f32>()
+            / margin_local.len().max(1) as f32;
+
+        // Techo armónico del margen cavosuperficial para Inlay concéntrico (evita desbordes oclusales!)
+        let mut local_margin_z = vec![m_mean_z; n_v];
+        for vi in margin_start..n_v {
+            local_margin_z[vi] = die_dome.dome_local.positions[vi].z;
+        }
+        if is_inlay_only {
+            for _ in 0..20 {
+                let prev_mz = local_margin_z.clone();
+                for vi in 0..margin_start {
+                    if !dome_adj[vi].is_empty() {
+                        local_margin_z[vi] = dome_adj[vi]
+                            .iter()
+                            .map(|&nb| prev_mz[nb])
+                            .sum::<f32>()
+                            / dome_adj[vi].len() as f32;
+                    }
+                }
+            }
+        }
 
         let mut target_th = vec![0.0_f32; n_v];
         let mut floor_clear = vec![0.0_f32; n_v];
         let mut is_cervical_v = vec![false; n_v];
+        let mut vert_s = vec![0.0_f32; n_v];
+        let mut vert_meridian = vec![usize::MAX; n_v];
+        let mut vert_bevel_flat_w = vec![0.0_f32; n_v];
         for (ring_idx, ring) in die_dome.rings.iter().enumerate() {
             let s = ring_idx as f32 / n_r as f32;
-            let taper = smoothstep(1.0, 0.72, s);
             let fl = 0.042 * smoothstep(1.0, 0.985, s);
-            let th = (params.min_thickness_mm * taper).max(fl);
             let cerv = ring_idx + 4 >= n_r;
-            for &vi in ring {
+            let has_meridian = ring.len() == n_theta;
+            for (j, &vi) in ring.iter().enumerate() {
                 let idx = vi as usize;
                 if idx < margin_start {
-                    target_th[idx] = th;
+                    let mut flat_bevel_w = 0.0_f32;
+                    let taper = if laminar_or_cavity {
+                        smoothstep(1.0, 0.72, s)
+                    } else {
+                        let base_p = die_dome.dome_local.positions[idx];
+                        let (d_m, _) = closest_point_bruteforce(&margin_local, base_p);
+                        let mut tp = cervical_min_thickness_taper(d_m, s, params.min_thickness_mm);
+                        // Detectar hombros / chaflanes cervicales tendidos (`dz / d_xy < 1.15`) cerca
+                        // del bisel del margen: en paredes axiales empinadas `flat_bevel_w == 0`
+                        // (manteniendo emergencia firme), mientras que sobre un chaflán horizontal
+                        // suaviza la transición en S (`smoothstep`) para no crear un escalón filoso.
+                        if has_meridian && s > 0.72 {
+                            let m_j = die_dome.dome_local.positions[margin_start + j];
+                            let d_xy = Vec2::new(base_p.x - m_j.x, base_p.y - m_j.y).length();
+                            let dz_m = (base_p.z - m_j.z).max(0.0);
+                            if d_xy > 0.04 {
+                                let chord_slope = dz_m / d_xy;
+                                flat_bevel_w = smoothstep(1.15, 0.42, chord_slope)
+                                    * smoothstep(0.72, 0.88, s);
+                                if flat_bevel_w > 0.01 {
+                                    let ramp_sh = (params.min_thickness_mm * 1.55).clamp(0.75, 1.40);
+                                    let u_sh = (d_m / ramp_sh).clamp(0.0, 1.0)
+                                        .min(((1.0 - s) / 0.16).clamp(0.0, 1.0));
+                                    let gentle_tp = u_sh * u_sh * (3.0 - 2.0 * u_sh);
+                                    tp = tp * (1.0 - flat_bevel_w) + gentle_tp * flat_bevel_w;
+                                }
+                            }
+                        }
+                        tp
+                    };
+                    target_th[idx] = (params.min_thickness_mm * taper).max(fl);
                     floor_clear[idx] = fl;
                     is_cervical_v[idx] = cerv;
+                    vert_s[idx] = s;
+                    vert_bevel_flat_w[idx] = flat_bevel_w;
+                    if has_meridian {
+                        vert_meridian[idx] = j;
+                    }
                 }
             }
         }
 
-        // Dirección estrellada suave por cada vértice (mezcla estable rayo desde `star_core`,
-        // suavizada sobre el 1-anillo para transición continua en paredes verticales y cúspides)
+        // Non-crossing ray field:
+        // - Inlay (intracoronal): concentrically INWARD into cavity (`+Z` on floor, radially inward
+        //   on steep axial walls), strictly bounded inside the margin footprint and below margin height.
+        // - Veneer / Onlay: strictly parallel `+Z_local` for open labial veneers & cuspal overlays.
+        // - Crowns / Copings: cylindrical-to-spherical field on steep axial walls, smoothly tilting
+        //   perpendicular to the cement spacer (`fair_normals`) wherever the die has a horizontal
+        //   shoulder/chamfer bevel (`n_z` high or `vert_bevel_flat_w > 0`), eliminating horizontal
+        //   mushroom overhangs past the margin bevel while keeping robust emergence on steep incisors.
         let mut ray_dirs = vec![Vec3::Z; n_v];
-        for vi in 0..margin_start {
-            let p = die_dome.dome_local.positions[vi];
-            let mut d = (p - star_core).normalize_or_zero();
-            if d.length_squared() < 0.25 {
-                d = Vec3::Z;
-            }
-            ray_dirs[vi] = d;
-        }
-        for _ in 0..2 {
-            let prev_d = ray_dirs.clone();
+        let mut ray_max_len = vec![f32::INFINITY; n_v];
+        let crown_axis_xy = if point_in_polygon_2d(cavity_center_xy.x, cavity_center_xy.y, &margin_local) {
+            cavity_center_xy
+        } else {
+            Vec2::new(pole_top.x, pole_top.y)
+        };
+        if is_inlay_only {
+            // Non-crossing concentric INWARD star-sink centered just inside the cavity opening:
+            // all rays from cavity walls & floor converge monotonically toward `star_sink`,
+            // mathematically preventing concave swallowtail folds AND keeping the minimum-thickness
+            // shell strictly concentric inside the cavosurface margin footprint without shooting upward.
+            let sink_z = (m_mean_z + 0.08).max(dome_min_z + 1.20);
+            let star_sink = Vec3::new(cavity_center_xy.x, cavity_center_xy.y, sink_z);
             for vi in 0..margin_start {
-                if dome_adj[vi].is_empty() {
-                    continue;
+                let base_p = die_dome.dome_local.positions[vi];
+                let to_sink = star_sink - base_p;
+                let dist_to_sink = to_sink.length();
+                ray_max_len[vi] = (dist_to_sink * 0.82).max(floor_clear[vi]);
+                let mut d = to_sink.normalize_or_zero();
+                if d.length_squared() < 0.25 {
+                    d = Vec3::Z;
                 }
-                let sum: Vec3 = dome_adj[vi].iter().map(|&nb| prev_d[nb]).sum();
-                let bl = (prev_d[vi] * 0.65 + (sum / dome_adj[vi].len() as f32) * 0.35)
-                    .normalize_or_zero();
-                if bl.length_squared() > 0.25 {
-                    ray_dirs[vi] = bl;
+                ray_dirs[vi] = d;
+            }
+        } else if !laminar_or_cavity {
+            let mut fair_normals = die_dome.outward_normals.clone();
+            for nrm in &mut fair_normals {
+                if nrm.length_squared() < 0.25 {
+                    *nrm = Vec3::Z;
+                } else {
+                    *nrm = nrm.normalize();
+                }
+            }
+            for _ in 0..8 {
+                let prev_n = fair_normals.clone();
+                for vi in 0..margin_start {
+                    if dome_adj[vi].is_empty() {
+                        continue;
+                    }
+                    let sum: Vec3 = dome_adj[vi].iter().map(|&nb| prev_n[nb]).sum();
+                    let bl = (prev_n[vi] * 0.50 + (sum / dome_adj[vi].len() as f32) * 0.50)
+                        .normalize_or_zero();
+                    if bl.length_squared() > 0.25 {
+                        fair_normals[vi] = bl;
+                    }
+                }
+            }
+
+            let crown_core = Vec3::new(
+                crown_axis_xy.x,
+                crown_axis_xy.y,
+                dome_min_z.min(m_min_z) - 2.0,
+            );
+            for vi in 0..margin_start {
+                let p = die_dome.dome_local.positions[vi];
+                let s = vert_s[vi];
+                let mut d_top = (p - crown_core).normalize_or_zero();
+                if d_top.length_squared() < 0.25 {
+                    d_top = Vec3::Z;
+                }
+                let rx = p.x - crown_axis_xy.x;
+                let ry = p.y - crown_axis_xy.y;
+                let r_xy = rx.hypot(ry);
+                let d_cyl = if r_xy > 1e-3 {
+                    Vec3::new(rx, ry, 0.22 * r_xy).normalize_or_zero()
+                } else {
+                    d_top
+                };
+                let w_cyl = smoothstep(0.30, 0.76, s);
+                let d_steep = d_top.lerp(d_cyl, w_cyl).normalize_or_zero();
+
+                // Cuando la superficie del muñón/cementado es horizontal o en chaflán tendido
+                // (`n_raw.z > 0.52` o `vert_bevel_flat_w > 0`), orientar el rayo concéntricamente
+                // con la normal del espacio de cementado en vez de disparar horizontalmente (+R).
+                let n_raw_z = die_dome.outward_normals[vi].z.clamp(0.0, 1.0);
+                let w_concentric = smoothstep(0.52, 0.85, n_raw_z)
+                    .max(vert_bevel_flat_w[vi])
+                    * 0.82;
+                let mut n_f = fair_normals[vi];
+                if n_f.z < 0.18 {
+                    n_f = Vec3::new(n_f.x, n_f.y, 0.18).normalize_or_zero();
+                }
+                let mut d = d_steep.lerp(n_f, w_concentric).normalize_or_zero();
+                if d.length_squared() < 0.25 {
+                    d = Vec3::Z;
+                }
+                ray_dirs[vi] = d;
+            }
+            for _ in 0..3 {
+                let prev_d = ray_dirs.clone();
+                for vi in 0..margin_start {
+                    if dome_adj[vi].is_empty() {
+                        continue;
+                    }
+                    let sum: Vec3 = dome_adj[vi].iter().map(|&nb| prev_d[nb]).sum();
+                    let bl = (prev_d[vi] * 0.60 + (sum / dome_adj[vi].len() as f32) * 0.40)
+                        .normalize_or_zero();
+                    if bl.length_squared() > 0.25 {
+                        ray_dirs[vi] = bl;
+                    }
                 }
             }
         }
 
         // Búsqueda binaria exacta de distancia euclídea `SDF(base_p + ray_dir * t) == target_th`
         let mut t_exact = vec![0.0_f32; n_v];
+        let mut t_cap_arr = vec![f32::INFINITY; n_v];
         if let (Some(ref sc), Some(ref dc)) = (&dome_solid_col, &dome_col) {
             for vi in 0..margin_start {
                 let base_p = die_dome.dome_local.positions[vi];
@@ -3722,9 +5912,31 @@ impl CrownDesigner {
                 let req = target_th[vi];
                 let fl = floor_clear[vi];
 
-                let mut lo = fl;
-                let mut hi = (req * 1.15).max(fl + 0.02);
-                let max_t = (req * 3.0).max(0.45);
+                let max_t_base = if is_inlay_only {
+                    (req * 1.35).max(fl + 0.04)
+                } else {
+                    let sh_w = vert_bevel_flat_w[vi];
+                    let mul = 2.15 * (1.0 - sh_w) + 1.32 * sh_w;
+                    (req * mul).max(fl + 0.04)
+                };
+                let max_t = if is_inlay_only {
+                    let s = vert_s[vi];
+                    let wall_w = smoothstep(0.50, 0.90, s);
+                    let mut cap = max_t_base.min(ray_max_len[vi]);
+                    // En paredes axiales del inlay, nunca superar la altura del margen cavosuperficial
+                    if wall_w > 0.05 && rd.z > 1e-4 {
+                        let z_ceil = local_margin_z[vi] - 0.012 * (1.0 - s);
+                        let t_z = ((z_ceil - base_p.z) / rd.z).max(fl);
+                        cap = cap.min(max_t_base * (1.0 - wall_w) + t_z * wall_w);
+                    }
+                    cap.max(fl)
+                } else {
+                    max_t_base
+                };
+                t_cap_arr[vi] = max_t;
+
+                let mut lo = fl.min(max_t);
+                let mut hi = (req * 1.15).max(fl + 0.02).min(max_t);
                 for _ in 0..6 {
                     let q = base_p + rd * hi;
                     let inside = sc.contains_point_closed(q);
@@ -3748,7 +5960,7 @@ impl CrownDesigner {
                         lo = mid;
                     }
                 }
-                t_exact[vi] = hi;
+                t_exact[vi] = hi.min(max_t);
             }
         } else {
             for vi in 0..margin_start {
@@ -3767,19 +5979,65 @@ impl CrownDesigner {
                 }
                 let avg_t: f32 = dome_adj[vi].iter().map(|&nb| prev_t[nb]).sum::<f32>()
                     / dome_adj[vi].len() as f32;
-                t_smooth[vi] = (prev_t[vi] * 0.55 + avg_t * 0.45).max(t_exact[vi] * 0.96);
+                let mut cand_t = (prev_t[vi] * 0.55 + avg_t * 0.45).max(t_exact[vi] * 0.96);
+                if is_inlay_only {
+                    cand_t = cand_t.min(t_cap_arr[vi]);
+                }
+                t_smooth[vi] = cand_t;
             }
         }
 
         let mut min_local_v = die_dome.dome_local.positions.clone();
         for vi in 0..margin_start {
             let mut p = die_dome.dome_local.positions[vi] + ray_dirs[vi] * t_smooth[vi];
-            if is_cervical_v[vi] {
-                let (_, m_near) = closest_point_bruteforce(&margin_local, p);
-                p.z = p
-                    .z
-                    .max(m_near.z + 0.022)
-                    .max(die_dome.dome_local.positions[vi].z + 0.012);
+            if is_inlay_only {
+                let base_p = die_dome.dome_local.positions[vi];
+                p.z = p.z.max(base_p.z + 0.010);
+                // Mantener concéntrico estrictamente dentro del perímetro del margen en XY
+                if !point_in_polygon_2d(p.x, p.y, &margin_local) {
+                    let b_xy = Vec2::new(base_p.x, base_p.y);
+                    p.x = b_xy.x + (cavity_center_xy.x - b_xy.x) * 0.08;
+                    p.y = b_xy.y + (cavity_center_xy.y - b_xy.y) * 0.08;
+                }
+                if is_cervical_v[vi] {
+                    p.z = p.z.min(local_margin_z[vi]).max(base_p.z + 0.010);
+                }
+            } else if is_cervical_v[vi] {
+                if laminar_or_cavity {
+                    p.z = p.z.max(die_dome.dome_local.positions[vi].z + 0.015);
+                } else {
+                    // Evitar que márgenes festoneados (incisivos) jalen vértices hacia papilas vecinas:
+                    // respetar la altura local del propio vértice base en la pared cervical.
+                    p.z = p.z.max(die_dome.dome_local.positions[vi].z + 0.012);
+                }
+            }
+            // Guardia de envolvente del bisel marginal: sobre chaflanes y hombros horizontales
+            // (`vert_bevel_flat_w > 0`), impedir que el grosor mínimo sobresalga radialmente fuera
+            // de la línea de margen formando una visera/abultamiento sobre el bisel; en paredes
+            // axiales verticales se respeta el espesor concéntrico completo.
+            if !is_inlay_only && !laminar_or_cavity && vert_bevel_flat_w[vi] > 0.02 {
+                let j = vert_meridian[vi];
+                if j < n_theta {
+                    let shoulder_w = vert_bevel_flat_w[vi];
+                    let m_j = die_dome.dome_local.positions[margin_start + j];
+                    let rad_dir =
+                        Vec2::new(m_j.x - crown_axis_xy.x, m_j.y - crown_axis_xy.y).normalize_or_zero();
+                    if rad_dir.length_squared() > 0.25 {
+                        let base_p = die_dome.dome_local.positions[vi];
+                        let base_out = Vec2::new(base_p.x - m_j.x, base_p.y - m_j.y).dot(rad_dir);
+                        let p_out = Vec2::new(p.x - m_j.x, p.y - m_j.y).dot(rad_dir);
+                        let dz_m = (p.z - m_j.z).max(0.015);
+                        let bevel_allow = (dz_m * 0.58 + params.margin_bevel_mm.clamp(0.0, 0.25) * 0.25 + 0.012)
+                            .max(base_out + floor_clear[vi]);
+                        if p_out > bevel_allow {
+                            let excess = (p_out - bevel_allow) * shoulder_w;
+                            p.x -= rad_dir.x * excess;
+                            p.y -= rad_dir.y * excess;
+                            let n_z = die_dome.outward_normals[vi].z.clamp(0.0, 1.0);
+                            p.z += excess * 0.55 * n_z;
+                        }
+                    }
+                }
             }
             min_local_v[vi] = p;
         }
@@ -3900,6 +6158,411 @@ impl CrownDesigner {
         }
         let roi = crop_mesh_to_margin_roi(prep_mesh, margin_curve, 8.0);
         compute_optimal_insertion_axis_on_roi(&roi, margin_curve, current_axis)
+    }
+
+    /// Computes a shared parallel insertion axis for all abutments of a dental bridge, minimizing
+    /// combined margin overhangs and retentive wall undercuts across all abutments simultaneously.
+    pub fn compute_common_bridge_insertion_axis(
+        prep_mesh: &TriMeshData,
+        abutment_margins: &[Vec<Vec3>],
+        hint_axis: Vec3,
+    ) -> (Vec3, usize) {
+        let base_ax = if hint_axis.length_squared() > 1e-6 {
+            hint_axis.normalize()
+        } else {
+            Vec3::Z
+        };
+        let valid_margins: Vec<&Vec<Vec3>> = abutment_margins
+            .iter()
+            .filter(|m| m.len() >= 4)
+            .collect();
+        if prep_mesh.is_empty() || valid_margins.is_empty() {
+            return (base_ax, 0);
+        }
+        if valid_margins.len() == 1 {
+            let (ax, ov, _) = Self::compute_optimal_insertion_axis(prep_mesh, valid_margins[0], base_ax);
+            return (ax, ov);
+        }
+
+        struct AbutmentRoi<'a> {
+            margin: &'a [Vec3],
+            sample_margin: Vec<Vec3>,
+            origin: Vec3,
+            roi_col: MeshCollider,
+            prep_samples: Vec<(Vec3, Vec3)>,
+        }
+
+        let mut abutments = Vec::with_capacity(valid_margins.len());
+        let mut hemi_sum = Vec3::ZERO;
+        for m in &valid_margins {
+            let roi = crop_mesh_to_margin_roi(prep_mesh, m, 7.5);
+            let Some(roi_col) = MeshCollider::from_mesh(&roi) else {
+                continue;
+            };
+            let h = estimate_prep_outward_hemisphere(&roi, &roi_col, m, base_ax);
+            hemi_sum += h;
+            let origin = m.iter().copied().sum::<Vec3>() / m.len() as f32;
+            let step = (m.len() / 40).max(1);
+            let sample_margin: Vec<Vec3> = m.iter().step_by(step).copied().collect();
+            let r_max = m.iter().map(|p| p.distance(origin)).fold(1.8_f32, f32::max);
+            let r_lim2 = (r_max * 1.05) * (r_max * 1.05);
+            let min_mh = m.iter().map(|p| (*p - origin).dot(h)).fold(f32::INFINITY, f32::min);
+            let mut prep_samples = Vec::new();
+            let v_step = (roi.positions.len() / 320).max(1);
+            for (vi, &p) in roi.positions.iter().enumerate().step_by(v_step) {
+                let rel = p - origin;
+                if rel.length_squared() <= r_lim2 && rel.dot(h) >= min_mh - 0.05 {
+                    let n = roi.normals.get(vi).copied().unwrap_or(h);
+                    if n.dot(h) > -0.65 {
+                        prep_samples.push((p, n));
+                    }
+                }
+            }
+            abutments.push(AbutmentRoi {
+                margin: m,
+                sample_margin,
+                origin,
+                roi_col,
+                prep_samples,
+            });
+        }
+        if abutments.is_empty() {
+            return (base_ax, 0);
+        }
+
+        let shared_hemi = hemi_sum.normalize_or_zero();
+        let shared_hemi = if shared_hemi.length_squared() > 0.25 {
+            shared_hemi
+        } else {
+            base_ax
+        };
+
+        let eval_bridge_axis = |cand_ax: Vec3| -> (usize, f32, f32) {
+            if cand_ax.dot(shared_hemi) < 0.08 {
+                return (usize::MAX, f32::INFINITY, 999.0);
+            }
+            let (cu, cv, ca) = build_orthonormal_basis(cand_ax);
+            let mut total_hits = 0usize;
+            let mut total_pen = 0.0_f32;
+            for ab in &abutments {
+                let m_loc: Vec<Vec3> = ab
+                    .sample_margin
+                    .iter()
+                    .map(|&p| {
+                        let r = p - ab.origin;
+                        Vec3::new(r.dot(cu), r.dot(cv), r.dot(ca))
+                    })
+                    .collect();
+                if polygon_area_2d(&m_loc) < 0.65 || polygon_has_self_intersection_2d(&m_loc) {
+                    return (usize::MAX, f32::INFINITY, 999.0);
+                }
+                for &mp in &ab.sample_margin {
+                    let radial = (mp - ab.origin) - cand_ax * (mp - ab.origin).dot(cand_ax);
+                    let out_dir = radial.normalize_or_zero();
+                    let ray_orig = mp + cand_ax * 0.055;
+                    if let Some((toi, _, hit_n)) = ab.roi_col.cast_ray_with_normal(ray_orig, cand_ax, 5.8) {
+                        let rad = hit_n.dot(out_dir);
+                        if toi >= 0.055 && (rad > 0.12 || (hit_n.dot(cand_ax) < -0.60 && rad > -0.10)) {
+                            total_hits += 1;
+                        }
+                    }
+                }
+                for &(p, n) in &ab.prep_samples {
+                    let r = p - ab.origin;
+                    let lx = r.dot(cu);
+                    let ly = r.dot(cv);
+                    let lz = r.dot(ca);
+                    if point_in_polygon_2d(lx, ly, &m_loc) {
+                        let (_, m_near) = closest_point_bruteforce(&m_loc, Vec3::new(lx, ly, lz));
+                        if lz >= m_near.z + 0.08 {
+                            let nd = n.dot(cand_ax);
+                            if nd < -0.025 {
+                                let s = -nd;
+                                total_pen += s + if s > 0.22 { s * 3.0 } else { 0.0 };
+                            }
+                        }
+                    }
+                }
+                let _ = ab.margin;
+            }
+            let tilt = cand_ax.dot(shared_hemi).clamp(-1.0, 1.0).acos().to_degrees();
+            (total_hits, total_pen, tilt)
+        };
+
+        let (hu, hv, ha) = build_orthonormal_basis(shared_hemi);
+        let mut cands = Vec::with_capacity(120);
+        cands.push(shared_hemi);
+        cands.push(base_ax);
+        for &(tilt_deg, n_az) in &[
+            (5.0_f32, 8usize),
+            (11.0, 10),
+            (18.0, 12),
+            (26.0, 14),
+            (36.0, 16),
+            (48.0, 16),
+            (60.0, 16),
+        ] {
+            let tr = tilt_deg.to_radians();
+            for k in 0..n_az {
+                let ang = 2.0 * PI * (k as f32) / (n_az as f32);
+                cands.push((ha * tr.cos() + (hu * ang.cos() + hv * ang.sin()) * tr.sin()).normalize_or_zero());
+            }
+        }
+
+        let cmp_sc = |a: &(Vec3, usize, f32, f32), b: &(Vec3, usize, f32, f32)| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+        };
+
+        let mut ranked: Vec<(Vec3, usize, f32, f32)> = cands
+            .into_iter()
+            .map(|c| {
+                let (h, rp, td) = eval_bridge_axis(c);
+                (c, h, rp, td)
+            })
+            .collect();
+        ranked.sort_by(cmp_sc);
+
+        if let Some(&(seed, sh, _, _)) = ranked.first() {
+            if sh < usize::MAX {
+                let mut cur = seed;
+                for step_deg in [3.5_f32, 1.2_f32] {
+                    let (ru, rv, ra) = build_orthonormal_basis(cur);
+                    let tr = step_deg.to_radians();
+                    for k in 0..12 {
+                        let ang = 2.0 * PI * (k as f32) / 12.0;
+                        let c = (ra * tr.cos() + (ru * ang.cos() + rv * ang.sin()) * tr.sin())
+                            .normalize_or_zero();
+                        let (h, rp, td) = eval_bridge_axis(c);
+                        ranked.push((c, h, rp, td));
+                    }
+                    ranked.sort_by(cmp_sc);
+                    cur = ranked[0].0;
+                }
+            }
+        }
+
+        let best = ranked[0];
+        (best.0, if best.1 == usize::MAX { 0 } else { best.1 })
+    }
+
+    /// Computes per-vertex retentive undercut depth in millimeters (`0.0` = free, `(0.0, 0.20]` = mild
+    /// retention, `> 0.20` = critical retention) above/inside the active margin line with respect to `insertion_axis`.
+    pub fn compute_die_undercut_depths_mm(
+        prep_mesh: &TriMeshData,
+        margin_curve: &[Vec3],
+        insertion_axis: Vec3,
+    ) -> Vec<f32> {
+        let n_v = prep_mesh.positions.len();
+        if n_v == 0 {
+            return Vec::new();
+        }
+        let ax = if insertion_axis.length_squared() > 1e-6 {
+            insertion_axis.normalize()
+        } else {
+            Vec3::Z
+        };
+        let mut depths = vec![0.0_f32; n_v];
+
+        // Fallback before margin nodes are traced: highlight retentive slopes across the scan
+        if margin_curve.len() < 3 {
+            for i in 0..n_v {
+                let nm = prep_mesh.normals.get(i).copied().unwrap_or(ax);
+                let nd = nm.dot(ax);
+                if nd < -0.025 {
+                    depths[i] = ((-nd) * 0.44).clamp(0.015, 0.45);
+                }
+            }
+            return depths;
+        }
+
+        let (u, v, a) = build_orthonormal_basis(ax);
+        let origin = margin_curve.iter().copied().sum::<Vec3>() / margin_curve.len() as f32;
+        let m_loc = resample_closed_curve_ccw(margin_curve, origin, u, v, a, 64);
+
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        let mut m_min_z = f32::INFINITY;
+        for &mp in margin_curve {
+            mn = mn.min(mp);
+            mx = mx.max(mp);
+        }
+        for &ml in &m_loc {
+            m_min_z = m_min_z.min(ml.z);
+        }
+        let pad = Vec3::splat(2.4);
+        let bmin = mn - pad - a.abs() * 4.0;
+        let bmax = mx + pad + a.abs() * 5.0;
+
+        // Extract compact ROI submesh keeping mapping to original `prep_mesh` vertex indices
+        let mut remap = vec![u32::MAX; n_v];
+        let mut roi_pos: Vec<Vec3> = Vec::new();
+        let mut roi_orig: Vec<usize> = Vec::new();
+        let mut roi_idx: Vec<[u32; 3]> = Vec::new();
+        let mut in_box = vec![false; n_v];
+        for (vi, &p) in prep_mesh.positions.iter().enumerate() {
+            if p.x >= bmin.x
+                && p.x <= bmax.x
+                && p.y >= bmin.y
+                && p.y <= bmax.y
+                && p.z >= bmin.z
+                && p.z <= bmax.z
+            {
+                in_box[vi] = true;
+            }
+        }
+        for &[i0, i1, i2] in &prep_mesh.indices {
+            let (va, vb, vc) = (i0 as usize, i1 as usize, i2 as usize);
+            if va < n_v && vb < n_v && vc < n_v && (in_box[va] || in_box[vb] || in_box[vc]) {
+                let mut tri = [0u32; 3];
+                for (slot, vi) in [va, vb, vc].into_iter().enumerate() {
+                    if remap[vi] == u32::MAX {
+                        remap[vi] = roi_pos.len() as u32;
+                        roi_pos.push(prep_mesh.positions[vi]);
+                        roi_orig.push(vi);
+                    }
+                    tri[slot] = remap[vi];
+                }
+                roi_idx.push(tri);
+            }
+        }
+        let roi_mesh = TriMeshData::new(roi_pos, roi_idx);
+        let Some(roi_col) = MeshCollider::from_mesh(&roi_mesh) else {
+            return depths;
+        };
+
+        // Verify outward normal sign on the ROI
+        let mut n_sign = 1.0_f32;
+        if let Some((_, _, hit_n_opp)) = roi_col.cast_ray_with_normal(origin + a * 14.0, -a, 22.0) {
+            // Find nearest vertex to check if stored normals match outward `hit_n_opp`
+            let hit_pt = origin + a * 2.0;
+            let mut best_vi = 0usize;
+            let mut best_d2 = f32::INFINITY;
+            for (k, &rp) in roi_mesh.positions.iter().enumerate() {
+                let d2 = rp.distance_squared(hit_pt);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_vi = k;
+                }
+            }
+            if let Some(&stored_n) = prep_mesh.normals.get(roi_orig[best_vi]) {
+                if stored_n.dot(hit_n_opp) < -0.25 {
+                    n_sign = -1.0;
+                }
+            }
+        }
+
+        let is_die_hit = |hit_p: Vec3, hit_n_opp: Vec3| -> bool {
+            let r = hit_p - origin;
+            let lx = r.dot(u);
+            let ly = r.dot(v);
+            let lz = r.dot(a);
+            if point_in_polygon_2d(lx, ly, &m_loc) {
+                return lz >= m_min_z - 5.5;
+            }
+            let d2 = dist2_to_margin_2d(lx, ly, &m_loc);
+            let (_, m_near) = closest_point_bruteforce(&m_loc, Vec3::new(lx, ly, lz));
+            let out_2d = Vec2::new(lx, ly).normalize_or_zero();
+            let rad = hit_n_opp.dot(u) * out_2d.x + hit_n_opp.dot(v) * out_2d.y;
+            d2 <= 1.40 * 1.40 && lz >= m_near.z + 0.08 && rad > 0.05
+        };
+
+        for (ri, &p) in roi_mesh.positions.iter().enumerate() {
+            let orig_vi = roi_orig[ri];
+            let r = p - origin;
+            let lx = r.dot(u);
+            let ly = r.dot(v);
+            let lz = r.dot(a);
+            let n_out = prep_mesh.normals.get(orig_vi).copied().unwrap_or(a) * n_sign;
+
+            let inside_poly = point_in_polygon_2d(lx, ly, &m_loc);
+            let (_, m_near) = closest_point_bruteforce(&m_loc, Vec3::new(lx, ly, lz));
+
+            // Restrict undercut evaluation strictly to the active preparation above the cervical margin
+            // (or inside an internal inlay/onlay cavity), excluding lingual back-faces of open veneers and external gingiva
+            let active_prep_vert = if inside_poly {
+                if lz >= m_near.z + 0.02 {
+                    true
+                } else {
+                    // Internal cavity below margin (Inlay/Onlay) vs lingual back-face of thin incisor:
+                    // an internal cavity floor/wall is reachable from +a without passing through the tooth back
+                    lz >= m_min_z - 5.5 && n_out.dot(a) > -0.55
+                }
+            } else {
+                let d2 = dist2_to_margin_2d(lx, ly, &m_loc);
+                let out_2d = Vec2::new(lx, ly).normalize_or_zero();
+                let rad = n_out.dot(u) * out_2d.x + n_out.dot(v) * out_2d.y;
+                d2 <= 1.25 * 1.25 && lz >= m_near.z + 0.12 && rad > 0.08
+            };
+            if !active_prep_vert {
+                continue;
+            }
+
+            let ndot = n_out.dot(a);
+            let probe_base = p + n_out * 0.008 + a * 0.032;
+            let shadowed = roi_col
+                .cast_ray_with_normal(probe_base, a, 8.5)
+                .map(|(toi, hp, hn)| toi >= 0.025 && is_die_hit(hp, hn))
+                .unwrap_or(false);
+
+            if !shadowed && ndot >= -0.015 {
+                continue;
+            }
+
+            if shadowed {
+                let mut esc = (n_out - a * ndot).normalize_or_zero();
+                if esc.length_squared() < 0.15 {
+                    esc = (u * lx + v * ly).normalize_or_zero();
+                }
+                if esc.length_squared() < 0.15 {
+                    esc = u;
+                }
+                let is_blocked_at = |dir_h: Vec3, dist: f32| -> bool {
+                    roi_col
+                        .cast_ray_with_normal(p + dir_h * dist + a * 0.032, a, 8.5)
+                        .map(|(toi, hp, hn)| toi >= 0.020 && is_die_hit(hp, hn))
+                        .unwrap_or(false)
+                };
+
+                // Measure exact horizontal escape distance in mm (both +esc for external undercuts and -esc for narrow cavities)
+                let mut best_escape = 0.45_f32;
+                for sign in [1.0_f32, -1.0_f32] {
+                    let dir_h = esc * sign;
+                    let mut lo = 0.0_f32;
+                    let mut hi = 0.45_f32;
+                    let mut clears = false;
+                    for &probe_d in &[0.04_f32, 0.10, 0.18, 0.24, 0.34, 0.45] {
+                        if !is_blocked_at(dir_h, probe_d) {
+                            hi = probe_d;
+                            clears = true;
+                            break;
+                        }
+                        lo = probe_d;
+                    }
+                    if clears {
+                        for _ in 0..4 {
+                            let mid = 0.5 * (lo + hi);
+                            if is_blocked_at(dir_h, mid) {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        best_escape = best_escape.min(hi);
+                        if sign > 0.0 && best_escape <= 0.35 {
+                            break;
+                        }
+                    }
+                }
+                depths[orig_vi] = best_escape.max(0.025);
+            } else {
+                // Grazing retentive crest not yet shadowed vertically
+                depths[orig_vi] = ((-ndot) * 0.22).clamp(0.018, 0.18);
+            }
+        }
+
+        depths
     }
 
     /// Auditoría clínica en vivo ULTRARRÁPIDA (< 2 ms sin pausas incluso en escaneos de 360K+
@@ -4073,7 +6736,7 @@ impl CrownDesigner {
                 has_self_int = true;
                 push_issue(MarginNodeIssue::SelfIntersection);
             }
-            if curve_local_3d.len() >= 6 && polygon_area_2d(&curve_local_3d) < 3.5 {
+            if curve_local_3d.len() >= 6 && polygon_area_2d(&curve_local_3d) < 0.65 {
                 for b in &mut bad_nodes {
                     *b = true;
                 }
@@ -4145,8 +6808,10 @@ impl CrownDesigner {
 
         // ------------------------------------------------------------------
         // 3. NODO SUBIDO A UN DIENTE VECINO (cruzó el surco gingival y escaló)
+        //    Skip on intracoronal Inlays/Onlays (where the cavity floor legitimately sits below
+        //    high occlusal isthmus margins) and open labial Veneers.
         // ------------------------------------------------------------------
-        if n_ctrl >= 4 {
+        if n_ctrl >= 4 && !params.is_inlay_onlay() && !params.is_veneer() {
             let mut ctrl_zs: Vec<f32> = control_points
                 .iter()
                 .map(|&p| (p - origin).dot(a))

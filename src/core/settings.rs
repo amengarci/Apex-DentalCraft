@@ -5,6 +5,7 @@
 //! bisel de cementado por defecto, transparencias de Etapa 4, sensibilidad de cámara y visor STL.
 
 use crate::core::i18n::AppLanguage;
+use crate::theme::AppTheme;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,14 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    // --- Idioma / Language ---
+    // --- Language & Appearance ---
     #[serde(default)]
     pub language: AppLanguage,
+    #[serde(default)]
+    pub theme: AppTheme,
+    #[serde(default)]
+    pub show_viewport_grid: bool,
+    pub viewport_grid_opacity: f32,
 
     // --- Línea de Margen (Etapa 3 y 4) ---
     pub margin_line_radius_mm: f32,
@@ -43,12 +49,27 @@ pub struct AppSettings {
 
     // --- Visor STL Propio ---
     pub viewer_min_thickness_warn_mm: f32,
+
+    // --- Guardado y Exportación de Escena (.apexscene) ---
+    #[serde(default = "default_true")]
+    pub save_scene_enabled: bool,
+
+    // --- Aceleración por Hardware y Cómputo Multi-núcleo ---
+    #[serde(default = "default_true")]
+    pub hardware_acceleration_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: AppLanguage::En,
+            theme: AppTheme::Dark,
+            show_viewport_grid: false,
+            viewport_grid_opacity: crate::theme::DEFAULT_VIEWPORT_GRID_OPACITY,
             margin_line_radius_mm: 0.032,
             margin_node_radius_mm: 0.095,
             margin_magnetic_snap_default: true,
@@ -67,6 +88,8 @@ impl Default for AppSettings {
             camera_zoom_sensitivity: 1.00,
             camera_invert_zoom: false,
             viewer_min_thickness_warn_mm: 0.60,
+            save_scene_enabled: true,
+            hardware_acceleration_enabled: true,
         }
     }
 }
@@ -99,6 +122,7 @@ impl AppSettings {
     }
 
     pub fn clamp_all(&mut self) {
+        self.viewport_grid_opacity = self.viewport_grid_opacity.clamp(0.05, 0.35);
         self.margin_line_radius_mm = self.margin_line_radius_mm.clamp(0.015, 0.120);
         self.margin_node_radius_mm = self.margin_node_radius_mm.clamp(0.050, 0.220);
         self.default_margin_bevel_mm = self.default_margin_bevel_mm.clamp(0.00, 0.25);

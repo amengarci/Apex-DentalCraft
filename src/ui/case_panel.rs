@@ -1,14 +1,15 @@
 //! Módulo 1 (UI): Gestor de Casos, Odontograma en Óvalo Vertical, Escaneos y Librerías Dentales.
 
+use crate::core::cad_interop;
 use crate::core::case_manager::{
-    find_material_preset, CaseManager, DentalCase, ToothRestorationUnit, APEX_MATERIAL_PRESETS,
-    APEX_PROCESS_TYPES, VITA_SHADES,
+    find_material_preset, is_diagnostic_waxup_str, CaseManager, DentalCase, ToothRestorationUnit,
+    APEX_MATERIAL_PRESETS, APEX_PROCESS_TYPES, DIAGNOSTIC_WAXUP_PROCESS, VITA_SHADES,
 };
 use crate::core::i18n::{self, tr};
 use crate::core::library_manager::ToothLibraryManager;
 use crate::core::scene_file;
 use crate::geometry::mesh_ops::generate_parametric_demo_arch;
-use crate::theme::{self, BG_PANEL, BORDER_PLUM, CREAM, CREAM_MUTED, EMERALD};
+use crate::theme::{self};
 use crate::ui::odontogram::{
     show_fdi_odontogram, FdiOdontogramState, OdontogramEvent, LOWER_ARCH, UPPER_ARCH,
 };
@@ -16,9 +17,24 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+fn process_supports_implant(proc: &str) -> bool {
+    let lo = proc.to_lowercase();
+    !is_diagnostic_waxup_str(proc)
+        && !lo.contains("póntico")
+        && !lo.contains("pontico")
+        && !lo.contains("pontic")
+        && !lo.contains("carilla")
+        && !lo.contains("veneer")
+        && !lo.contains("faceta")
+        && !lo.contains("incrust")
+        && !lo.contains("inlay")
+        && !lo.contains("onlay")
+}
+
 pub enum CasePanelAction {
     None,
     OpenInViewer(DentalCase),
+    OpenInDesign(DentalCase),
     CaseUpdated(DentalCase),
     OpenApexScene(DentalCase, PathBuf),
     StatusMessage(String),
@@ -35,6 +51,7 @@ pub struct CasePanelState {
     pub selected_process_idx: usize,
     pub selected_material_idx: usize,
     pub selected_shade_idx: usize,
+    pub implant_crown_checked: bool,
     pub patient_name: String,
     pub doctor_name: String,
     pub notes: String,
@@ -52,6 +69,7 @@ impl CasePanelState {
             selected_process_idx: 0,
             selected_material_idx: 0,
             selected_shade_idx: 1, // A2
+            implant_crown_checked: false,
             patient_name: String::new(),
             doctor_name: String::new(),
             notes: String::new(),
@@ -74,8 +92,12 @@ impl CasePanelState {
         self.patient_name = case.patient_name.clone();
         self.doctor_name = case.doctor_name.clone();
         self.notes = case.notes.clone();
+        self.implant_crown_checked = false;
         if let Some(u) = case.get_active_unit() {
-            if let Some(pi) = APEX_PROCESS_TYPES.iter().position(|&p| p == u.process_type) {
+            if let Some(pi) = APEX_PROCESS_TYPES
+                .iter()
+                .position(|&p| p == u.process_type || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS))
+            {
                 self.selected_process_idx = pi;
             }
             if let Some(mi) = APEX_MATERIAL_PRESETS.iter().position(|m| m.name == u.material) {
@@ -84,6 +106,7 @@ impl CasePanelState {
             if let Some(si) = VITA_SHADES.iter().position(|&s| s == u.shade) {
                 self.selected_shade_idx = si;
             }
+            self.implant_crown_checked = u.is_implant_crown();
         }
         self.current_case = Some(case);
     }
@@ -131,13 +154,17 @@ impl CasePanelState {
 
         for fdi in [t1, t2] {
             self.draft_restorations.entry(fdi).or_insert_with(|| {
-                ToothRestorationUnit::from_material_preset(
+                let mut u = ToothRestorationUnit::from_material_preset(
                     fdi,
                     if connect { "Pilar de Puente" } else { "Corona Individual" },
                     mat,
                     shade,
                     Vec::new(),
-                )
+                );
+                if u.supports_implant_channel() {
+                    u.implant_config.enabled = self.implant_crown_checked;
+                }
+                u
             });
         }
         if connect {
@@ -249,7 +276,7 @@ impl CasePanelState {
 
         let mut demo = case_manager.create_case(
             "Paciente_Demo_MultiProceso",
-            "Apex Dental Lab — TD Alejandro Mendoza",
+            "Apex Dental Lab",
             36,
             "Corona Individual — Zirconia Monolítica (3Y-TZP Alta Resistencia)",
             "A2",
@@ -293,8 +320,8 @@ impl CasePanelState {
         let mut action = CasePanelAction::None;
 
         let card_frame = Frame::NONE
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_PLUM))
+            .fill(theme::bg_panel())
+            .stroke(Stroke::new(1.0_f32, theme::border_plum()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10));
 
@@ -304,15 +331,15 @@ impl CasePanelState {
         egui::SidePanel::left("case_left_col")
             .exact_width(265.0)
             .resizable(false)
-            .frame(Frame::NONE.fill(theme::BG_MAIN).inner_margin(Margin::same(8)))
+            .frame(Frame::NONE.fill(theme::bg_main()).inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
                 card_frame.show(ui, |ui| {
                     ui.set_min_height(ui.available_height());
-                    ui.label(RichText::new(tr("Órdenes Locales — Apex Lab", "Local Orders — Apex Lab", "Ordens Locais — Apex Lab")).strong().size(13.5).color(CREAM));
+                    ui.label(RichText::new(tr("Órdenes Locales — Apex Lab", "Local Orders — Apex Lab", "Ordens Locais — Apex Lab")).strong().size(13.5).color(theme::text_primary()));
                     ui.label(
                         RichText::new(format!("{}: {}", tr("Ruta", "Path", "Pasta"), case_manager.root_dir.display()))
                             .size(10.0)
-                            .color(CREAM_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
@@ -367,6 +394,7 @@ impl CasePanelState {
                             self.draft_restorations.clear();
                             self.undo_stack.clear();
                             self.odontogram.clear();
+                            self.implant_crown_checked = false;
                             self.patient_name.clear();
                             self.doctor_name.clear();
                             self.notes.clear();
@@ -387,44 +415,73 @@ impl CasePanelState {
                             [ui.available_width(), 28.0],
                             egui::Button::new(
                                 RichText::new(tr(
-                                    "📂 Abrir Escena (.apexscene)",
-                                    "📂 Open Scene (.apexscene)",
-                                    "📂 Abrir Cena (.apexscene)",
+                                    "📂 Abrir Escena / Proyecto CAD",
+                                    "📂 Open Scene / CAD Project",
+                                    "📂 Abrir Cena / Projeto CAD",
                                 ))
                                 .strong()
                                 .size(11.0)
-                                .color(CREAM),
+                                .color(theme::text_primary()),
                             )
-                            .fill(egui::Color32::from_rgb(0x2B, 0x07, 0x38))
-                            .stroke(Stroke::new(1.0_f32, EMERALD)),
+                            .fill(theme::bg_card())
+                            .stroke(Stroke::new(1.0_f32, theme::accent_emerald())),
                         )
                         .clicked()
                     {
                         let mut dlg = rfd::FileDialog::new()
                             .set_title(tr(
-                                "Abrir Escena Guardada de Apex DentalCraft (.apexscene)",
-                                "Open Saved Apex DentalCraft Scene (.apexscene)",
-                                "Abrir Cena Salva do Apex DentalCraft (.apexscene)",
+                                "Abrir Escena o Proyecto Dental (.apexscene / .dentalProject / .constructionInfo / .dentalCAD)",
+                                "Open Dental Scene or Project (.apexscene / .dentalProject / .constructionInfo / .dentalCAD)",
+                                "Abrir Cena ou Projeto Dental (.apexscene / .dentalProject / .constructionInfo / .dentalCAD)",
                             ))
+                            .add_filter(
+                                tr("Escenas y Proyectos Dentales", "Dental Scenes & Projects", "Cenas e Projetos Dentais"),
+                                &[
+                                    "apexscene",
+                                    "dentalproject",
+                                    "constructioninfo",
+                                    "dentalcad",
+                                    "partialcad",
+                                    "partialinfo",
+                                    "scaninfo",
+                                ],
+                            )
                             .add_filter("Escena Apex DentalCraft (.apexscene)", &["apexscene"]);
                         let casos_root = scene_file::default_casos_dir();
                         if casos_root.exists() {
                             dlg = dlg.set_directory(&casos_root);
                         }
                         if let Some(scene_path) = dlg.pick_file() {
-                            match scene_file::import_scene_into_case_manager(&scene_path, case_manager)
-                            {
-                                Ok((loaded, _scene)) => {
-                                    self.refresh_cases(case_manager);
-                                    self.set_active_case(loaded.clone());
-                                    action = CasePanelAction::OpenApexScene(loaded, scene_path);
+                            if cad_interop::is_portable_dental_case_path(&scene_path) {
+                                match cad_interop::import_external_case_into_case_manager(&scene_path, case_manager) {
+                                    Ok((loaded, _bundle)) => {
+                                        self.refresh_cases(case_manager);
+                                        self.set_active_case(loaded.clone());
+                                        action = CasePanelAction::OpenApexScene(loaded, scene_path);
+                                    }
+                                    Err(e) => {
+                                        action = CasePanelAction::StatusMessage(format!(
+                                            "{}: {}",
+                                            tr("Error importando proyecto/escena CAD", "Error importing CAD project/scene", "Erro ao importar projeto/cena CAD"),
+                                            e
+                                        ));
+                                    }
                                 }
-                                Err(e) => {
-                                    action = CasePanelAction::StatusMessage(format!(
-                                        "{}: {}",
-                                        tr("Error abriendo escena", "Error opening scene", "Erro ao abrir cena"),
-                                        e
-                                    ));
+                            } else {
+                                match scene_file::import_scene_into_case_manager(&scene_path, case_manager)
+                                {
+                                    Ok((loaded, _scene)) => {
+                                        self.refresh_cases(case_manager);
+                                        self.set_active_case(loaded.clone());
+                                        action = CasePanelAction::OpenApexScene(loaded, scene_path);
+                                    }
+                                    Err(e) => {
+                                        action = CasePanelAction::StatusMessage(format!(
+                                            "{}: {}",
+                                            tr("Error abriendo escena", "Error opening scene", "Erro ao abrir cena"),
+                                            e
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -433,8 +490,8 @@ impl CasePanelState {
                     if ui
                         .add_sized(
                             [ui.available_width(), 32.0],
-                            egui::Button::new(RichText::new(tr("★ Crear Caso Demo Multi-Proceso", "★ Create Multi-Unit Demo Case", "★ Criar Caso Demo Multi-Processo")).strong().color(CREAM))
-                                .fill(egui::Color32::from_rgb(0x7B, 0x2C, 0xBF)),
+                            egui::Button::new(RichText::new(tr("★ Crear Caso Demo Multi-Proceso", "★ Create Multi-Unit Demo Case", "★ Criar Caso Demo Multi-Processo")).strong().color(theme::CREAM))
+                                .fill(theme::accent_purple()),
                         )
                         .clicked()
                     {
@@ -452,21 +509,22 @@ impl CasePanelState {
         egui::SidePanel::right("case_right_col")
             .exact_width(260.0)
             .resizable(false)
-            .frame(Frame::NONE.fill(theme::BG_MAIN).inner_margin(Margin::same(8)))
+            .frame(Frame::NONE.fill(theme::bg_main()).inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
                 let mut any_scan = false;
                 card_frame.show(ui, |ui| {
-                    ui.label(RichText::new(tr("2. Escaneos 3D (STL/OBJ/PLY)", "2. 3D Scans (STL/OBJ/PLY)", "2. Escaneamentos 3D (STL/OBJ/PLY)")).strong().size(13.0).color(CREAM));
+                    ui.label(RichText::new(tr("2. Escaneos 3D (STL/OBJ/PLY/EOFF)", "2. 3D Scans (STL/OBJ/PLY/EOFF)", "2. Escaneamentos 3D (STL/OBJ/PLY/EOFF)")).strong().size(13.0).color(theme::text_primary()));
                     if let Some(case) = &self.current_case {
-                        ui.label(RichText::new(&case.patient_name).strong().color(CREAM));
-                        ui.label(RichText::new(case.format_order_summary()).size(10.5).color(CREAM_MUTED));
+                        ui.label(RichText::new(&case.patient_name).strong().color(theme::text_primary()));
+                        ui.label(RichText::new(case.format_order_summary()).size(10.5).color(theme::text_muted()));
                     } else {
-                        ui.label(RichText::new(tr("Ningún caso activo", "No active case", "Nenhum caso ativo")).color(CREAM_MUTED));
+                        ui.label(RichText::new(tr("Ningún caso activo", "No active case", "Nenhum caso ativo")).color(theme::text_muted()));
                     }
                     ui.separator();
 
                     let has_case = self.current_case.is_some();
                     let mut scan_to_import: Option<&'static str> = None;
+                    let mut scan_to_remove: Option<&'static str> = None;
 
                     for (key, title) in [
                         ("maxilla", tr("Maxilar Superior", "Upper Jaw (Maxilla)", "Arcada Superior (Maxila)")),
@@ -479,40 +537,91 @@ impl CasePanelState {
                             .and_then(|c| c.scans_raw.get(key))
                             .and_then(|o| o.as_ref())
                             .cloned();
-                        if existing.is_some() {
+                        let has_existing = existing.is_some();
+                        if has_existing {
                             any_scan = true;
                         }
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
+                                ui.set_max_width(126.0);
                                 ui.label(RichText::new(title).strong().size(11.0));
                                 if let Some(rel) = existing {
                                     let fname = Path::new(&rel)
                                         .file_name()
                                         .and_then(|s| s.to_str())
                                         .unwrap_or(&rel);
-                                    ui.label(RichText::new(format!("✔ {}", fname)).size(10.0).color(EMERALD));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("✔ {}", fname))
+                                                .size(10.0)
+                                                .color(theme::accent_emerald()),
+                                        )
+                                        .truncate(),
+                                    );
                                 } else {
-                                    ui.label(RichText::new(tr("Pendiente", "Pending", "Pendente")).size(10.0).color(CREAM_MUTED));
+                                    ui.label(RichText::new(tr("Pendiente", "Pending", "Pendente")).size(10.0).color(theme::text_muted()));
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add_enabled(has_case, egui::Button::new(tr("Cargar...", "Load...", "Carregar..."))).clicked() {
                                     scan_to_import = Some(key);
                                 }
+                                if has_existing {
+                                    let (del_fg, del_bg) = if theme::is_light() {
+                                        (
+                                            egui::Color32::from_rgb(0xBE, 0x12, 0x3C),
+                                            egui::Color32::from_rgb(0xFD, 0xE2, 0xE7),
+                                        )
+                                    } else {
+                                        (theme::DANGER_FG, theme::DANGER_BG)
+                                    };
+                                    let del_btn = egui::Button::new(
+                                        RichText::new("✕").strong().size(10.5).color(del_fg),
+                                    )
+                                    .fill(del_bg)
+                                    .min_size(egui::vec2(22.0, 20.0));
+                                    if ui
+                                        .add(del_btn)
+                                        .on_hover_text(tr(
+                                            "Quitar / deshacer escaneo de esta arcada",
+                                            "Remove scan from this arch",
+                                            "Remover escaneamento desta arcada",
+                                        ))
+                                        .clicked()
+                                    {
+                                        scan_to_remove = Some(key);
+                                    }
+                                }
                             });
                         });
                         ui.add_space(3.0);
                     }
 
+                    if let Some(scan_key) = scan_to_remove {
+                        if let Some(case) = &mut self.current_case {
+                            match case_manager.remove_scan(case, scan_key) {
+                                Ok(_) => {
+                                    let c = case.clone();
+                                    self.refresh_cases(case_manager);
+                                    action = CasePanelAction::CaseUpdated(c);
+                                }
+                                Err(e) => action = CasePanelAction::StatusMessage(e),
+                            }
+                        }
+                    }
+
                     if let Some(scan_key) = scan_to_import {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title(format!("{} ({})", tr("Importar escaneo", "Import scan", "Importar escaneamento"), scan_key.to_uppercase()))
-                            .add_filter(tr("Mallas 3D", "3D Meshes", "Malhas 3D"), &["stl", "obj", "ply"])
+                            .add_filter(tr("Mallas 3D", "3D Meshes", "Malhas 3D"), &["stl", "obj", "ply", "eoff", "off"])
                             .pick_file()
                         {
                             if let Some(case) = &mut self.current_case {
                                 match case_manager.import_scan(case, scan_key, &path) {
                                     Ok(_) => {
+                                        case.occlusion_config
+                                            .set_arch_mat4(scan_key, glam::Mat4::IDENTITY);
+                                        let _ = case_manager.save_case(case);
                                         let c = case.clone();
                                         self.refresh_cases(case_manager);
                                         action = CasePanelAction::CaseUpdated(c);
@@ -525,7 +634,7 @@ impl CasePanelState {
 
                     ui.separator();
                     if let Some(case) = &mut self.current_case {
-                        ui.label(RichText::new(tr("Arcada de Trabajo:", "Working Arch:", "Arcada de Trabalho:")).size(11.0).color(CREAM_MUTED));
+                        ui.label(RichText::new(tr("Arcada de Trabajo:", "Working Arch:", "Arcada de Trabalho:")).size(11.0).color(theme::text_muted()));
                         let mut changed = false;
                         egui::ComboBox::from_id_salt("prep_arch_combo")
                             .width(ui.available_width())
@@ -552,12 +661,12 @@ impl CasePanelState {
 
                 ui.add_space(8.0);
                 card_frame.show(ui, |ui| {
-                    ui.label(RichText::new(tr("Librerías Dentales", "Tooth Libraries", "Bibliotecas Dentárias")).strong().size(13.0).color(CREAM));
+                    ui.label(RichText::new(tr("Librerías Dentales", "Tooth Libraries", "Bibliotecas Dentárias")).strong().size(13.0).color(theme::text_primary()));
                     for lib in library_manager.list_libraries() {
                         ui.label(
                             RichText::new(format!("• {} ({} FDI)", lib.display_name, lib.fdi_map.len()))
                                 .size(10.5)
-                                .color(CREAM_MUTED),
+                                .color(theme::text_muted()),
                         );
                     }
                     ui.add_space(4.0);
@@ -566,7 +675,7 @@ impl CasePanelState {
                         .clicked()
                     {
                         if let Some(folder) = rfd::FileDialog::new()
-                            .set_title(tr("Seleccionar Carpeta con Librería Dental (.STL/.OBJ/.PLY)", "Select Dental Library Folder (.STL/.OBJ/.PLY)", "Selecionar Pasta de Biblioteca Dental (.STL/.OBJ/.PLY)"))
+                            .set_title(tr("Seleccionar Carpeta con Librería Dental (.STL/.OBJ/.PLY/.EOFF/.OFF)", "Select Dental Library Folder (.STL/.OBJ/.PLY/.EOFF/.OFF)", "Selecionar Pasta de Biblioteca Dental (.STL/.OBJ/.PLY/.EOFF/.OFF)"))
                             .pick_folder()
                         {
                             match library_manager.import_library_from_folder(&folder) {
@@ -586,21 +695,48 @@ impl CasePanelState {
 
                 ui.add_space(10.0);
                 let open_enabled = self.current_case.is_some() && any_scan;
+                let is_waxup_only = self
+                    .current_case
+                    .as_ref()
+                    .map(|c| c.is_diagnostic_waxup_only())
+                    .unwrap_or(false);
                 ui.add_enabled_ui(open_enabled, |ui| {
+                    let (cta_fill, cta_txt) = if theme::is_light() {
+                        (theme::accent_purple(), egui::Color32::from_rgb(0xFB, 0xF7, 0xEE))
+                    } else {
+                        (theme::CREAM, egui::Color32::from_rgb(0x23, 0x03, 0x2E))
+                    };
                     if ui
                         .add_sized(
-                            [ui.available_width(), 38.0],
+                            [ui.available_width(), 36.0],
                             egui::Button::new(
-                                RichText::new(tr("Abrir en Visor 3D  →", "Open in 3D Model  →", "Abrir no Modelo 3D  →"))
+                                RichText::new(tr("Abrir en 2. Modelo 3D  →", "Open in 2. 3D Model  →", "Abrir no 2. Modelo 3D  →"))
                                     .strong()
-                                    .color(egui::Color32::from_rgb(0x23, 0x03, 0x2E)),
+                                    .color(cta_txt),
                             )
-                            .fill(CREAM),
+                            .fill(cta_fill),
                         )
                         .clicked()
                     {
                         if let Some(c) = self.current_case.clone() {
                             action = CasePanelAction::OpenInViewer(c);
+                        }
+                    }
+                    if is_waxup_only {
+                        ui.add_space(4.0);
+                        if theme::accent_button(
+                            ui,
+                            tr(
+                                "★ Ir Directo a 4. Diseño (Wax-Up)  →",
+                                "★ Skip Margin → 4. Design (Wax-Up)  →",
+                                "★ Ir Direto a 4. Desenho (Wax-Up)  →",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            if let Some(c) = self.current_case.clone() {
+                                action = CasePanelAction::OpenInDesign(c);
+                            }
                         }
                     }
                 });
@@ -610,14 +746,14 @@ impl CasePanelState {
         // ZONA CENTRAL: Sub-columna 1A (Odontograma Vertical) + 1B (Multi-Proceso)
         // ==================================================================
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(theme::BG_MAIN).inner_margin(Margin::same(8)))
+            .frame(Frame::NONE.fill(theme::bg_main()).inner_margin(Margin::same(8)))
             .show(ctx, |ui| {
                 card_frame.show(ui, |ui| {
                     ui.label(
                         RichText::new(tr("1. Odontograma en Óvalo Vertical y Configuración Multi-Proceso", "1. Dental Arch Chart & Multi-Unit Order Setup", "1. Odontograma em Arco e Configuração Multi-Processo"))
                             .strong()
                             .size(13.5)
-                            .color(CREAM),
+                            .color(theme::text_primary()),
                     );
                     ui.add_space(4.0);
 
@@ -633,7 +769,10 @@ impl CasePanelState {
                                 match ev {
                                     OdontogramEvent::SelectionChanged(Some(fdi)) => {
                                         if let Some(u) = self.draft_restorations.get(&fdi) {
-                                            if let Some(pi) = APEX_PROCESS_TYPES.iter().position(|&p| p == u.process_type) {
+                                            if let Some(pi) = APEX_PROCESS_TYPES
+                                                .iter()
+                                                .position(|&p| p == u.process_type || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS))
+                                            {
                                                 self.selected_process_idx = pi;
                                             }
                                             if let Some(mi) = APEX_MATERIAL_PRESETS.iter().position(|m| m.name == u.material) {
@@ -642,6 +781,7 @@ impl CasePanelState {
                                             if let Some(si) = VITA_SHADES.iter().position(|&s| s == u.shade) {
                                                 self.selected_shade_idx = si;
                                             }
+                                            self.implant_crown_checked = u.is_implant_crown();
                                         }
                                         if let Some(case) = &mut self.current_case {
                                             if case.restorations.contains_key(&fdi) {
@@ -663,7 +803,7 @@ impl CasePanelState {
                         // Sub-columna 1B: Controles de Proceso, Material, Tabla y Paciente
                         ui.allocate_ui(egui::vec2(form_w, ui.available_height()), |ui| {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(tr("Asignar Proceso y Material a Pieza(s)", "Assign Restoration Type & Material", "Atribuir Processo e Material ao(s) Dente(s)")).strong().color(CREAM));
+                                ui.label(RichText::new(tr("Asignar Proceso y Material a Pieza(s)", "Assign Restoration Type & Material", "Atribuir Processo e Material ao(s) Dente(s)")).strong().color(theme::text_primary()));
                                 ui.horizontal(|ui| {
                                     ui.label(tr("Proceso:", "Type:", "Processo:"));
                                     egui::ComboBox::from_id_salt("combo_proc")
@@ -699,17 +839,37 @@ impl CasePanelState {
 
                                 let mat = &APEX_MATERIAL_PRESETS[self.selected_material_idx];
                                 Frame::NONE
-                                    .fill(theme::BG_DEEP)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_PLUM))
+                                    .fill(theme::bg_deep())
+                                    .stroke(Stroke::new(1.0_f32, theme::border_plum()))
                                     .corner_radius(CornerRadius::same(5))
                                     .inner_margin(Margin::symmetric(7, 4))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(format!("⚙ {}", i18n::tr_material_desc(mat.name, mat.description)))
                                                 .size(10.0)
-                                                .color(EMERALD),
+                                                .color(theme::accent_emerald()),
                                         );
                                     });
+
+                                if is_diagnostic_waxup_str(APEX_PROCESS_TYPES[self.selected_process_idx]) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(tr("Rango Wax-Up:", "Wax-Up Span:", "Faixa Wax-Up:"))
+                                                .size(10.0)
+                                                .color(theme::text_muted()),
+                                        );
+                                        for (lbl, a, b) in [
+                                            ("#13–#23", 13, 23),
+                                            ("#15–#25", 15, 25),
+                                            ("#43–#33", 43, 33),
+                                            ("#45–#35", 45, 35),
+                                        ] {
+                                            if ui.small_button(lbl).clicked() {
+                                                self.odontogram.select_arch_span(a, b);
+                                            }
+                                        }
+                                    });
+                                }
 
                                 ui.add_space(4.0);
                                 let sel_teeth = self.odontogram.get_selected_vec();
@@ -718,7 +878,7 @@ impl CasePanelState {
                                     1 => format!("{} #{}", tr("+ Asignar a", "+ Assign to", "+ Atribuir a"), sel_teeth[0]),
                                     n => format!("{} {} {}", tr("+ Asignar a", "+ Assign to", "+ Atribuir a"), n, tr("Piezas", "Units", "Dentes")),
                                 };
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if theme::accent_button(ui, &assign_lbl).clicked() {
                                         if sel_teeth.is_empty() {
                                             action = CasePanelAction::StatusMessage(
@@ -740,10 +900,54 @@ impl CasePanelState {
                                                     u.margin_points = prev.margin_points.clone();
                                                     u.margin_control_points = prev.margin_control_points.clone();
                                                     u.crown_design_path = prev.crown_design_path.clone();
+                                                    u.implant_config = prev.implant_config.clone();
+                                                    if prev.insertion_axis_set && prev.is_veneer() == u.is_veneer() {
+                                                        u.insertion_axis = prev.insertion_axis;
+                                                        u.insertion_axis_set = true;
+                                                    }
+                                                }
+                                                if u.supports_implant_channel() {
+                                                    u.implant_config.enabled = self.implant_crown_checked;
+                                                } else {
+                                                    u.implant_config.enabled = false;
                                                 }
                                                 self.draft_restorations.insert(fdi, u);
                                             }
                                             self.sync_draft_to_case(case_manager);
+                                        }
+                                    }
+
+                                    if process_supports_implant(APEX_PROCESS_TYPES[self.selected_process_idx]) {
+                                        let imp_lbl_col = if self.implant_crown_checked {
+                                            theme::accent_cyan()
+                                        } else {
+                                            theme::text_primary()
+                                        };
+                                        let imp_resp = ui.checkbox(
+                                            &mut self.implant_crown_checked,
+                                            RichText::new(tr("🔩 Sobre implante", "🔩 On implant", "🔩 Sobre implante"))
+                                                .strong()
+                                                .size(10.5)
+                                                .color(imp_lbl_col),
+                                        );
+                                        if imp_resp.changed() && !sel_teeth.is_empty() {
+                                            let any_updatable = sel_teeth.iter().any(|t| {
+                                                self.draft_restorations
+                                                    .get(t)
+                                                    .map(|u| u.supports_implant_channel())
+                                                    .unwrap_or(false)
+                                            });
+                                            if any_updatable {
+                                                self.push_undo();
+                                                for &fdi in &sel_teeth {
+                                                    if let Some(u) = self.draft_restorations.get_mut(&fdi) {
+                                                        if u.supports_implant_channel() {
+                                                            u.implant_config.enabled = self.implant_crown_checked;
+                                                        }
+                                                    }
+                                                }
+                                                self.sync_draft_to_case(case_manager);
+                                            }
                                         }
                                     }
 
@@ -782,7 +986,11 @@ impl CasePanelState {
                                                         );
                                                         if let Some(prev) = self.draft_restorations.get(&fdi) {
                                                             u.margin_points = prev.margin_points.clone();
+                                                            u.margin_control_points = prev.margin_control_points.clone();
                                                             u.crown_design_path = prev.crown_design_path.clone();
+                                                            if u.supports_implant_channel() {
+                                                                u.implant_config = prev.implant_config.clone();
+                                                            }
                                                         }
                                                         self.draft_restorations.insert(fdi, u);
                                                     }
@@ -808,8 +1016,13 @@ impl CasePanelState {
                                 ui.label(RichText::new(tr("Piezas en la Orden (Clic en fila para activar):", "Order Units (Click row to activate):", "Dentes na Ordem (Clique na linha para ativar):")).strong().size(11.0));
 
                                 let mut row_clicked: Option<i32> = None;
+                                let mut toggled_unit_imp: Option<(i32, bool)> = None;
+                                let draft_fdis: Vec<i32> = self.draft_restorations.keys().copied().collect();
                                 egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
-                                    for (&fdi, u) in &self.draft_restorations {
+                                    for fdi in draft_fdis {
+                                        let Some(u) = self.draft_restorations.get(&fdi) else {
+                                            continue;
+                                        };
                                         let mat_t = i18n::tr_material_name(&u.material);
                                         let mat_s = mat_t.split('(').next().unwrap_or(&mat_t).trim();
                                         let conn_txt = if u.connected_to.is_empty() {
@@ -818,19 +1031,87 @@ impl CasePanelState {
                                             let cs = u.connected_to.iter().map(|c| format!("#{}", c)).collect::<Vec<_>>().join(",");
                                             format!("[● {} ↔ {}]", tr("Puente", "Bridge", "Ponte"), cs)
                                         };
-                                        let col = theme::process_color(&u.process_type);
+                                        let col = if u.is_implant_crown() {
+                                            theme::accent_cyan()
+                                        } else {
+                                            theme::process_color(&u.process_type)
+                                        };
+                                        let imp_badge = if u.is_implant_crown() {
+                                            format!(" [🔩 {}]", tr("Sobre implante", "Implant", "Sobre implante"))
+                                        } else {
+                                            String::new()
+                                        };
                                         let txt = format!(
-                                            "#{} • {} {} | {} [{}] ({:.2}mm)",
-                                            fdi, i18n::tr_process_type(&u.process_type), conn_txt, mat_s, u.shade, u.design_params.min_thickness_mm
+                                            "#{} • {}{} {} | {} [{}] ({:.2}mm)",
+                                            fdi,
+                                            i18n::tr_process_type(&u.process_type),
+                                            imp_badge,
+                                            conn_txt,
+                                            mat_s,
+                                            u.shade,
+                                            u.design_params.min_thickness_mm
                                         );
                                         let sel = self.odontogram.selected_tooth == Some(fdi);
-                                        if ui.selectable_label(sel, RichText::new(txt).size(10.5).color(col)).clicked() {
-                                            row_clicked = Some(fdi);
-                                        }
+                                        let can_imp = u.supports_implant_channel();
+                                        let mut on_imp = u.implant_config.enabled;
+
+                                        ui.horizontal(|ui| {
+                                            if can_imp {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let row_imp_col = if on_imp {
+                                                        theme::accent_cyan()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    };
+                                                    if ui
+                                                        .checkbox(
+                                                            &mut on_imp,
+                                                            RichText::new(tr("Sobre implante", "Implant", "Sobre implante"))
+                                                                .size(10.0)
+                                                                .color(row_imp_col),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        toggled_unit_imp = Some((fdi, on_imp));
+                                                    }
+                                                    let rem_w = ui.available_width().max(80.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(rem_w, 18.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                                            if ui.selectable_label(sel, RichText::new(txt).size(10.3).color(col)).clicked() {
+                                                                row_clicked = Some(fdi);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            } else {
+                                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                                if ui.selectable_label(sel, RichText::new(txt).size(10.3).color(col)).clicked() {
+                                                    row_clicked = Some(fdi);
+                                                }
+                                            }
+                                        });
                                     }
                                 });
+                                if let Some((fdi, next_imp)) = toggled_unit_imp {
+                                    self.push_undo();
+                                    if let Some(u) = self.draft_restorations.get_mut(&fdi) {
+                                        if u.supports_implant_channel() {
+                                            u.implant_config.enabled = next_imp;
+                                        }
+                                    }
+                                    if self.odontogram.selected_tooth == Some(fdi) {
+                                        self.implant_crown_checked = next_imp;
+                                    }
+                                    self.sync_draft_to_case(case_manager);
+                                }
                                 if let Some(fdi) = row_clicked {
                                     self.odontogram.set_single(fdi);
+                                    if let Some(u) = self.draft_restorations.get(&fdi) {
+                                        self.implant_crown_checked = u.is_implant_crown();
+                                    }
                                 }
 
                                 ui.separator();
@@ -856,16 +1137,17 @@ impl CasePanelState {
                                             if self.draft_restorations.is_empty() {
                                                 let fdi = self.odontogram.selected_tooth.unwrap_or(36);
                                                 let mat_n = find_material_preset(APEX_MATERIAL_PRESETS[self.selected_material_idx].name).name;
-                                                self.draft_restorations.insert(
+                                                let mut u = ToothRestorationUnit::from_material_preset(
                                                     fdi,
-                                                    ToothRestorationUnit::from_material_preset(
-                                                        fdi,
-                                                        APEX_PROCESS_TYPES[self.selected_process_idx],
-                                                        mat_n,
-                                                        VITA_SHADES[self.selected_shade_idx],
-                                                        Vec::new(),
-                                                    ),
+                                                    APEX_PROCESS_TYPES[self.selected_process_idx],
+                                                    mat_n,
+                                                    VITA_SHADES[self.selected_shade_idx],
+                                                    Vec::new(),
                                                 );
+                                                if u.supports_implant_channel() {
+                                                    u.implant_config.enabled = self.implant_crown_checked;
+                                                }
+                                                self.draft_restorations.insert(fdi, u);
                                             }
                                             let primary_fdi = self
                                                 .odontogram

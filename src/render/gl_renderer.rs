@@ -8,12 +8,143 @@
 
 use crate::geometry::mesh::TriMeshData;
 use crate::render::camera::OrbitCamera;
-use crate::theme::{VIEWPORT_BG_BOTTOM, VIEWPORT_BG_TOP};
+use crate::theme::{show_viewport_grid, viewport_bg_colors, viewport_grid_colors};
 use bytemuck::{Pod, Zeroable};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static HW_ACCEL_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Activa o desactiva globalmente la aceleración por hardware y cómputo multi-núcleo.
+/// Si se desactiva (o el equipo carece de GPU dedicada), todas las herramientas siguen
+/// funcionando al 100% en modo seguro compatible de un solo hilo sin bloqueos.
+pub fn set_hardware_accel_enabled(enabled: bool) {
+    HW_ACCEL_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Indica si la aceleración por hardware está habilitada en la configuración activa.
+pub fn is_hardware_accel_enabled() -> bool {
+    HW_ACCEL_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Devuelve el número efectivo de hilos de cómputo geométrico según la configuración activa
+/// (`1` en Modo Seguro Compatible, o todos los núcleos lógicos detectados hasta `32` cuando está activo).
+pub fn effective_accel_threads() -> usize {
+    if !is_hardware_accel_enabled() {
+        1
+    } else {
+        hardware_accel_info().cpu_threads.clamp(1, 32)
+    }
+}
+
+/// Información de aceleración de hardware detectada automáticamente al iniciar el visor OpenGL.
+#[derive(Debug, Clone)]
+pub struct HardwareAccelInfo {
+    pub gpu_name: String,
+    pub gl_version: String,
+    pub gpu_hardware: bool,
+    pub gl_compute_capable: bool,
+    pub cpu_threads: usize,
+}
+
+impl HardwareAccelInfo {
+    pub fn cpu_only_fallback() -> Self {
+        let cpu_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self {
+            gpu_name: String::new(),
+            gl_version: String::new(),
+            gpu_hardware: false,
+            gl_compute_capable: false,
+            cpu_threads,
+        }
+    }
+
+    /// Etiqueta compacta para mostrar en la interfaz de usuario qué aceleración está activa.
+    pub fn short_badge(&self) -> String {
+        if !is_hardware_accel_enabled() {
+            return "🛡 Modo Seguro Compatible (1 hilo)".to_string();
+        }
+        if self.gpu_hardware && !self.gpu_name.is_empty() {
+            let short_gpu: String = self.gpu_name.chars().take(26).collect();
+            let suffix = if self.gpu_name.chars().count() > 26 { "…" } else { "" };
+            format!("⚡ GPU: {}{} + CPU {}h", short_gpu.trim(), suffix, self.cpu_threads)
+        } else {
+            format!("⚡ CPU Multi-núcleo ({} hilos)", self.cpu_threads)
+        }
+    }
+
+    /// Resumen detallado para la ventana de Configuración Global.
+    pub fn detailed_summary(&self) -> String {
+        let gpu_desc = if self.gpu_hardware && !self.gpu_name.is_empty() {
+            format!(
+                "GPU Hardware: {} (OpenGL {})",
+                self.gpu_name,
+                if self.gl_version.is_empty() { "3.3+" } else { &self.gl_version }
+            )
+        } else if !self.gpu_name.is_empty() {
+            format!("Renderizador Compatible: {} (respaldo seguro activo)", self.gpu_name)
+        } else {
+            "GPU OpenGL pendiente de inicialización / Respaldo CPU compatible".to_string()
+        };
+        if is_hardware_accel_enabled() {
+            format!("{}  |  Núcleos activos: {} hilos", gpu_desc, self.cpu_threads.clamp(1, 32))
+        } else {
+            format!("{}  |  Modo Seguro (1 hilo secuencial)", gpu_desc)
+        }
+    }
+}
+
+static HW_ACCEL_INFO: OnceLock<Mutex<HardwareAccelInfo>> = OnceLock::new();
+
+fn parse_gl_major_minor(version_str: &str) -> (u32, u32) {
+    let token = version_str.split_whitespace().next().unwrap_or("");
+    let mut parts = token.split('.');
+    let maj = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (maj, min)
+}
+
+unsafe fn detect_and_store_gl_hardware(gl: &glow::Context) {
+    let renderer = gl.get_parameter_string(glow::RENDERER);
+    let version = gl.get_parameter_string(glow::VERSION);
+    let lower = renderer.to_lowercase();
+    let is_sw = renderer.trim().is_empty()
+        || lower.contains("gdi generic")
+        || lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swiftshader")
+        || lower.contains("microsoft basic");
+    let (maj, min) = parse_gl_major_minor(&version);
+    let gl_compute_capable = !is_sw && (maj > 4 || (maj == 4 && min >= 3));
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let info = HardwareAccelInfo {
+        gpu_name: renderer.trim().to_string(),
+        gl_version: version.trim().to_string(),
+        gpu_hardware: !is_sw,
+        gl_compute_capable,
+        cpu_threads,
+    };
+    let lock = HW_ACCEL_INFO.get_or_init(|| Mutex::new(info.clone()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = info;
+    }
+}
+
+/// Devuelve la información de GPU y núcleos CPU detectados automáticamente.
+pub fn hardware_accel_info() -> HardwareAccelInfo {
+    HW_ACCEL_INFO
+        .get_or_init(|| Mutex::new(HardwareAccelInfo::cpu_only_fallback()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| HardwareAccelInfo::cpu_only_fallback())
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -26,9 +157,15 @@ pub struct GpuVertex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMapKind {
     Solid,
+    /// Color RGB real por vértice procedente de escaneos `.ply` u `.obj`/`.mtl`.
+    MeshVertexColor,
     UndercutRdYlGn,
+    /// Real-time die undercut retention depth in mm (base stone = free, yellow <= 0.20 mm, red > 0.20 mm).
+    DieUndercutMm,
     CurvatureMagma,
     OcclusalJetR,
+    /// Raw occlusal clearance scalar stored in vertex color R so `u_proximity_range` can dynamically re-map it in GPU.
+    OcclusalProximityScalar,
     ThicknessViridis,
 }
 
@@ -46,6 +183,8 @@ pub struct RenderLayerSpec {
     pub unlit: bool,
     pub clip_affected: bool,
     pub always_on_top: bool,
+    /// When `> 0.0`, dynamically maps vertex-stored occlusal distance (mm) in `[0, proximity_range_mm]` in GPU.
+    pub proximity_range_mm: f32,
 }
 
 impl RenderLayerSpec {
@@ -62,6 +201,30 @@ impl RenderLayerSpec {
             unlit: false,
             clip_affected: true,
             always_on_top: false,
+            proximity_range_mm: 0.0,
+        }
+    }
+
+    /// Selecciona automáticamente `ColorMapKind::MeshVertexColor` (y activa `use_vertex_color = true`)
+    /// cuando `prefer_mesh_colors` es verdadero y la malla contiene colores reales (`.ply` / `.obj`);
+    /// de lo contrario emplea `ColorMapKind::Solid` con `fallback_tint` (comportamiento para `.stl`).
+    pub fn solid_or_mesh_color(
+        base_key: &str,
+        revision: u64,
+        mesh: &TriMeshData,
+        fallback_tint: [f32; 3],
+        opacity: f32,
+        prefer_mesh_colors: bool,
+    ) -> (String, ColorMapKind, Self) {
+        if prefer_mesh_colors && mesh.has_vertex_colors() {
+            let gpu_key = format!("{}_vrgb", base_key);
+            let mut sp = Self::solid(gpu_key.clone(), revision, fallback_tint, opacity);
+            sp.use_vertex_color = true;
+            (gpu_key, ColorMapKind::MeshVertexColor, sp)
+        } else {
+            let gpu_key = base_key.to_string();
+            let sp = Self::solid(gpu_key.clone(), revision, fallback_tint, opacity);
+            (gpu_key, ColorMapKind::Solid, sp)
         }
     }
 }
@@ -97,8 +260,22 @@ in vec2 v_uv;
 out vec4 FragColor;
 uniform vec3 u_bottom;
 uniform vec3 u_top;
+uniform float u_show_grid;
+uniform vec3 u_grid_minor_col;
+uniform vec3 u_grid_major_col;
+uniform vec2 u_grid_alpha;
 void main() {
     vec3 col = mix(u_bottom, u_top, clamp(v_uv.y, 0.0, 1.0));
+    if (u_show_grid > 0.5) {
+        float minor_step = 24.0;
+        float major_step = 120.0;
+        vec2 m_dist = abs(fract(gl_FragCoord.xy / minor_step - 0.5) - 0.5) * minor_step;
+        float m_line = 1.0 - smoothstep(0.0, 1.15, min(m_dist.x, m_dist.y));
+        vec2 M_dist = abs(fract(gl_FragCoord.xy / major_step - 0.5) - 0.5) * major_step;
+        float M_line = 1.0 - smoothstep(0.0, 1.35, min(M_dist.x, M_dist.y));
+        col = mix(col, u_grid_minor_col, m_line * u_grid_alpha.x);
+        col = mix(col, u_grid_major_col, M_line * u_grid_alpha.y);
+    }
     FragColor = vec4(col, 1.0);
 }
 "#;
@@ -122,7 +299,7 @@ void main() {
 }
 "#;
 
-const MESH_FRAG: &str = r#"#version 330 core
+pub const MESH_FRAG: &str = r#"#version 330 core
 in vec3 v_world_pos;
 in vec3 v_normal;
 in vec3 v_color;
@@ -138,6 +315,39 @@ uniform float u_use_vertex_color;
 uniform float u_unlit;
 uniform float u_clip_enabled;
 uniform vec4 u_clip_plane;
+uniform float u_proximity_range;
+
+vec3 eval_proximity_ramp(float cl, float range_mm) {
+    float r = max(range_mm, 0.15);
+    vec3 c_red    = vec3(0.92, 0.08, 0.12);
+    vec3 c_orange = vec3(0.98, 0.54, 0.08);
+    vec3 c_yellow = vec3(0.98, 0.90, 0.18);
+    vec3 c_green  = vec3(0.18, 0.84, 0.44);
+    vec3 c_cyan   = vec3(0.14, 0.64, 0.95);
+    vec3 c_blue   = vec3(0.14, 0.24, 0.68);
+    vec3 c_clear  = vec3(0.94, 0.91, 0.84);
+
+    if (cl <= -0.02) {
+        return c_red;
+    }
+    if (cl < 0.05) {
+        return mix(c_red, c_orange, clamp((cl + 0.02) / 0.07, 0.0, 1.0));
+    }
+    float span = max(r - 0.05, 0.12);
+    float t = clamp((cl - 0.05) / span, 0.0, 1.0);
+    if (t < 0.25) {
+        return mix(c_orange, c_yellow, t / 0.25);
+    } else if (t < 0.50) {
+        return mix(c_yellow, c_green, (t - 0.25) / 0.25);
+    } else if (t < 0.78) {
+        return mix(c_green, c_cyan, (t - 0.50) / 0.28);
+    } else if (cl <= r) {
+        return mix(c_cyan, c_blue, clamp((t - 0.78) / 0.22, 0.0, 1.0));
+    } else {
+        float fade = smoothstep(r, r + max(0.18, r * 0.20), cl);
+        return mix(c_blue, c_clear, fade);
+    }
+}
 
 void main() {
     if (u_clip_enabled > 0.5) {
@@ -146,7 +356,9 @@ void main() {
         }
     }
 
-    vec3 base_col = mix(u_tint, v_color, u_use_vertex_color);
+    vec3 base_col = (u_proximity_range > 0.001)
+        ? eval_proximity_ramp(v_color.r, u_proximity_range)
+        : mix(u_tint, v_color, u_use_vertex_color);
     if (u_unlit > 0.5) {
         FragColor = vec4(base_col, u_opacity);
         return;
@@ -172,13 +384,14 @@ void main() {
 
     vec3 H1 = normalize(L1 + V);
     float spec1 = pow(max(dot(N, H1), 0.0), max(u_shininess, 4.0)) * u_specular;
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+    float ndv = max(dot(N, V), 0.0);
+    float fresnel = pow(1.0 - ndv, 3.2);
 
     vec3 ambient = base_col * 0.26;
     vec3 lit = ambient
-             + base_col * (diff1 * 0.72 + diff2 * 0.24 + diff3 * 0.14)
-             + vec3(1.0, 0.98, 0.94) * spec1
-             + vec3(0.62, 0.31, 0.87) * (fresnel * 0.16);
+        + base_col * (diff1 * 0.72 + diff2 * 0.24 + diff3 * 0.14)
+        + vec3(1.0, 0.98, 0.94) * spec1
+        + vec3(0.62, 0.31, 0.87) * (fresnel * 0.16);
 
     FragColor = vec4(clamp(lit, 0.0, 1.0), u_opacity);
 }
@@ -211,6 +424,7 @@ unsafe fn compile_program(gl: &glow::Context, vert: &str, frag: &str) -> glow::P
 impl GlViewportRenderer {
     pub fn new(gl: &glow::Context) -> Self {
         unsafe {
+            detect_and_store_gl_hardware(gl);
             let bg_program = compile_program(gl, BG_VERT, BG_FRAG);
             let bg_vao = gl.create_vertex_array().expect("bg_vao");
             let mesh_program = compile_program(gl, MESH_VERT, MESH_FRAG);
@@ -332,15 +546,25 @@ impl GlViewportRenderer {
         self.flush_uploads(gl);
 
         unsafe {
-            // 1. Fondo degradado ciruela imperial + limpieza de depth buffer
+            // 1. Theme studio gradient backdrop + optional CAD grid + depth clear
             gl.disable(glow::DEPTH_TEST);
             gl.depth_mask(false);
             gl.disable(glow::CULL_FACE);
             gl.use_program(Some(self.bg_program));
+            let (bg_bot, bg_top) = viewport_bg_colors();
+            let (g_min, g_maj, g_alpha) = viewport_grid_colors();
             let u_bot = gl.get_uniform_location(self.bg_program, "u_bottom");
             let u_top = gl.get_uniform_location(self.bg_program, "u_top");
-            gl.uniform_3_f32(u_bot.as_ref(), VIEWPORT_BG_BOTTOM[0], VIEWPORT_BG_BOTTOM[1], VIEWPORT_BG_BOTTOM[2]);
-            gl.uniform_3_f32(u_top.as_ref(), VIEWPORT_BG_TOP[0], VIEWPORT_BG_TOP[1], VIEWPORT_BG_TOP[2]);
+            let u_grid = gl.get_uniform_location(self.bg_program, "u_show_grid");
+            let u_gmin = gl.get_uniform_location(self.bg_program, "u_grid_minor_col");
+            let u_gmaj = gl.get_uniform_location(self.bg_program, "u_grid_major_col");
+            let u_galpha = gl.get_uniform_location(self.bg_program, "u_grid_alpha");
+            gl.uniform_3_f32(u_bot.as_ref(), bg_bot[0], bg_bot[1], bg_bot[2]);
+            gl.uniform_3_f32(u_top.as_ref(), bg_top[0], bg_top[1], bg_top[2]);
+            gl.uniform_1_f32(u_grid.as_ref(), if show_viewport_grid() { 1.0 } else { 0.0 });
+            gl.uniform_3_f32(u_gmin.as_ref(), g_min[0], g_min[1], g_min[2]);
+            gl.uniform_3_f32(u_gmaj.as_ref(), g_maj[0], g_maj[1], g_maj[2]);
+            gl.uniform_2_f32(u_galpha.as_ref(), g_alpha[0], g_alpha[1]);
             gl.bind_vertex_array(Some(self.bg_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
@@ -362,6 +586,7 @@ impl GlViewportRenderer {
             let loc_unlit = gl.get_uniform_location(self.mesh_program, "u_unlit");
             let loc_clip_en = gl.get_uniform_location(self.mesh_program, "u_clip_enabled");
             let loc_clip_pl = gl.get_uniform_location(self.mesh_program, "u_clip_plane");
+            let loc_prox = gl.get_uniform_location(self.mesh_program, "u_proximity_range");
 
             gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, &mvp.to_cols_array());
             gl.uniform_3_f32(loc_eye.as_ref(), eye.x, eye.y, eye.z);
@@ -379,6 +604,7 @@ impl GlViewportRenderer {
                 gl.uniform_1_f32(loc_shin.as_ref(), layer.shininess);
                 gl.uniform_1_f32(loc_vcol.as_ref(), if layer.use_vertex_color { 1.0 } else { 0.0 });
                 gl.uniform_1_f32(loc_unlit.as_ref(), if layer.unlit { 1.0 } else { 0.0 });
+                gl.uniform_1_f32(loc_prox.as_ref(), layer.proximity_range_mm);
 
                 if layer.clip_affected {
                     if let Some(cp) = clip_plane {
@@ -435,10 +661,16 @@ impl GlViewportRenderer {
                 draw_layer(l);
             }
 
-            // Restaurar estado OpenGL limpio para egui
+            // Restaurar estado OpenGL limpio para egui (premultiplied alpha)
             gl.depth_mask(true);
             gl.disable(glow::DEPTH_TEST);
             gl.enable(glow::BLEND);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
             gl.use_program(None);
         }
     }
@@ -531,10 +763,36 @@ fn build_gpu_vertices(mesh: &TriMeshData, colormap: ColorMapKind) -> Vec<GpuVert
         let nm = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
         let col = match colormap {
             ColorMapKind::Solid => [1.0, 1.0, 1.0],
+            ColorMapKind::MeshVertexColor => {
+                mesh.vertex_colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0])
+            }
             ColorMapKind::UndercutRdYlGn => {
                 let ang = mesh.custom_scalars.get(i).copied().unwrap_or(15.0);
                 let t = ((ang + 25.0) / 60.0).clamp(0.0, 1.0);
                 sample_ramp(&RDYLGN, t)
+            }
+            ColorMapKind::DieUndercutMm => {
+                let base_stone = mesh
+                    .vertex_colors
+                    .get(i)
+                    .copied()
+                    .unwrap_or([0.94_f32, 0.89, 0.81]);
+                let yellow_mild = [0.99_f32, 0.86, 0.16];
+                let amber_border = [0.99_f32, 0.64, 0.10];
+                let red_crit = [0.95_f32, 0.17, 0.17];
+                let red_deep = [0.80_f32, 0.05, 0.09];
+                let d_mm = mesh.custom_scalars.get(i).copied().unwrap_or(0.0);
+                if d_mm <= 0.005 {
+                    base_stone
+                } else if d_mm <= 0.035 {
+                    lerp3(base_stone, yellow_mild, (d_mm - 0.005) / 0.030)
+                } else if d_mm <= 0.20 {
+                    lerp3(yellow_mild, amber_border, (d_mm - 0.035) / 0.165)
+                } else if d_mm <= 0.24 {
+                    lerp3(amber_border, red_crit, (d_mm - 0.20) / 0.04)
+                } else {
+                    lerp3(red_crit, red_deep, ((d_mm - 0.24) / 0.26).clamp(0.0, 1.0))
+                }
             }
             ColorMapKind::CurvatureMagma => {
                 let c = mesh.custom_scalars.get(i).copied().unwrap_or(0.0);
@@ -544,6 +802,10 @@ fn build_gpu_vertices(mesh: &TriMeshData, colormap: ColorMapKind) -> Vec<GpuVert
                 let cl = mesh.occlusal_clearance_mm.get(i).copied().unwrap_or(1.5);
                 let t = ((cl + 0.05) / 1.25).clamp(0.0, 1.0);
                 sample_ramp(&JET_R, t)
+            }
+            ColorMapKind::OcclusalProximityScalar => {
+                let cl = mesh.occlusal_clearance_mm.get(i).copied().unwrap_or(3.0);
+                [cl, 0.0, 0.0]
             }
             ColorMapKind::ThicknessViridis => {
                 let th = mesh.thickness_mm.get(i).copied().unwrap_or(1.0);

@@ -85,10 +85,26 @@ pub fn tr_process_type_for(lang: AppLanguage, raw: &str) -> String {
         Some(tr_for(lang, "Póntico de Puente", "Bridge Pontic", "Pôntico de Ponte"))
     } else if raw.contains("Carilla") {
         Some(tr_for(lang, "Carilla Estética (Veneer)", "Veneer", "Faceta / Lente de Contato"))
+    } else if raw.contains("Inlay") && !raw.contains("Onlay") {
+        Some(tr_for(lang, "Incrustación Inlay", "Inlay", "Incrustação Inlay"))
+    } else if raw.contains("Onlay") && !raw.contains("Inlay") {
+        Some(tr_for(lang, "Incrustación Onlay", "Onlay", "Incrustação Onlay"))
     } else if raw.contains("Incrustación") {
         Some(tr_for(lang, "Incrustación (Inlay / Onlay)", "Inlay / Onlay", "Inlay / Onlay"))
     } else if raw.contains("Cofia") {
         Some(tr_for(lang, "Cofia / Estructura", "Coping / Framework", "Coping / Infraestrutura"))
+    } else if raw.contains("Encerado")
+        || raw.contains("Enceramento")
+        || raw.contains("Wax-Up")
+        || raw.contains("WaxUp")
+        || raw.contains("DiagnosticWaxUp")
+    {
+        Some(tr_for(
+            lang,
+            "Encerado de Diagnóstico",
+            "Diagnostic Wax-Up",
+            "Enceramento Diagnóstico",
+        ))
     } else {
         None
     };

@@ -151,6 +151,11 @@ impl OrbitCamera {
         self.orientation = Self::quat_from_back_and_up(Vec3::new(0.62, -0.66, 0.44), Vec3::Z);
     }
 
+    /// Orienta la cámara mirando desde `back_dir` (dirección del target al ojo) con vertical `hint_up`.
+    pub fn set_view_from_back_and_up(&mut self, back_dir: Vec3, hint_up: Vec3) {
+        self.orientation = Self::quat_from_back_and_up(back_dir, hint_up);
+    }
+
     /// Genera el rayo 3D `(origin, dir_normalized)` en coordenadas del mundo desde un pixel en `rect`.
     pub fn screen_ray(&self, pos: Pos2, rect: Rect) -> (Vec3, Vec3) {
         let nx = ((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
