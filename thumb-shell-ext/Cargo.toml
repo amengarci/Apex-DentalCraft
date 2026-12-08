@@ -1,0 +1,24 @@
+[package]
+name = "apex-3d-thumb"
+version = "0.1.0"
+edition = "2021"
+description = "Windows Explorer transparent 3D thumbnail shell extension for STL, PLY, and OBJ dental models"
+
+[lib]
+name = "apex_3d_thumb"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "apex-3d-thumb"
+path = "src/bin/apex_3d_thumb.rs"
+
+[dependencies]
+glam = "0.29"
+stl_io = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

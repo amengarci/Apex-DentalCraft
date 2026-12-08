@@ -6,7 +6,10 @@ use crate::core::scene_file::{
     self, ApexSceneFile, ApexSceneModels, ApexSceneRestoration, ApexSceneViewState,
     APEX_SCENE_EXTENSION, APEX_SCENE_FORMAT_ID, APEX_SCENE_FORMAT_VERSION,
 };
-use crate::geometry::connector::fuse_bridge_watertight;
+use crate::geometry::connector::{
+    ensure_pontic_closed, fuse_bridge_watertight, fuse_waxup_with_base_model_watertight,
+    perforate_implant_screw_channel_watertight,
+};
 use crate::ui::bridge_sculpt_panel::{
     collect_group_connectors, is_final_bridge_up_to_date, resolve_unit_design_path,
     BridgeSculptPanelState,
@@ -16,7 +19,7 @@ use crate::render::camera::OrbitCamera;
 use crate::render::gl_renderer::{
     make_viewport_paint_callback, ColorMapKind, GlViewportRenderer, RenderLayerSpec,
 };
-use crate::theme::{self, AMBER, AMETHYST, BG_PANEL, BORDER_PLUM, CREAM, CREAM_MUTED, CYAN, EMERALD};
+use crate::theme::{self};
 use egui::{Align2, Area, CornerRadius, Frame, Margin, Order, RichText, Sense, Stroke};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +39,16 @@ pub enum ExportFormat {
     Obj,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPieceKind {
+    Standard,
+    WaxUpMockUpModel,
+    WaxUpUnitsOnly,
+}
+
 #[derive(Clone)]
 pub struct ExportPiece {
+    pub kind: ExportPieceKind,
     pub label: String,
     pub file_tag: String,
     pub fdis: Vec<i32>,
@@ -62,7 +73,10 @@ pub struct ExportPanelState {
 
     pub isolated_crown: bool,
     pub show_wireframe: bool,
+    pub show_scan_colors: bool,
     pub format: ExportFormat,
+    pub export_waxup_mockup: bool,
+    pub export_waxup_units_only: bool,
     pub export_scene: bool,
     pub export_die_model: bool,
     pub export_report: bool,
@@ -85,7 +99,10 @@ impl Default for ExportPanelState {
             audit: CamAudit::default(),
             isolated_crown: true,
             show_wireframe: false,
+            show_scan_colors: true,
             format: ExportFormat::StlBinary,
+            export_waxup_mockup: true,
+            export_waxup_units_only: true,
             export_scene: true,
             export_die_model: true,
             export_report: true,
@@ -168,10 +185,108 @@ impl ExportPanelState {
         let case_dir = case_manager.get_case_dir(&case.case_id);
         let design_dir = case_dir.join("design");
 
+        // 1. Diagnostic Wax-Up workflow: build BOTH Mock-Up Fused Model & Wax-Up Units Only deliverables
+        let waxup_fdis: Vec<i32> = case
+            .restorations
+            .iter()
+            .filter(|(_, u)| u.is_diagnostic_waxup())
+            .map(|(&f, _)| f)
+            .collect();
+        if !waxup_fdis.is_empty() {
+            let mut wax_meshes: Vec<TriMeshData> = Vec::new();
+            let mut loaded_wax_fdis: Vec<i32> = Vec::new();
+            for &fdi in &waxup_fdis {
+                if let Some(path) = resolve_unit_design_path(case, case_manager, fdi) {
+                    if let Ok(m) = TriMeshData::load_from_path(&path) {
+                        if !m.is_empty() {
+                            wax_meshes.push(ensure_pontic_closed(&m));
+                            loaded_wax_fdis.push(fdi);
+                        }
+                    }
+                }
+            }
+            if !wax_meshes.is_empty() {
+                let fdi_span_lbl = if loaded_wax_fdis.len() > 2 {
+                    format!(
+                        "#{}–#{}",
+                        loaded_wax_fdis.first().unwrap(),
+                        loaded_wax_fdis.last().unwrap()
+                    )
+                } else {
+                    loaded_wax_fdis
+                        .iter()
+                        .map(|d| format!("#{}", d))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+
+                if let Some((base_arch, _)) = &self.prep_mesh {
+                    let mockup_mesh = fuse_waxup_with_base_model_watertight(
+                        base_arch,
+                        &wax_meshes,
+                        case.prep_arch == "maxilla",
+                    );
+                    if !mockup_mesh.is_empty() {
+                        let audit = mockup_mesh.inspect_cam();
+                        let rev = self.bump();
+                        self.export_pieces.push(ExportPiece {
+                            kind: ExportPieceKind::WaxUpMockUpModel,
+                            label: format!(
+                                "{} ({})",
+                                tr("Mock-Up Fusionado", "Fused Mock-Up Model", "Mock-Up Fusionado"),
+                                fdi_span_lbl
+                            ),
+                            file_tag: "MockUp_Modelo_Fusionado".to_string(),
+                            fdis: loaded_wax_fdis.clone(),
+                            is_bridge: false,
+                            connector_summary: Vec::new(),
+                            mesh: mockup_mesh,
+                            rev,
+                            audit,
+                        });
+                    }
+                }
+
+                let mut wax_only = TriMeshData::default();
+                for wm in &wax_meshes {
+                    wax_only.merge_in_place(wm);
+                }
+                wax_only.compute_normals();
+                if !wax_only.is_empty() {
+                    let audit = wax_only.inspect_cam();
+                    let rev = self.bump();
+                    self.export_pieces.push(ExportPiece {
+                        kind: ExportPieceKind::WaxUpUnitsOnly,
+                        label: format!(
+                            "{} ({})",
+                            tr("Solo Piezas Enceradas", "Wax-Up Units Only", "Somente Peças Enceradas"),
+                            fdi_span_lbl
+                        ),
+                        file_tag: "Encerado_Solo_Piezas".to_string(),
+                        fdis: loaded_wax_fdis,
+                        is_bridge: false,
+                        connector_summary: Vec::new(),
+                        mesh: wax_only,
+                        rev,
+                        audit,
+                    });
+                }
+            }
+        }
+
+        // 2. Standard Crowns, Bridges, Veneers & Inlays/Onlays
         for group in groups {
             let mut members: Vec<(i32, TriMeshData, bool)> = Vec::new();
             let mut member_paths: Vec<PathBuf> = Vec::new();
             for &fdi in &group {
+                let is_wax = case
+                    .restorations
+                    .get(&fdi)
+                    .map(|u| u.is_diagnostic_waxup())
+                    .unwrap_or(false);
+                if is_wax {
+                    continue;
+                }
                 if let Some(path) = resolve_unit_design_path(case, case_manager, fdi) {
                     if let Ok(m) = TriMeshData::load_from_path(&path) {
                         if !m.is_empty() {
@@ -240,28 +355,87 @@ impl ExportPanelState {
                     continue;
                 }
 
+                let mut full_summary = connector_summary;
+                for &cfdi in &fdis {
+                    if let Some(u) = case.restorations.get(&cfdi) {
+                        if u.is_implant_crown() {
+                            let (orig, dir, rad) =
+                                u.compute_chimney_origin_and_axis(Some(fused.center().to_array()));
+                            fused = perforate_implant_screw_channel_watertight(
+                                &fused,
+                                Vec3::from_array(orig),
+                                Vec3::from_array(dir),
+                                rad,
+                            );
+                            full_summary.push(format!(
+                                "#{} • {}: Ø {:.2} mm",
+                                cfdi,
+                                tr(
+                                    "Chimenea de acceso al tornillo",
+                                    "Screw access channel",
+                                    "Chaminé de acesso ao parafuso"
+                                ),
+                                u.implant_config.chimney_diameter_mm
+                            ));
+                        }
+                    }
+                }
+
                 let audit = fused.inspect_cam();
                 let rev = self.bump();
                 self.export_pieces.push(ExportPiece {
+                    kind: ExportPieceKind::Standard,
                     label: format!("{} {}", tr("Puente", "Bridge", "Ponte"), fdi_label),
                     file_tag: format!("Puente_FDI{}", fdi_tag),
                     fdis,
                     is_bridge: true,
-                    connector_summary,
+                    connector_summary: full_summary,
                     mesh: fused,
                     rev,
                     audit,
                 });
             } else {
-                let (fdi, mesh, _is_p) = members.into_iter().next().unwrap();
+                let (fdi, mut mesh, _is_p) = members.into_iter().next().unwrap();
+                let mut implant_summary = Vec::new();
+                let mut label = format!("{} #{}", tr("Corona", "Crown", "Coroa"), fdi);
+                let mut file_tag = format!("FDI{}_Corona", fdi);
+                if let Some(u) = case.restorations.get(&fdi) {
+                    if u.is_implant_crown() {
+                        let (orig, dir, rad) =
+                            u.compute_chimney_origin_and_axis(Some(mesh.center().to_array()));
+                        mesh = perforate_implant_screw_channel_watertight(
+                            &mesh,
+                            Vec3::from_array(orig),
+                            Vec3::from_array(dir),
+                            rad,
+                        );
+                        label = format!(
+                            "{} #{}",
+                            tr("Corona sobre Implante", "Implant Crown", "Coroa sobre Implante"),
+                            fdi
+                        );
+                        file_tag = format!("FDI{}_Corona_Implante", fdi);
+                        implant_summary.push(format!(
+                            "#{} • {}: Ø {:.2} mm",
+                            fdi,
+                            tr(
+                                "Chimenea de acceso al tornillo",
+                                "Screw access channel",
+                                "Chaminé de acesso ao parafuso"
+                            ),
+                            u.implant_config.chimney_diameter_mm
+                        ));
+                    }
+                }
                 let audit = mesh.inspect_cam();
                 let rev = self.bump();
                 self.export_pieces.push(ExportPiece {
-                    label: format!("{} #{}", tr("Corona", "Crown", "Coroa"), fdi),
-                    file_tag: format!("FDI{}_Corona", fdi),
+                    kind: ExportPieceKind::Standard,
+                    label,
+                    file_tag,
                     fdis: vec![fdi],
                     is_bridge: false,
-                    connector_summary: Vec::new(),
+                    connector_summary: implant_summary,
                     mesh,
                     rev,
                     audit,
@@ -294,13 +468,27 @@ impl ExportPanelState {
         }
     }
 
+    pub fn save_scene_snapshot_to_dir(
+        &mut self,
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+        out_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        self.load_case(case, case_manager);
+        let prev_export_scene = self.export_scene;
+        self.export_scene = true;
+        let res = self.export_bundle_to_dir(case, case_manager, out_dir);
+        self.export_scene = prev_export_scene;
+        res
+    }
+
     pub fn export_bundle_to_dir(
         &mut self,
         case: &mut DentalCase,
         case_manager: &CaseManager,
         out_dir: &Path,
     ) -> Result<PathBuf, String> {
-        if self.export_pieces.is_empty() {
+        if self.export_pieces.is_empty() && !self.export_scene {
             return Err(tr(
                 "No hay restauraciones diseñadas para exportar.",
                 "No designed restorations to export.",
@@ -325,15 +513,35 @@ impl ExportPanelState {
             _ => "stl",
         };
 
-        // 1. Exportar cada restauración / puente diseñado
+        // 1. Exportar cada restauración / puente / entregable Wax-Up seleccionado
         let mut exported_records: Vec<(String, String)> = Vec::new();
         let mut restorations_meta: Vec<ApexSceneRestoration> = Vec::new();
         let mut first_mesh_path: Option<PathBuf> = None;
+        let mut mockup_fused_fname: Option<String> = None;
+        let mut waxup_only_fname: Option<String> = None;
 
-        for piece in &self.export_pieces {
+        let any_wax_toggle = self.export_waxup_mockup || self.export_waxup_units_only;
+        for (p_idx, piece) in self.export_pieces.iter().enumerate() {
+            let include_piece = match piece.kind {
+                ExportPieceKind::Standard => true,
+                ExportPieceKind::WaxUpMockUpModel => {
+                    self.export_waxup_mockup || (!any_wax_toggle && p_idx == self.selected_piece_idx)
+                }
+                ExportPieceKind::WaxUpUnitsOnly => {
+                    self.export_waxup_units_only || (!any_wax_toggle && p_idx == self.selected_piece_idx)
+                }
+            };
+            if !include_piece {
+                continue;
+            }
             let fname = format!("{}_{}.{}", stem, piece.file_tag, ext);
             let piece_path = out_dir.join(&fname);
             self.save_mesh_in_format(&piece.mesh, &piece_path)?;
+            if piece.kind == ExportPieceKind::WaxUpMockUpModel {
+                mockup_fused_fname = Some(fname.clone());
+            } else if piece.kind == ExportPieceKind::WaxUpUnitsOnly {
+                waxup_only_fname = Some(fname.clone());
+            }
             exported_records.push((piece.label.clone(), fname.clone()));
             restorations_meta.push(ApexSceneRestoration {
                 label: piece.label.clone(),
@@ -363,6 +571,8 @@ impl ExportPanelState {
             antagonist_model: None,
             antagonist_arch: ant_arch.to_string(),
             bite_model: None,
+            trimmed_die_model: None,
+            trimmed_antagonist_model: None,
         };
         let mut exported_models: Vec<String> = Vec::new();
 
@@ -422,33 +632,57 @@ impl ExportPanelState {
         let mut primary_path = first_mesh_path.unwrap_or_else(|| out_dir.to_path_buf());
         if self.export_scene {
             let mut unit_designs: BTreeMap<i32, String> = BTreeMap::new();
-            for (idx, piece) in self.export_pieces.iter().enumerate() {
-                if !piece.is_bridge && piece.fdis.len() == 1 {
-                    if let Some((_, fname)) = exported_records.get(idx) {
-                        unit_designs.insert(piece.fdis[0], fname.clone());
+            let units_dir = out_dir.join("unidades");
+            let case_dir = case_manager.get_case_dir(&case.case_id);
+            // Si el caso posee versión recortada sin zócalo/hollow para diseño, preservarla también en unidades/
+            if let Some(Some(t_rel)) = case.scans_trimmed.get(die_arch) {
+                let src_t = case_dir.join(t_rel);
+                if src_t.is_file() {
+                    let _ = std::fs::create_dir_all(&units_dir);
+                    let t_ext = src_t
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("stl")
+                        .to_ascii_lowercase();
+                    let dst_rel = format!("unidades/trimmed_{}.{}", die_arch, t_ext);
+                    if std::fs::copy(&src_t, out_dir.join(&dst_rel)).is_ok() {
+                        models_meta.trimmed_die_model = Some(dst_rel);
                     }
-                } else if piece.is_bridge {
-                    let units_dir = out_dir.join("unidades");
-                    for &fdi in &piece.fdis {
-                        if let Some(src) = resolve_unit_design_path(case, case_manager, fdi) {
-                            if src.is_file() {
-                                let _ = std::fs::create_dir_all(&units_dir);
-                                let rel = format!("unidades/unit_FDI{}.stl", fdi);
-                                let dst = out_dir.join(&rel);
-                                let is_stl = src
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .map(|e| e.eq_ignore_ascii_case("stl"))
-                                    .unwrap_or(false);
-                                if is_stl {
-                                    if std::fs::copy(&src, &dst).is_ok() {
-                                        unit_designs.insert(fdi, rel);
-                                    }
-                                } else if let Ok(m) = TriMeshData::load_from_path(&src) {
-                                    if m.save_stl_binary(&dst).is_ok() {
-                                        unit_designs.insert(fdi, rel);
-                                    }
-                                }
+                }
+            }
+            if let Some(Some(t_rel)) = case.scans_trimmed.get(ant_arch) {
+                let src_t = case_dir.join(t_rel);
+                if src_t.is_file() {
+                    let _ = std::fs::create_dir_all(&units_dir);
+                    let t_ext = src_t
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("stl")
+                        .to_ascii_lowercase();
+                    let dst_rel = format!("unidades/trimmed_{}.{}", ant_arch, t_ext);
+                    if std::fs::copy(&src_t, out_dir.join(&dst_rel)).is_ok() {
+                        models_meta.trimmed_antagonist_model = Some(dst_rel);
+                    }
+                }
+            }
+            for &fdi in case.restorations.keys() {
+                if let Some(src) = resolve_unit_design_path(case, case_manager, fdi) {
+                    if src.is_file() {
+                        let _ = std::fs::create_dir_all(&units_dir);
+                        let rel = format!("unidades/unit_FDI{}.stl", fdi);
+                        let dst = out_dir.join(&rel);
+                        let is_stl = src
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("stl"))
+                            .unwrap_or(false);
+                        if is_stl {
+                            if std::fs::copy(&src, &dst).is_ok() {
+                                unit_designs.insert(fdi, rel);
+                            }
+                        } else if let Ok(m) = TriMeshData::load_from_path(&src) {
+                            if m.save_stl_binary(&dst).is_ok() {
+                                unit_designs.insert(fdi, rel);
                             }
                         }
                     }
@@ -456,6 +690,11 @@ impl ExportPanelState {
             }
 
             case.sync_active_to_unit();
+            let unit_insertion_axes: BTreeMap<i32, [f32; 3]> = case
+                .restorations
+                .iter()
+                .map(|(&fdi, u)| (fdi, u.insertion_axis))
+                .collect();
             let scene_fname = format!("{}.{}", stem, APEX_SCENE_EXTENSION);
             let scene_path = out_dir.join(&scene_fname);
             let scene = ApexSceneFile {
@@ -467,6 +706,15 @@ impl ExportPanelState {
                 models: models_meta.clone(),
                 restorations: restorations_meta,
                 unit_designs,
+                unit_insertion_axes,
+                waxup_config: if case.has_diagnostic_waxup() {
+                    Some(case.waxup_config.clone())
+                } else {
+                    None
+                },
+                occlusion_config: Some(case.occlusion_config.clone()),
+                mockup_fused_model: mockup_fused_fname,
+                waxup_only_model: waxup_only_fname,
                 view_state: ApexSceneViewState {
                     camera_target: self.camera.target.to_array(),
                     camera_orientation: self.camera.orientation.to_array(),
@@ -499,8 +747,14 @@ impl ExportPanelState {
                     piece.label, fname, status, piece.audit.n_faces, piece.audit.folded_edges, piece.audit.volume_mm3
                 ));
                 if !piece.connector_summary.is_empty() {
+                    let lbl = if piece.is_bridge {
+                        "Conectores / Acceso"
+                    } else {
+                        "Acceso sobre Implante"
+                    };
                     pieces_txt.push_str(&format!(
-                        "  Conectores Puente: {}\n",
+                        "  {}: {}\n",
+                        lbl,
                         piece.connector_summary.join(" ; ")
                     ));
                 }
@@ -584,338 +838,11 @@ impl ExportPanelState {
     ) -> ExportAction {
         let mut action = ExportAction::None;
 
-        let card_frame = Frame::NONE
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_PLUM))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10));
-
         // ==================================================================
-        // PANEL IZQUIERDO: Auditoría CAM y Exportación
-        // ==================================================================
-        egui::SidePanel::left("export_left_col")
-            .exact_width(385.0)
-            .resizable(false)
-            .frame(Frame::NONE.fill(theme::BG_MAIN).inner_margin(Margin::same(10)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    card_frame.show(ui, |ui| {
-                        ui.label(RichText::new(tr("Ficha de Orden — Apex Dental Lab", "Order Sheet — Apex Dental Lab", "Ficha da Ordem — Apex Dental Lab")).strong().size(13.0).color(CREAM));
-                        let p = &case.design_params;
-                        ui.label(format!("{}: {}", tr("Paciente", "Patient", "Paciente"), case.patient_name));
-                        ui.label(format!(
-                            "{}: {}",
-                            tr("Odontólogo", "Doctor", "Dentista"),
-                            if case.doctor_name.is_empty() { tr("No especificado", "Not specified", "Não especificado") } else { &case.doctor_name }
-                        ));
-                        ui.label(format!("{}: #{} ({})", tr("Pieza Activa", "Active Unit", "Dente Ativo"), case.tooth_number, case.shade));
-                        ui.label(RichText::new(format!("{}: {}", tr("Orden", "Order", "Ordem"), case.format_order_summary())).size(11.0).color(CREAM_MUTED));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {:.0} µm | {} {:.0} µm | {}. {:.2} mm",
-                                tr("Cemento", "Cement", "Cimento"),
-                                p.cement_gap_mm * 1000.0,
-                                tr("Margen", "Margin", "Término"),
-                                p.marginal_gap_mm * 1000.0,
-                                tr("Espesor mín", "Min. wall", "Espessura mín"),
-                                p.min_thickness_mm
-                            ))
-                            .size(11.0)
-                            .color(EMERALD),
-                        );
-                    });
-
-                    ui.add_space(8.0);
-                    card_frame.show(ui, |ui| {
-                        ui.label(RichText::new(tr("Auditoría de Calidad CAM / Impresión 3D", "CAM / 3D Print Quality Audit", "Auditoria de Qualidade CAM / Impressão 3D")).strong().size(13.0).color(CREAM));
-
-                        if self.export_pieces.len() > 1 {
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!("{} ({}):", tr("Entregas CAM", "CAM Units", "Unidades CAM"), self.export_pieces.len()))
-                                    .size(10.8)
-                                    .color(CREAM_MUTED),
-                            );
-                            let mut next_idx: Option<usize> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                for (idx, piece) in self.export_pieces.iter().enumerate() {
-                                    let wt_icon = if piece.audit.watertight { "✔" } else { "⚠" };
-                                    if ui
-                                        .selectable_label(
-                                            self.selected_piece_idx == idx,
-                                            RichText::new(format!("{} {}", wt_icon, piece.label)).size(10.8),
-                                        )
-                                        .clicked()
-                                    {
-                                        next_idx = Some(idx);
-                                    }
-                                }
-                            });
-                            if let Some(i) = next_idx {
-                                self.selected_piece_idx = i;
-                                self.sync_selected_piece();
-                            }
-                            ui.separator();
-                        }
-
-                        if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
-                            let tag_type = if piece.is_bridge {
-                                tr("PUENTE FUSIONADO (MALLA ÚNICA)", "FUSED BRIDGE (SINGLE SOLID)", "PONTE FUSIONADA (PEÇA ÚNICA)")
-                            } else {
-                                tr("RESTAURACIÓN INDIVIDUAL", "SINGLE RESTORATION", "RESTAURAÇÃO UNITÁRIA")
-                            };
-                            ui.label(RichText::new(format!("{} — {}", piece.label, tag_type)).size(11.0).strong().color(CYAN));
-
-                            if !piece.connector_summary.is_empty() {
-                                ui.label(RichText::new(tr("Conectores:", "Connectors:", "Conectores:")).size(10.5).color(CREAM_MUTED));
-                                for line in &piece.connector_summary {
-                                    ui.label(RichText::new(format!("  • {}", line)).size(10.5).color(EMERALD));
-                                }
-                            }
-                        }
-
-                        if self.audit.valid {
-                            if self.audit.watertight {
-                                ui.label(RichText::new(tr("✔ MALLA CERRADA (WATERTIGHT) — LISTA PARA CAM", "✔ WATERTIGHT CLOSED MESH — CAM READY", "✔ MALHA FECHADA (WATERTIGHT) — PRONTA PARA CAM")).strong().color(EMERALD));
-                            } else {
-                                ui.label(
-                                    RichText::new(format!("⚠ {} {} — {}", self.audit.open_edges, tr("aristas abiertas", "open edges", "arestas abertas"), tr("Verificar en slicer", "Check in slicer", "Verificar no slicer")))
-                                        .strong()
-                                        .color(AMBER),
-                                );
-                            }
-                            let vol_cm3 = self.audit.volume_mm3 / 1000.0;
-                            ui.label(format!(
-                                "• {}: {:.2} × {:.2} × {:.2} mm",
-                                tr("Dimensiones", "Dimensions", "Dimensões"),
-                                self.audit.dims_mm.x, self.audit.dims_mm.y, self.audit.dims_mm.z
-                            ));
-                            ui.label(format!("• {}: {:.1} mm³ ({:.3} cm³)", tr("Volumen neto", "Net volume", "Volume líquido"), self.audit.volume_mm3, vol_cm3));
-                            ui.label(format!(
-                                "• {} Zirconia: {:.2} g | Disilicato: {:.2} g | Resina: {:.2} g",
-                                tr("Masa est.", "Est. mass", "Massa est."),
-                                vol_cm3 * 6.05,
-                                vol_cm3 * 2.50,
-                                vol_cm3 * 1.18
-                            ));
-                            ui.label(format!(
-                                "• {}: {} vtx / {} tris  |  {}: {}",
-                                tr("Geometría", "Geometry", "Geometria"),
-                                self.audit.n_vertices, self.audit.n_faces,
-                                tr("Pliegues", "Folds", "Dobras"),
-                                self.audit.folded_edges
-                            ));
-                        } else {
-                            ui.label(RichText::new(tr("⚠ Genera primero la(s) restauración(es) en el Módulo 4.", "⚠ Generate restoration(s) in Module 4 first.", "⚠ Gere primeiro a(s) restauração(ões) no Módulo 4.")).color(AMBER));
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    card_frame.show(ui, |ui| {
-                        ui.label(RichText::new(tr("Inspección Pre-Fresado", "Pre-Milling Inspection", "Inspeção Pré-Fresagem")).strong().size(13.0));
-                        ui.checkbox(&mut self.isolated_crown, tr("Aislar Pieza / Puente Seleccionado (Intaglio Interno)", "Isolate Selected Unit / Bridge (Internal Intaglio)", "Isolar Dente / Ponte Selecionada (Intaglio Interno)"));
-                        ui.checkbox(&mut self.show_wireframe, tr("Mostrar Malla Triangular STL", "Show STL Triangle Wireframe", "Mostrar Malha Triangular STL"));
-                        ui.add_space(4.0);
-                        if theme::accent_button(ui, tr("🔍 Abrir Escena Completa en Visor STL", "🔍 Open Full Scene in 3D Viewer", "🔍 Abrir Cena Completa no Visor STL")).clicked() {
-                            action = ExportAction::OpenInStlViewer;
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    card_frame.show(ui, |ui| {
-                        ui.label(RichText::new(tr("Opciones de Exportación Local", "Local Export Options", "Opções de Exportação Local")).strong().size(13.0));
-                        egui::ComboBox::from_id_salt("exp_fmt_cb")
-                            .width(ui.available_width())
-                            .selected_text(match self.format {
-                                ExportFormat::StlBinary => tr("STL Binario (.stl) — Estándar CAM / Slicers", "Binary STL (.stl) — CAM / Slicer Standard", "STL Binário (.stl) — Padrão CAM / Slicers"),
-                                ExportFormat::StlAscii => tr("STL ASCII (.stl) — Texto Legible", "ASCII STL (.stl) — Human Readable", "STL ASCII (.stl) — Texto Legível"),
-                                ExportFormat::Obj => "Wavefront OBJ (.obj)",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.format, ExportFormat::StlBinary, tr("STL Binario (.stl) — Estándar CAM / Slicers", "Binary STL (.stl) — CAM / Slicer Standard", "STL Binário (.stl) — Padrão CAM / Slicers"));
-                                ui.selectable_value(&mut self.format, ExportFormat::StlAscii, tr("STL ASCII (.stl) — Texto Legible", "ASCII STL (.stl) — Human Readable", "STL ASCII (.stl) — Texto Legível"));
-                                ui.selectable_value(&mut self.format, ExportFormat::Obj, "Wavefront OBJ (.obj)");
-                            });
-
-                        ui.checkbox(
-                            &mut self.export_scene,
-                            tr(
-                                "Guardar Escena Apex DentalCraft (.apexscene)",
-                                "Save Apex DentalCraft Scene (.apexscene)",
-                                "Salvar Cena Apex DentalCraft (.apexscene)",
-                            ),
-                        );
-                        ui.checkbox(
-                            &mut self.export_die_model,
-                            tr(
-                                "Exportar STL de Muñón (Modelo Trabajo) y Antagonista",
-                                "Export Die (Working Model) & Antagonist STLs",
-                                "Exportar STL do Troquel (Modelo Trabalho) e Antagonista",
-                            ),
-                        );
-                        ui.checkbox(
-                            &mut self.export_report,
-                            tr(
-                                "Incluir Ficha Técnica de Orden (.txt)",
-                                "Include Technical Order Sheet (.txt)",
-                                "Incluir Ficha Técnica da Ordem (.txt)",
-                            ),
-                        );
-
-                        let default_dir = scene_file::default_case_export_dir(case);
-                        ui.add_space(4.0);
-                        Frame::NONE
-                            .fill(theme::BG_DEEP)
-                            .stroke(Stroke::new(1.0_f32, BORDER_PLUM))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(tr(
-                                        "📁 Carpeta de exportación (en carpeta del programa):",
-                                        "📁 Export folder (in program directory):",
-                                        "📁 Pasta de exportação (na pasta do programa):",
-                                    ))
-                                    .strong()
-                                    .size(10.5)
-                                    .color(CYAN),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(default_dir.display().to_string())
-                                            .size(10.0)
-                                            .color(CREAM_MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-
-                        ui.add_space(6.0);
-                        let has_crown = !self.export_pieces.is_empty();
-                        ui.add_enabled_ui(has_crown, |ui| {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 38.0],
-                                    egui::Button::new(
-                                        RichText::new(tr(
-                                            "★ Exportar en Carpeta Casos (.apexscene + STLs)",
-                                            "★ Export to Casos Folder (.apexscene + STLs)",
-                                            "★ Exportar na Pasta Casos (.apexscene + STLs)",
-                                        ))
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(0x23, 0x03, 0x2E)),
-                                    )
-                                    .fill(CREAM),
-                                )
-                                .clicked()
-                            {
-                                match self.export_bundle_to_dir(case, case_manager, &default_dir) {
-                                    Ok(_) => {
-                                        action = ExportAction::StatusMessage(format!(
-                                            "{} {}",
-                                            tr(
-                                                "✔ Escena (.apexscene) y STLs exportados en",
-                                                "✔ Scene (.apexscene) & STLs exported to",
-                                                "✔ Cena (.apexscene) e STLs exportados em",
-                                            ),
-                                            default_dir.display()
-                                        ))
-                                    }
-                                    Err(e) => {
-                                        action = ExportAction::StatusMessage(format!(
-                                            "{}: {}",
-                                            tr("Error al exportar", "Export error", "Erro ao exportar"),
-                                            e
-                                        ))
-                                    }
-                                }
-                            }
-
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button(tr(
-                                        "Exportar Copia en Otra Carpeta...",
-                                        "Export Copy to Folder...",
-                                        "Exportar Cópia em Outra Pasta...",
-                                    ))
-                                    .clicked()
-                                {
-                                    let mut dlg = rfd::FileDialog::new().set_title(tr(
-                                        "Seleccionar carpeta para guardar Escena (.apexscene) y STLs",
-                                        "Select folder to save Scene (.apexscene) & STLs",
-                                        "Selecionar pasta para salvar Cena (.apexscene) e STLs",
-                                    ));
-                                    let casos_root = scene_file::default_casos_dir();
-                                    if casos_root.exists() {
-                                        dlg = dlg.set_directory(&casos_root);
-                                    }
-                                    if let Some(folder) = dlg.pick_folder() {
-                                        let dest = folder.join(&case.case_id);
-                                        match self.export_bundle_to_dir(case, case_manager, &dest) {
-                                            Ok(_) => {
-                                                action = ExportAction::StatusMessage(format!(
-                                                    "{} {}",
-                                                    tr("✔ Guardado en", "✔ Saved to", "✔ Salvo em"),
-                                                    dest.display()
-                                                ))
-                                            }
-                                            Err(e) => {
-                                                action = ExportAction::StatusMessage(format!(
-                                                    "{}: {}",
-                                                    tr("Error al exportar", "Export error", "Erro ao exportar"),
-                                                    e
-                                                ))
-                                            }
-                                        }
-                                    }
-                                }
-                                if ui
-                                    .button(tr(
-                                        "📂 Abrir Carpeta Casos",
-                                        "📂 Open Casos Folder",
-                                        "📂 Abrir Pasta Casos",
-                                    ))
-                                    .clicked()
-                                {
-                                    let open_dir = if let Some(d) = &self.last_export_dir {
-                                        d.clone()
-                                    } else if default_dir.exists() {
-                                        default_dir.clone()
-                                    } else {
-                                        let root = scene_file::default_casos_dir();
-                                        let _ = std::fs::create_dir_all(&root);
-                                        root
-                                    };
-                                    let _ = std::fs::create_dir_all(&open_dir);
-                                    #[cfg(target_os = "windows")]
-                                    let _ = std::process::Command::new("explorer").arg(&open_dir).spawn();
-                                    #[cfg(target_os = "linux")]
-                                    let _ = std::process::Command::new("xdg-open").arg(&open_dir).spawn();
-                                }
-                            });
-                        });
-
-                        if !self.last_export_msg.is_empty() {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.last_export_msg)
-                                        .size(10.5)
-                                        .color(EMERALD),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
-                });
-            });
-
-        // ==================================================================
-        // VISOR 3D DE INSPECCIÓN PRE-FRESADO
+        // VISOR 3D DE INSPECCIÓN PRE-FRESADO (PANTALLA COMPLETA, SIN BARRA LATERAL)
         // ==================================================================
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(theme::BG_DEEP))
+            .frame(Frame::NONE.fill(theme::bg_deep()))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -926,21 +853,45 @@ impl ExportPanelState {
                     if !self.isolated_crown {
                         let mut rendered_any_arch = false;
                         if let Some((mand, rev)) = &self.mandible_mesh {
-                            guard.ensure_mesh_uploaded("e5_mand", *rev, mand, ColorMapKind::Solid);
                             let op = if case.prep_arch == "mandible" { 1.0 } else { 0.50 };
-                            layers.push(RenderLayerSpec::solid("e5_mand", *rev, [0.90, 0.84, 0.75], op));
+                            let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                "e5_mand",
+                                *rev,
+                                mand,
+                                [0.90, 0.84, 0.75],
+                                op,
+                                self.show_scan_colors,
+                            );
+                            guard.ensure_mesh_uploaded(&gk, *rev, mand, cmap);
+                            layers.push(sp);
                             rendered_any_arch = true;
                         }
                         if let Some((max, rev)) = &self.maxilla_mesh {
-                            guard.ensure_mesh_uploaded("e5_max", *rev, max, ColorMapKind::Solid);
                             let op = if case.prep_arch == "maxilla" { 1.0 } else { 0.50 };
-                            layers.push(RenderLayerSpec::solid("e5_max", *rev, [0.90, 0.84, 0.75], op));
+                            let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                "e5_max",
+                                *rev,
+                                max,
+                                [0.90, 0.84, 0.75],
+                                op,
+                                self.show_scan_colors,
+                            );
+                            guard.ensure_mesh_uploaded(&gk, *rev, max, cmap);
+                            layers.push(sp);
                             rendered_any_arch = true;
                         }
                         if !rendered_any_arch {
                             if let Some((prep, rev)) = &self.prep_mesh {
-                                guard.ensure_mesh_uploaded("e5_prep", *rev, prep, ColorMapKind::Solid);
-                                layers.push(RenderLayerSpec::solid("e5_prep", *rev, [0.90, 0.84, 0.75], 1.0));
+                                let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                    "e5_prep",
+                                    *rev,
+                                    prep,
+                                    [0.90, 0.84, 0.75],
+                                    1.0,
+                                    self.show_scan_colors,
+                                );
+                                guard.ensure_mesh_uploaded(&gk, *rev, prep, cmap);
+                                layers.push(sp);
                             }
                         }
 
@@ -978,16 +929,16 @@ impl ExportPanelState {
                 ));
             });
 
-        // Barra superior de vistas de cámara en Módulo 5
+        // Centered camera preset pill in Module 6
         Area::new(egui::Id::new("e5_cam_bar"))
-            .anchor(Align2::CENTER_TOP, egui::vec2(190.0, 68.0))
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, theme::viewport_top_offset(ctx)))
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(0x21, 0x05, 0x2C, 238))
-                    .stroke(Stroke::new(1.3_f32, AMETHYST))
+                    .fill(theme::floating_bar_fill())
+                    .stroke(Stroke::new(1.1_f32, theme::accent_purple()))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 5))
+                    .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.button(tr("Oclusal (+Z)", "Occlusal (+Z)", "Oclusal (+Z)")).clicked() { self.camera.set_view_occlusal_top(); }
@@ -995,7 +946,7 @@ impl ExportPanelState {
                             if ui.button(tr("Vestibular", "Buccal", "Vestibular")).clicked() { self.camera.set_view_frontal(); }
                             if ui.button("Lingual").clicked() { self.camera.set_view_lingual(); }
                             if ui.button(tr("Isométrica", "Isometric", "Isométrica")).clicked() { self.camera.set_view_isometric(); }
-                            if ui.button(tr("Centrar Pieza", "Center Unit", "Centralizar Peça")).clicked() {
+                            if ui.button(tr("Centrar", "Center", "Centralizar")).clicked() {
                                 if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
                                     let (mn, mx) = piece.mesh.bounds();
                                     self.camera.frame_bounds(mn, mx);
@@ -1007,6 +958,476 @@ impl ExportPanelState {
                         });
                     });
             });
+
+        // ==================================================================
+        // FLOATING COLLAPSIBLE PANELS: Order/Audit, Inspection & Export
+        // ==================================================================
+        theme::show_cad_window(
+            ctx,
+            "export",
+            "export_win_order_audit",
+            tr("1. Ficha y Auditoría CAM", "1. Order & CAM Audit", "1. Ficha e Auditoria CAM"),
+            theme::DockSide::Left,
+            0,
+            true,
+            |ui| {
+                let p = &case.design_params;
+                ui.label(
+                    RichText::new(tr("Ficha de Orden — Apex Dental Lab", "Order Sheet — Apex Dental Lab", "Ficha da Ordem — Apex Dental Lab"))
+                        .strong()
+                        .size(11.5)
+                        .color(theme::text_primary()),
+                );
+                ui.label(RichText::new(format!("{}: {}", tr("Paciente", "Patient", "Paciente"), case.patient_name)).size(11.0));
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {}",
+                        tr("Odontólogo", "Doctor", "Dentista"),
+                        if case.doctor_name.is_empty() { tr("No especificado", "Not specified", "Não especificado") } else { &case.doctor_name }
+                    ))
+                    .size(11.0),
+                );
+                ui.label(RichText::new(format!("{}: #{} ({})", tr("Pieza Activa", "Active Unit", "Dente Ativo"), case.tooth_number, case.shade)).size(11.0));
+                ui.add(egui::Label::new(RichText::new(format!("{}: {}", tr("Orden", "Order", "Ordem"), case.format_order_summary())).size(10.5).color(theme::text_muted())).wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} {:.0} µm | {} {:.0} µm | {}. {:.2} mm",
+                            tr("Cemento", "Cement", "Cimento"),
+                            p.cement_gap_mm * 1000.0,
+                            tr("Margen", "Margin", "Término"),
+                            p.marginal_gap_mm * 1000.0,
+                            tr("Espesor mín", "Min. wall", "Espessura mín"),
+                            p.min_thickness_mm
+                        ))
+                        .size(10.5)
+                        .color(theme::accent_emerald()),
+                    )
+                    .wrap(),
+                );
+
+                ui.separator();
+                ui.label(
+                    RichText::new(tr("Auditoría de Calidad CAM / 3D", "CAM / 3D Print Audit", "Auditoria de Qualidade CAM / 3D"))
+                        .strong()
+                        .size(11.5)
+                        .color(theme::text_primary()),
+                );
+
+                if self.export_pieces.len() > 1 {
+                    ui.label(
+                        RichText::new(format!("{} ({}):", tr("Entregas CAM", "CAM Units", "Unidades CAM"), self.export_pieces.len()))
+                            .size(10.5)
+                            .color(theme::text_muted()),
+                    );
+                    let mut next_idx: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, piece) in self.export_pieces.iter().enumerate() {
+                            let wt_icon = if piece.audit.watertight { "✔" } else { "⚠" };
+                            let is_sel = self.selected_piece_idx == idx;
+                            let lbl_col = if is_sel && theme::is_light() { egui::Color32::WHITE } else { theme::text_primary() };
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(format!("{} {}", wt_icon, piece.label)).size(10.5).color(lbl_col),
+                                )
+                                .clicked()
+                            {
+                                next_idx = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(i) = next_idx {
+                        self.selected_piece_idx = i;
+                        self.sync_selected_piece();
+                    }
+                    ui.separator();
+                }
+
+                if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
+                    let tag_type = match piece.kind {
+                        ExportPieceKind::WaxUpMockUpModel => tr(
+                            "MODELO MOCK-UP FUSIONADO (IMPRESIÓN 3D)",
+                            "FUSED DIAGNOSTIC MOCK-UP MODEL (3D PRINT)",
+                            "MODELO MOCK-UP FUSIONADO (IMPRESSÃO 3D)",
+                        ),
+                        ExportPieceKind::WaxUpUnitsOnly => tr(
+                            "SOLO PIEZAS ENCERADAS (GEOMETRÍA WAX-UP)",
+                            "WAX-UP UNITS ONLY (WAX GEOMETRY)",
+                            "SOMENTE PEÇAS ENCERADAS (GEOMETRIA WAX-UP)",
+                        ),
+                        ExportPieceKind::Standard => {
+                            if piece.is_bridge {
+                                tr("PUENTE FUSIONADO (MALLA ÚNICA)", "FUSED BRIDGE (SINGLE SOLID)", "PONTE FUSIONADA (PEÇA ÚNICA)")
+                            } else {
+                                tr("RESTAURACIÓN INDIVIDUAL", "SINGLE RESTORATION", "RESTAURAÇÃO UNITÁRIA")
+                            }
+                        }
+                    };
+                    ui.add(egui::Label::new(RichText::new(format!("{} — {}", piece.label, tag_type)).size(10.5).strong().color(theme::accent_cyan())).wrap());
+
+                    if !piece.connector_summary.is_empty() {
+                        let sum_hdr = if piece.is_bridge {
+                            tr("Conectores / Acceso:", "Connectors / Access:", "Conectores / Acesso:")
+                        } else {
+                            tr("Acceso sobre Implante:", "Implant Access:", "Acesso sobre Implante:")
+                        };
+                        ui.label(RichText::new(sum_hdr).size(10.0).color(theme::text_muted()));
+                        for line in &piece.connector_summary {
+                            ui.add(egui::Label::new(RichText::new(format!("• {}", line)).size(10.0).color(theme::accent_emerald())).wrap());
+                        }
+                    }
+                }
+
+                if self.audit.valid {
+                    if self.audit.watertight {
+                        ui.add(egui::Label::new(RichText::new(tr("✔ MALLA CERRADA (WATERTIGHT) — LISTA CAM", "✔ WATERTIGHT CLOSED MESH — CAM READY", "✔ MALHA FECHADA (WATERTIGHT) — PRONTA CAM")).strong().size(10.5).color(theme::accent_emerald())).wrap());
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("⚠ {} {} — {}", self.audit.open_edges, tr("aristas abiertas", "open edges", "arestas abertas"), tr("Verificar en slicer", "Check in slicer", "Verificar no slicer")))
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::accent_amber()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    let vol_cm3 = self.audit.volume_mm3 / 1000.0;
+                    ui.label(RichText::new(format!(
+                        "• {}: {:.2} × {:.2} × {:.2} mm",
+                        tr("Dim.", "Dims", "Dim."),
+                        self.audit.dims_mm.x, self.audit.dims_mm.y, self.audit.dims_mm.z
+                    )).size(10.5));
+                    ui.label(RichText::new(format!("• {}: {:.1} mm³ ({:.3} cm³)", tr("Vol.", "Volume", "Vol."), self.audit.volume_mm3, vol_cm3)).size(10.5));
+                    ui.add(egui::Label::new(RichText::new(format!(
+                        "• {} Zr: {:.2}g | LiSi: {:.2}g | Res: {:.2}g",
+                        tr("Masa est.", "Est. mass", "Massa est."),
+                        vol_cm3 * 6.05,
+                        vol_cm3 * 2.50,
+                        vol_cm3 * 1.18
+                    )).size(10.0)).wrap());
+                    ui.label(RichText::new(format!(
+                        "• {} vtx / {} tris | {}: {}",
+                        self.audit.n_vertices, self.audit.n_faces,
+                        tr("Pliegues", "Folds", "Dobras"),
+                        self.audit.folded_edges
+                    )).size(10.0).color(theme::text_muted()));
+                } else {
+                    ui.add(egui::Label::new(RichText::new(tr("⚠ Genera primero las restauraciones en el Módulo 4.", "⚠ Generate restoration(s) in Module 4 first.", "⚠ Gere primeiro as restaurações no Módulo 4.")).size(10.5).color(theme::accent_amber())).wrap());
+                }
+            },
+        );
+
+        theme::show_cad_window(
+            ctx,
+            "export",
+            "export_win_inspect",
+            tr("2. Inspección Pre-Fresado", "2. Pre-Milling Inspection", "2. Inspeção Pré-Fresagem"),
+            theme::DockSide::Left,
+            1,
+            true,
+            |ui| {
+                ui.checkbox(&mut self.isolated_crown, tr("Aislar Pieza / Puente (Intaglio)", "Isolate Selected Unit / Bridge", "Isolar Peça / Ponte (Intaglio)"));
+                ui.checkbox(&mut self.show_wireframe, tr("Mostrar Malla Triangular STL", "Show STL Triangle Wireframe", "Mostrar Malha Triangular STL"));
+                let has_scan_rgb = self
+                    .mandible_mesh
+                    .as_ref()
+                    .map(|(m, _)| m.has_vertex_colors())
+                    .unwrap_or(false)
+                    || self
+                        .maxilla_mesh
+                        .as_ref()
+                        .map(|(m, _)| m.has_vertex_colors())
+                        .unwrap_or(false)
+                    || self
+                        .prep_mesh
+                        .as_ref()
+                        .map(|(m, _)| m.has_vertex_colors())
+                        .unwrap_or(false);
+                if has_scan_rgb {
+                    ui.checkbox(
+                        &mut self.show_scan_colors,
+                        tr(
+                            "🎨 Mostrar color real (PLY / OBJ)",
+                            "🎨 Show true scan color (PLY / OBJ)",
+                            "🎨 Mostrar cor real (PLY / OBJ)",
+                        ),
+                    );
+                }
+                ui.add_space(4.0);
+                if theme::accent_button(ui, tr("🔍 Abrir Escena en Visor STL", "🔍 Open Scene in 3D Viewer", "🔍 Abrir Cena no Visor STL")).clicked() {
+                    action = ExportAction::OpenInStlViewer;
+                }
+            },
+        );
+
+        theme::show_cad_window(
+            ctx,
+            "export",
+            "export_win_local_exp",
+            tr("3. Exportación Local", "3. Local Export", "3. Exportação Local"),
+            theme::DockSide::Right,
+            0,
+            true,
+            |ui| {
+                egui::ComboBox::from_id_salt("exp_fmt_cb")
+                    .width(ui.available_width())
+                    .selected_text(match self.format {
+                        ExportFormat::StlBinary => tr("STL Binario (.stl) — Estándar CAM", "Binary STL (.stl) — CAM Standard", "STL Binário (.stl) — Padrão CAM"),
+                        ExportFormat::StlAscii => tr("STL ASCII (.stl) — Texto Legible", "ASCII STL (.stl) — Human Readable", "STL ASCII (.stl) — Texto Legível"),
+                        ExportFormat::Obj => "Wavefront OBJ (.obj)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.format, ExportFormat::StlBinary, tr("STL Binario (.stl) — Estándar CAM", "Binary STL (.stl) — CAM Standard", "STL Binário (.stl) — Padrão CAM"));
+                        ui.selectable_value(&mut self.format, ExportFormat::StlAscii, tr("STL ASCII (.stl) — Texto Legible", "ASCII STL (.stl) — Human Readable", "STL ASCII (.stl) — Texto Legível"));
+                        ui.selectable_value(&mut self.format, ExportFormat::Obj, "Wavefront OBJ (.obj)");
+                    });
+
+                if case.has_diagnostic_waxup() {
+                    ui.add_space(2.0);
+                    Frame::NONE
+                        .fill(theme::bg_deep())
+                        .stroke(Stroke::new(1.0_f32, theme::accent_amber()))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tr(
+                                    "Entregables Encerado de Diagnóstico:",
+                                    "Diagnostic Wax-Up Deliverables:",
+                                    "Entregáveis Enceramento Diagnóstico:",
+                                ))
+                                .strong()
+                                .size(10.2)
+                                .color(theme::accent_amber()),
+                            );
+                            if ui
+                                .checkbox(
+                                    &mut self.export_waxup_mockup,
+                                    tr(
+                                        "🧱 Modelo Diagnóstico Fusionado (Mock-Up STL)",
+                                        "🧱 Fused Diagnostic Model (Mock-Up STL)",
+                                        "🧱 Modelo Diagnóstico Fusionado (Mock-Up STL)",
+                                    ),
+                                )
+                                .clicked()
+                                && self.export_waxup_mockup
+                            {
+                                if let Some(idx) = self
+                                    .export_pieces
+                                    .iter()
+                                    .position(|p| p.kind == ExportPieceKind::WaxUpMockUpModel)
+                                {
+                                    self.selected_piece_idx = idx;
+                                    self.sync_selected_piece();
+                                }
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.export_waxup_units_only,
+                                    tr(
+                                        "🦷 Solo Piezas Enceradas (STL)",
+                                        "🦷 Wax-Up Units Only (STL)",
+                                        "🦷 Somente Peças Enceradas (STL)",
+                                    ),
+                                )
+                                .clicked()
+                                && self.export_waxup_units_only
+                            {
+                                if let Some(idx) = self
+                                    .export_pieces
+                                    .iter()
+                                    .position(|p| p.kind == ExportPieceKind::WaxUpUnitsOnly)
+                                {
+                                    self.selected_piece_idx = idx;
+                                    self.sync_selected_piece();
+                                }
+                            }
+                        });
+                    ui.add_space(2.0);
+                }
+
+                ui.checkbox(
+                    &mut self.export_scene,
+                    tr(
+                        "Guardar Escena (.apexscene)",
+                        "Save Apex Scene (.apexscene)",
+                        "Salvar Cena (.apexscene)",
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.export_die_model,
+                    tr(
+                        "Exportar STL de Muñón y Antagonista",
+                        "Export Die & Antagonist STLs",
+                        "Exportar STL de Troquel e Antagonista",
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.export_report,
+                    tr(
+                        "Incluir Ficha Técnica (.txt)",
+                        "Include Technical Sheet (.txt)",
+                        "Incluir Ficha Técnica (.txt)",
+                    ),
+                );
+
+                let default_dir = scene_file::default_case_export_dir(case);
+                ui.add_space(3.0);
+                Frame::NONE
+                    .fill(theme::bg_deep())
+                    .stroke(Stroke::new(1.0_f32, theme::border_plum()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 5))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "📁 Carpeta Casos (en programa):",
+                                    "📁 Casos folder (in app dir):",
+                                    "📁 Pasta Casos (no programa):",
+                                ))
+                                .strong()
+                                .size(10.0)
+                                .color(theme::accent_cyan()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(default_dir.display().to_string())
+                                    .size(9.5)
+                                    .color(theme::text_muted()),
+                            )
+                            .wrap(),
+                        );
+                    });
+
+                ui.add_space(5.0);
+                let has_crown = !self.export_pieces.is_empty();
+                ui.add_enabled_ui(has_crown, |ui| {
+                    let (exp_fill, exp_txt) = if theme::is_light() {
+                        (theme::accent_purple(), egui::Color32::from_rgb(0xFB, 0xF7, 0xEE))
+                    } else {
+                        (theme::CREAM, egui::Color32::from_rgb(0x23, 0x03, 0x2E))
+                    };
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    "★ Exportar en Carpeta Casos",
+                                    "★ Export to Casos Folder",
+                                    "★ Exportar na Pasta Casos",
+                                ))
+                                .strong()
+                                .color(exp_txt),
+                            )
+                            .fill(exp_fill),
+                        )
+                        .clicked()
+                    {
+                        match self.export_bundle_to_dir(case, case_manager, &default_dir) {
+                            Ok(_) => {
+                                action = ExportAction::StatusMessage(format!(
+                                    "{} {}",
+                                    tr(
+                                        "✔ Escena (.apexscene) y STLs exportados en",
+                                        "✔ Scene (.apexscene) & STLs exported to",
+                                        "✔ Cena (.apexscene) e STLs exportados em",
+                                    ),
+                                    default_dir.display()
+                                ))
+                            }
+                            Err(e) => {
+                                action = ExportAction::StatusMessage(format!(
+                                    "{}: {}",
+                                    tr("Error al exportar", "Export error", "Erro ao exportar"),
+                                    e
+                                ))
+                            }
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(tr(
+                                "Exportar en Otra Carpeta...",
+                                "Export Copy...",
+                                "Exportar Cópia...",
+                            ))
+                            .clicked()
+                        {
+                            let mut dlg = rfd::FileDialog::new().set_title(tr(
+                                "Seleccionar carpeta para guardar Escena (.apexscene) y STLs",
+                                "Select folder to save Scene (.apexscene) & STLs",
+                                "Selecionar pasta para salvar Cena (.apexscene) e STLs",
+                            ));
+                            let casos_root = scene_file::default_casos_dir();
+                            if casos_root.exists() {
+                                dlg = dlg.set_directory(&casos_root);
+                            }
+                            if let Some(folder) = dlg.pick_folder() {
+                                let dest = folder.join(&case.case_id);
+                                match self.export_bundle_to_dir(case, case_manager, &dest) {
+                                    Ok(_) => {
+                                        action = ExportAction::StatusMessage(format!(
+                                            "{} {}",
+                                            tr("✔ Guardado en", "✔ Saved to", "✔ Salvo em"),
+                                            dest.display()
+                                        ))
+                                    }
+                                    Err(e) => {
+                                        action = ExportAction::StatusMessage(format!(
+                                            "{}: {}",
+                                            tr("Error al exportar", "Export error", "Erro ao exportar"),
+                                            e
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .button(tr(
+                                "📂 Abrir Casos",
+                                "📂 Open Casos",
+                                "📂 Abrir Casos",
+                            ))
+                            .clicked()
+                        {
+                            let open_dir = if let Some(d) = &self.last_export_dir {
+                                d.clone()
+                            } else if default_dir.exists() {
+                                default_dir.clone()
+                            } else {
+                                let root = scene_file::default_casos_dir();
+                                let _ = std::fs::create_dir_all(&root);
+                                root
+                            };
+                            let _ = std::fs::create_dir_all(&open_dir);
+                            #[cfg(target_os = "windows")]
+                            let _ = std::process::Command::new("explorer").arg(&open_dir).spawn();
+                            #[cfg(target_os = "linux")]
+                            let _ = std::process::Command::new("xdg-open").arg(&open_dir).spawn();
+                        }
+                    });
+                });
+
+                if !self.last_export_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.last_export_msg)
+                                .size(10.0)
+                                .color(theme::accent_emerald()),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
 
         action
     }

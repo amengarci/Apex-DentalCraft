@@ -15,10 +15,12 @@ use crate::render::camera::OrbitCamera;
 use crate::render::gl_renderer::{
     make_viewport_paint_callback, ColorMapKind, GlViewportRenderer, RenderLayerSpec,
 };
-use crate::theme::{self, AMBER, AMETHYST, AMETHYST_BRIGHT, CREAM, CREAM_MUTED, CYAN, EMERALD};
-use crate::ui::design_panel::CrownColorMode;
-use egui::{Align2, Area, Color32, CornerRadius, Frame, Margin, Order, Pos2, RichText, Sense, Stroke, Window};
-use glam::{Vec3, Vec4};
+use crate::theme::{self};
+use crate::ui::design_panel::{
+    draw_clinical_analysis_controls, AnalysisScope, ClinicalAnalysisMode, CrownColorMode,
+};
+use egui::{Align2, Area, Color32, CornerRadius, Frame, Margin, Order, Pos2, RichText, Sense, Stroke};
+use glam::{Vec2, Vec3, Vec4};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -56,6 +58,7 @@ pub struct BridgeSculptPanelState {
 
     pub prep_mesh: Option<(TriMeshData, u64)>,
     pub ant_mesh: Option<(TriMeshData, u64)>,
+    pub ant_collider: Option<MeshCollider>,
     pub bridges: Vec<BridgeGroupRuntime>,
     pub active_bridge_idx: usize,
 
@@ -67,6 +70,11 @@ pub struct BridgeSculptPanelState {
     pub smart_occ_clearance_mm: f32,
     pub smart_gingival_offset_mm: f32,
     pub color_mode: CrownColorMode,
+    pub clinical_analysis: ClinicalAnalysisMode,
+    pub analysis_scope: AnalysisScope,
+    pub proximity_range_mm: f32,
+    pub occlusal_map_dirty: bool,
+    pub thickness_map_dirty: bool,
 
     pub vis_bridge: bool,
     pub op_bridge: f32,
@@ -75,6 +83,7 @@ pub struct BridgeSculptPanelState {
     pub vis_antagonist: bool,
     pub op_antagonist: f32,
     pub vis_margins: bool,
+    pub show_scan_colors: bool,
     pub cross_section: bool,
     pub margin_line_radius_mm: f32,
 
@@ -101,6 +110,7 @@ impl Default for BridgeSculptPanelState {
             next_rev: 1,
             prep_mesh: None,
             ant_mesh: None,
+            ant_collider: None,
             bridges: Vec::new(),
             active_bridge_idx: 0,
             tool_mode: BridgeToolMode::Morph,
@@ -111,6 +121,11 @@ impl Default for BridgeSculptPanelState {
             smart_occ_clearance_mm: 0.00,
             smart_gingival_offset_mm: 0.00,
             color_mode: CrownColorMode::Ceramic,
+            clinical_analysis: ClinicalAnalysisMode::None,
+            analysis_scope: AnalysisScope::AllRestorations,
+            proximity_range_mm: 1.20,
+            occlusal_map_dirty: true,
+            thickness_map_dirty: true,
             vis_bridge: true,
             op_bridge: 1.00,
             vis_model: true,
@@ -118,6 +133,7 @@ impl Default for BridgeSculptPanelState {
             vis_antagonist: false,
             op_antagonist: 0.45,
             vis_margins: true,
+            show_scan_colors: true,
             cross_section: false,
             margin_line_radius_mm: 0.028,
             morph_session: None,
@@ -263,8 +279,29 @@ impl BridgeSculptPanelState {
         h
     }
 
-    /// Bloquea únicamente intaglio y líneas de margen de los pilares con preparación;
-    /// pónticos, conectores y paredes externas permanecen 100% moldeables.
+    #[inline]
+    fn point_in_poly_2d(p: Vec2, poly: &[Vec2]) -> bool {
+        if poly.len() < 3 {
+            return false;
+        }
+        let mut inside = false;
+        let n = poly.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[j];
+            if ((a.y > p.y) != (b.y > p.y))
+                && (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y + 1e-12) + a.x)
+            {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    /// Locks only true abutment intaglio/margin rim vertices while keeping pontics, connectors,
+    /// and external axial/occlusal walls 100% sculptable and morphable.
     pub fn classify_bridge_external_vertices(
         bridge: &mut TriMeshData,
         prep: Option<&TriMeshData>,
@@ -279,6 +316,48 @@ impl BridgeSculptPanelState {
         prep_col: Option<&MeshCollider>,
         abutment_margins: &[Vec<Vec3>],
     ) {
+        let with_axes: Vec<(Vec<Vec3>, Option<Vec3>)> =
+            abutment_margins.iter().map(|m| (m.clone(), None)).collect();
+        Self::classify_bridge_external_vertices_with_col_and_axes(bridge, prep_col, &with_axes);
+    }
+
+    #[inline]
+    fn dist_sq_to_closed_polyline(p: Vec3, poly: &[Vec3]) -> f32 {
+        let m = poly.len();
+        if m == 0 {
+            return f32::INFINITY;
+        }
+        if m == 1 {
+            return p.distance_squared(poly[0]);
+        }
+        let mut best = f32::INFINITY;
+        for i in 0..m {
+            let a = poly[i];
+            let b = poly[(i + 1) % m];
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let d2 = if len2 > 1e-10 {
+                let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+                p.distance_squared(a + ab * t)
+            } else {
+                p.distance_squared(a)
+            };
+            if d2 < best {
+                best = d2;
+            }
+        }
+        best
+    }
+
+    /// Classifies bridge vertices into external sculptable geometry vs protected abutment intaglio/margin rims.
+    /// Restricts `d_prep` locking strictly to vertices projecting inside an abutment's 2D margin polygon and
+    /// uses exact polyline-segment distance (`0.038 mm`) for the margin rim so external cervical walls and
+    /// gingival connector-margin junctions remain 100% unlocked and smoothable.
+    pub fn classify_bridge_external_vertices_with_col_and_axes(
+        bridge: &mut TriMeshData,
+        prep_col: Option<&MeshCollider>,
+        abutment_margins: &[(Vec<Vec3>, Option<Vec3>)],
+    ) {
         let n = bridge.positions.len();
         if n == 0 {
             return;
@@ -288,78 +367,176 @@ impl BridgeSculptPanelState {
             return;
         }
 
-        // Centro, radio y AABB de cada margen/pilar para descartar vértices lejanos al instante
         struct MarginZone<'a> {
             pts: &'a [Vec3],
-            mn: Vec3,
-            mx: Vec3,
             center: Vec3,
+            axis: Vec3,
+            u: Vec3,
+            v: Vec3,
+            poly_2d: Vec<Vec2>,
+            min_h: f32,
+            max_r_xy_sq: f32,
             radius_sq: f32,
         }
+
         let zones: Vec<MarginZone<'_>> = abutment_margins
             .iter()
-            .filter(|m| m.len() >= 4)
-            .map(|m| {
-                let mut mn = Vec3::splat(f32::INFINITY);
-                let mut mx = Vec3::splat(f32::NEG_INFINITY);
+            .filter(|(m, _)| m.len() >= 4)
+            .map(|(m, opt_axis)| {
                 let mut sum = Vec3::ZERO;
                 for &p in m {
-                    mn = mn.min(p);
-                    mx = mx.max(p);
                     sum += p;
                 }
                 let c = sum / m.len() as f32;
-                let r = m
-                    .iter()
-                    .map(|&p| p.distance(c))
-                    .fold(0.0_f32, f32::max)
-                    + 1.35;
+
+                // Estimate margin plane normal via Newell's method when an explicit axis is absent
+                let mut newell = Vec3::ZERO;
+                for i in 0..m.len() {
+                    let a = m[i] - c;
+                    let b = m[(i + 1) % m.len()] - c;
+                    newell += a.cross(b);
+                }
+                let mut axis = if let Some(ax) = opt_axis {
+                    let na = ax.normalize_or_zero();
+                    if na.length_squared() > 0.5 { na } else { newell.normalize_or_zero() }
+                } else {
+                    newell.normalize_or_zero()
+                };
+                if axis.length_squared() < 0.25 {
+                    axis = Vec3::Z;
+                }
+                axis = axis.normalize();
+
+                let max_r_3d = m.iter().map(|&p| p.distance(c)).fold(0.0_f32, f32::max);
+                let bound_r = max_r_3d + 1.0;
+                let bound_r_sq = bound_r * bound_r;
+
+                // Orient `axis` toward the coronal/occlusal bulk of nearby bridge vertices
+                let mut sum_h = 0.0_f32;
+                let mut cnt_h = 0usize;
+                for &p in &bridge.positions {
+                    if p.distance_squared(c) <= bound_r_sq {
+                        sum_h += (p - c).dot(axis);
+                        cnt_h += 1;
+                    }
+                }
+                if cnt_h > 0 && sum_h < 0.0 {
+                    axis = -axis;
+                }
+
+                let (u, v, _) = build_orthonormal_basis(axis);
+                let mut poly_2d = Vec::with_capacity(m.len());
+                let mut min_h = f32::INFINITY;
+                let mut max_r_xy = 0.0_f32;
+                for &p in m {
+                    let rel = p - c;
+                    let p2 = Vec2::new(rel.dot(u), rel.dot(v));
+                    max_r_xy = max_r_xy.max(p2.length());
+                    min_h = min_h.min(rel.dot(axis));
+                    poly_2d.push(p2);
+                }
+                let r_xy = max_r_xy + 0.40;
                 MarginZone {
                     pts: m,
-                    mn: mn - Vec3::splat(0.20),
-                    mx: mx + Vec3::splat(0.20),
                     center: c,
-                    radius_sq: r * r,
+                    axis,
+                    u,
+                    v,
+                    poly_2d,
+                    min_h,
+                    max_r_xy_sq: r_xy * r_xy,
+                    radius_sq: bound_r_sq,
                 }
             })
             .collect();
 
+        if bridge.normals.len() != n {
+            bridge.compute_normals();
+        }
+
         let mut is_ext = vec![true; n];
+        let mut is_margin_rim = vec![false; n];
         let mut thick = vec![1.5_f32; n];
-        let margin_r2 = 0.18_f32 * 0.18_f32;
+        let margin_seg_r2 = 0.038_f32 * 0.038_f32;
 
         for (i, &p) in bridge.positions.iter().enumerate() {
             let mut near_margin = false;
-            let mut in_die_zone = false;
+            let mut inside_abutment_die = false;
             for z in &zones {
-                if p.distance_squared(z.center) <= z.radius_sq {
-                    in_die_zone = true;
-                    if p.x >= z.mn.x
-                        && p.x <= z.mx.x
-                        && p.y >= z.mn.y
-                        && p.y <= z.mx.y
-                        && p.z >= z.mn.z
-                        && p.z <= z.mx.z
-                        && z.pts.iter().any(|&mp| mp.distance_squared(p) < margin_r2)
-                    {
-                        near_margin = true;
-                        break;
+                if p.distance_squared(z.center) > z.radius_sq {
+                    continue;
+                }
+                let d2_seg = Self::dist_sq_to_closed_polyline(p, z.pts);
+                if d2_seg <= margin_seg_r2 {
+                    near_margin = true;
+                    break;
+                }
+                let rel = p - z.center;
+                let h = rel.dot(z.axis);
+                // Exclude the outer 0.055 mm margin rim band from `inside_abutment_die` so gingival
+                // connector undersides and cervical bevels right next to the margin are never locked.
+                if d2_seg > 0.055 * 0.055 && h >= z.min_h - 0.12 {
+                    let p2 = Vec2::new(rel.dot(z.u), rel.dot(z.v));
+                    let p2_len = p2.length();
+                    if p2_len * p2_len <= z.max_r_xy_sq {
+                        let shrunk_p2 = if p2_len > 0.04 {
+                            p2 * ((p2_len + 0.04) / p2_len)
+                        } else {
+                            p2
+                        };
+                        let in_poly = (Self::point_in_poly_2d(p2, &z.poly_2d)
+                            && Self::point_in_poly_2d(shrunk_p2, &z.poly_2d))
+                            || (h >= z.min_h + 0.38
+                                && p2_len > 1e-4
+                                && Self::point_in_poly_2d(
+                                    p2 * ((p2_len - 0.35).max(0.0) / p2_len),
+                                    &z.poly_2d,
+                                ));
+                        if in_poly {
+                            inside_abutment_die = true;
+                        }
                     }
                 }
             }
             if near_margin {
                 is_ext[i] = false;
+                is_margin_rim[i] = true;
                 thick[i] = 0.25;
                 continue;
             }
-            if in_die_zone {
+            if inside_abutment_die {
                 if let Some(col) = prep_col {
-                    let (_, d_prep) = col.closest_point_and_dist(p);
+                    let (closest_prep, d_prep) = col.closest_point_and_dist(p);
                     thick[i] = d_prep;
-                    if d_prep < 0.24 {
-                        is_ext[i] = false;
+                    if d_prep < 0.18 {
+                        let to_prep = (closest_prep - p).normalize_or_zero();
+                        let v_norm = bridge.normals.get(i).copied().unwrap_or(Vec3::ZERO);
+                        if v_norm.dot(to_prep) > 0.24 {
+                            is_ext[i] = false;
+                        }
                     }
                 }
+            }
+        }
+
+        // Unlock any isolated single-vertex non-margin lock surrounded purely by external vertices
+        let mut locked_deg = vec![0u16; n];
+        let mut ext_deg = vec![0u16; n];
+        for &[a, b, c] in &bridge.indices {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia < n && ib < n && ic < n {
+                for &(u, v) in &[(ia, ib), (ia, ic), (ib, ia), (ib, ic), (ic, ia), (ic, ib)] {
+                    if is_ext[v] {
+                        ext_deg[u] = ext_deg[u].saturating_add(1);
+                    } else {
+                        locked_deg[u] = locked_deg[u].saturating_add(1);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if !is_ext[i] && !is_margin_rim[i] && locked_deg[i] == 0 && ext_deg[i] > 0 {
+                is_ext[i] = true;
             }
         }
 
@@ -389,7 +566,7 @@ impl BridgeSculptPanelState {
         self.active_bridge_idx = 0;
 
         self.prep_mesh = case_manager
-            .get_active_scan_path(case, &case.prep_arch)
+            .get_design_scan_path(case, &case.prep_arch)
             .and_then(|p| TriMeshData::load_from_path(&p).ok())
             .map(|m| {
                 let rev = self.bump();
@@ -397,12 +574,18 @@ impl BridgeSculptPanelState {
             });
 
         self.ant_mesh = case_manager
-            .get_active_scan_path(case, case.get_antagonist_arch())
+            .get_design_scan_path(case, case.get_antagonist_arch())
             .and_then(|p| TriMeshData::load_from_path(&p).ok())
             .map(|m| {
                 let rev = self.bump();
                 (m, rev)
             });
+        self.ant_collider = self
+            .ant_mesh
+            .as_ref()
+            .and_then(|(m, _)| MeshCollider::from_mesh(m));
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
 
         let prep_col = self
             .prep_mesh
@@ -459,10 +642,11 @@ impl BridgeSculptPanelState {
                     if let Some(u) = case.restorations.get(fdi) {
                         if u.margin_points.len() >= 4 {
                             let mpts: Vec<Vec3> = u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
-                            Self::classify_bridge_external_vertices_with_col(
+                            let ax = Some(Vec3::from_array(u.insertion_axis));
+                            Self::classify_bridge_external_vertices_with_col_and_axes(
                                 m,
                                 prep_col.as_ref(),
-                                &[mpts],
+                                &[(mpts, ax)],
                             );
                         }
                     }
@@ -496,19 +680,22 @@ impl BridgeSculptPanelState {
                 continue;
             }
 
-            let abutment_margins: Vec<Vec<Vec3>> = fdis
+            let abutment_margins: Vec<(Vec<Vec3>, Option<Vec3>)> = fdis
                 .iter()
                 .filter_map(|fdi| {
                     let u = case.restorations.get(fdi)?;
                     if u.is_pontic() || u.margin_points.len() < 4 {
                         None
                     } else {
-                        Some(u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect())
+                        Some((
+                            u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect(),
+                            Some(Vec3::from_array(u.insertion_axis)),
+                        ))
                     }
                 })
                 .collect();
 
-            Self::classify_bridge_external_vertices_with_col(
+            Self::classify_bridge_external_vertices_with_col_and_axes(
                 &mut bridge_mesh,
                 prep_col.as_ref(),
                 &abutment_margins,
@@ -559,6 +746,55 @@ impl BridgeSculptPanelState {
         }
     }
 
+    pub fn refresh_clinical_maps_if_needed(&mut self, case: &DentalCase) {
+        let all_scope = self.analysis_scope == AnalysisScope::AllRestorations;
+        match self.clinical_analysis {
+            ClinicalAnalysisMode::None => {}
+            ClinicalAnalysisMode::Proximity => {
+                if !self.occlusal_map_dirty {
+                    return;
+                }
+                if self.ant_collider.is_none() {
+                    if let Some((ant, _)) = &self.ant_mesh {
+                        self.ant_collider = MeshCollider::from_mesh(ant);
+                    }
+                }
+                if let Some(ant_col) = self.ant_collider.as_ref() {
+                    let ax = Vec3::from_array(case.insertion_axis);
+                    let act_i = self.active_bridge_idx;
+                    for (idx, br) in self.bridges.iter_mut().enumerate() {
+                        if all_scope || idx == act_i {
+                            br.mesh.occlusal_clearance_mm =
+                                SmartToolsEngine::compute_occlusal_clearances_with_ant_collider(
+                                    &br.mesh,
+                                    ant_col,
+                                    ax,
+                                );
+                            self.next_rev += 1;
+                            br.rev = self.next_rev;
+                        }
+                    }
+                }
+                self.occlusal_map_dirty = false;
+            }
+            ClinicalAnalysisMode::Thickness => {
+                if !self.thickness_map_dirty {
+                    return;
+                }
+                let act_i = self.active_bridge_idx;
+                for (idx, br) in self.bridges.iter_mut().enumerate() {
+                    if (all_scope || idx == act_i)
+                        && SmartToolsEngine::ensure_mesh_thickness_scalars(&mut br.mesh)
+                    {
+                        self.next_rev += 1;
+                        br.rev = self.next_rev;
+                    }
+                }
+                self.thickness_map_dirty = false;
+            }
+        }
+    }
+
     pub fn undo(&mut self, case: &DentalCase, case_manager: &CaseManager) -> bool {
         let Some((idx, prev)) = self.undo_stack.pop() else {
             return false;
@@ -567,6 +803,8 @@ impl BridgeSculptPanelState {
         self.is_sculpting = false;
         self.sculpt_cache = None;
         self.sculpt_dab_count = 0;
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
         let rev = self.bump();
         if let Some(br) = self.bridges.get_mut(idx) {
             br.mesh = prev;
@@ -581,6 +819,8 @@ impl BridgeSculptPanelState {
     }
 
     fn set_active_bridge_mesh(&mut self, idx: usize, mesh: TriMeshData) {
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
         let rev = self.bump();
         if let Some(br) = self.bridges.get_mut(idx) {
             br.collider = MeshCollider::from_mesh(&mesh);
@@ -591,6 +831,8 @@ impl BridgeSculptPanelState {
     }
 
     fn set_active_bridge_mesh_fast(&mut self, idx: usize, mesh: TriMeshData) {
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
         let rev = self.bump();
         if let Some(br) = self.bridges.get_mut(idx) {
             br.rev = rev;
@@ -625,13 +867,14 @@ impl BridgeSculptPanelState {
             BridgeToolMode::Morph => return,
         };
         let bi = self.active_bridge_idx;
-        let Some(br) = self.bridges.get(bi) else {
+        self.next_rev += 1;
+        let rev = self.next_rev;
+        let Some(br) = self.bridges.get_mut(bi) else {
             return;
         };
-        let mut mesh = br.mesh.clone();
         if let Some(sc) = &self.sculpt_cache {
             CrownSculptor::apply_brush_stroke_cached(
-                &mut mesh,
+                &mut br.mesh,
                 center,
                 mode,
                 self.brush_radius_mm,
@@ -641,7 +884,7 @@ impl BridgeSculptPanelState {
             );
         } else {
             CrownSculptor::apply_brush_stroke(
-                &mut mesh,
+                &mut br.mesh,
                 center,
                 mode,
                 self.brush_radius_mm,
@@ -650,7 +893,9 @@ impl BridgeSculptPanelState {
                 self.stroke_adjacency.as_deref(),
             );
         }
-        self.set_active_bridge_mesh_fast(bi, mesh);
+        br.rev = rev;
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
     }
 
     pub fn ui(
@@ -661,21 +906,15 @@ impl BridgeSculptPanelState {
         renderer: &Arc<Mutex<GlViewportRenderer>>,
     ) -> BridgeSculptAction {
         let mut action = BridgeSculptAction::None;
-        let win_style = |title: &str, id: &str, pos: Pos2, w: f32, open: bool| {
-            Window::new(title)
-                .id(egui::Id::new(id))
-                .default_pos(pos)
-                .default_width(w)
-                .default_open(open)
-                .collapsible(true)
-                .resizable(false)
-        };
+        if !self.is_sculpting && self.morph_session.is_none() {
+            self.refresh_clinical_maps_if_needed(case);
+        }
 
         // ==================================================================
         // VISOR 3D FULLSCREEN DEL PUENTE UNIDO
         // ==================================================================
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(theme::BG_DEEP))
+            .frame(Frame::NONE.fill(theme::bg_deep()))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -818,16 +1057,31 @@ impl BridgeSculptPanelState {
                 if let Ok(mut guard) = renderer.lock() {
                     if self.vis_model {
                         if let Some((prep, rev)) = &self.prep_mesh {
-                            guard.ensure_mesh_uploaded("bs_prep", *rev, prep, ColorMapKind::Solid);
-                            let mut sp = RenderLayerSpec::solid("bs_prep", *rev, [0.90, 0.84, 0.75], self.op_model);
+                            let (gk, cmap, mut sp) = RenderLayerSpec::solid_or_mesh_color(
+                                "bs_prep",
+                                *rev,
+                                prep,
+                                [0.90, 0.84, 0.75],
+                                self.op_model,
+                                self.show_scan_colors,
+                            );
+                            guard.ensure_mesh_uploaded(&gk, *rev, prep, cmap);
                             sp.specular = 0.25;
                             layers.push(sp);
                         }
                     }
                     if self.vis_antagonist {
                         if let Some((ant, rev)) = &self.ant_mesh {
-                            guard.ensure_mesh_uploaded("bs_ant", *rev, ant, ColorMapKind::Solid);
-                            layers.push(RenderLayerSpec::solid("bs_ant", *rev, [0.85, 0.80, 0.89], self.op_antagonist));
+                            let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                "bs_ant",
+                                *rev,
+                                ant,
+                                [0.85, 0.80, 0.89],
+                                self.op_antagonist,
+                                self.show_scan_colors,
+                            );
+                            guard.ensure_mesh_uploaded(&gk, *rev, ant, cmap);
+                            layers.push(sp);
                         }
                     }
                     if self.vis_margins {
@@ -853,21 +1107,50 @@ impl BridgeSculptPanelState {
                         }
                     }
                     if self.vis_bridge {
+                        let all_scope = self.analysis_scope == AnalysisScope::AllRestorations;
                         for (idx, br) in self.bridges.iter().enumerate() {
                             let is_act = idx == self.active_bridge_idx;
-                            let (cmap, key, use_vc) = if is_act {
-                                match self.color_mode {
-                                    CrownColorMode::Ceramic => (ColorMapKind::Solid, format!("bs_br_{}", idx), false),
-                                    CrownColorMode::OcclusalHeatmap => (ColorMapKind::OcclusalJetR, format!("bs_br_occ_{}", idx), true),
-                                    CrownColorMode::ThicknessHeatmap => (ColorMapKind::ThicknessViridis, format!("bs_br_th_{}", idx), true),
+                            let apply_clinical = all_scope || is_act;
+                            let (cmap, key, use_vc, prox_r) = if apply_clinical {
+                                match self.clinical_analysis {
+                                    ClinicalAnalysisMode::Proximity => (
+                                        ColorMapKind::OcclusalProximityScalar,
+                                        format!("bs_br_prox_{}", idx),
+                                        true,
+                                        self.proximity_range_mm,
+                                    ),
+                                    ClinicalAnalysisMode::Thickness => (
+                                        ColorMapKind::ThicknessViridis,
+                                        format!("bs_br_th_{}", idx),
+                                        true,
+                                        0.0,
+                                    ),
+                                    ClinicalAnalysisMode::None => (
+                                        ColorMapKind::Solid,
+                                        format!("bs_br_{}", idx),
+                                        false,
+                                        0.0,
+                                    ),
                                 }
                             } else {
-                                (ColorMapKind::Solid, format!("bs_br_{}", idx), false)
+                                (
+                                    ColorMapKind::Solid,
+                                    format!("bs_br_{}", idx),
+                                    false,
+                                    0.0,
+                                )
                             };
                             guard.ensure_mesh_uploaded(&key, br.rev, &br.mesh, cmap);
-                            let tint = if is_act { [0.99, 0.97, 0.93] } else { [0.92, 0.89, 0.82] };
+                            let tint = if self.color_mode == CrownColorMode::DiagnosticWax && !use_vc {
+                                [0.94, 0.86, 0.65]
+                            } else if is_act {
+                                [0.99, 0.97, 0.93]
+                            } else {
+                                [0.92, 0.89, 0.82]
+                            };
                             let mut sp = RenderLayerSpec::solid(key, br.rev, tint, self.op_bridge);
                             sp.use_vertex_color = use_vc;
+                            sp.proximity_range_mm = prox_r;
                             sp.specular = 0.58;
                             sp.shininess = 38.0;
                             layers.push(sp);
@@ -915,14 +1198,14 @@ impl BridgeSculptPanelState {
 
         // Barra superior de vistas de cámara
         Area::new(egui::Id::new("bs_cam_bar"))
-            .anchor(Align2::CENTER_TOP, egui::vec2(25.0, 68.0))
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, theme::viewport_top_offset(ctx)))
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(0x21, 0x05, 0x2C, 238))
-                    .stroke(Stroke::new(1.3_f32, AMETHYST))
+                    .fill(theme::floating_bar_fill())
+                    .stroke(Stroke::new(1.1_f32, theme::accent_purple()))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 5))
+                    .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.button(tr("Oclusal", "Occlusal", "Oclusal")).clicked() { self.camera.set_view_occlusal_top(); }
@@ -930,7 +1213,7 @@ impl BridgeSculptPanelState {
                             if ui.button(tr("Vestibular", "Buccal", "Vestibular")).clicked() { self.camera.set_view_frontal(); }
                             if ui.button("Lingual").clicked() { self.camera.set_view_lingual(); }
                             if ui.button(tr("Isométrica", "Isometric", "Isométrica")).clicked() { self.camera.set_view_isometric(); }
-                            if ui.button(tr("Centrar Puente", "Center Bridge", "Centralizar Ponte")).clicked() {
+                            if ui.button(tr("Centrar", "Center", "Centralizar")).clicked() {
                                 if let Some(b) = self.bridges.get(self.active_bridge_idx) {
                                     let (mn, mx) = b.mesh.bounds();
                                     self.camera.frame_bounds(mn - Vec3::splat(3.5), mx + Vec3::splat(3.5));
@@ -943,13 +1226,24 @@ impl BridgeSculptPanelState {
         // ==================================================================
         // TARJETA IZQ 1: Puente Unido y Auditoría
         // ==================================================================
-        win_style(tr("1. Puente Unido (Pieza Única)", "1. United Bridge (Single Piece)", "1. Ponte Unida (Peça Única)"), "bs_card_info", egui::pos2(14.0, 72.0), 335.0, true)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "bridge",
+            "bs_card_info",
+            tr("1. Puente Unido (Pieza Única)", "1. United Bridge (Single Piece)", "1. Ponte Unida (Peça Única)"),
+            theme::DockSide::Left,
+            0,
+            true,
+            |ui| {
                 if self.bridges.len() > 1 {
                     ui.horizontal_wrapped(|ui| {
                         for (idx, br) in self.bridges.iter().enumerate() {
-                            if ui.selectable_label(self.active_bridge_idx == idx, &br.label).clicked() {
+                            let is_sel = self.active_bridge_idx == idx;
+                            let col = if is_sel && theme::is_light() { Color32::WHITE } else { theme::text_primary() };
+                            if ui.selectable_label(is_sel, RichText::new(&br.label).size(10.5).color(col)).clicked() {
                                 self.active_bridge_idx = idx;
+                                self.occlusal_map_dirty = true;
+                                self.thickness_map_dirty = true;
                             }
                         }
                     });
@@ -957,33 +1251,36 @@ impl BridgeSculptPanelState {
                 }
 
                 if let Some(br) = self.bridges.get(self.active_bridge_idx) {
-                    ui.label(RichText::new(&br.label).strong().size(13.0).color(CYAN));
+                    ui.add(egui::Label::new(RichText::new(&br.label).strong().size(11.5).color(theme::accent_cyan())).wrap());
                     let wt_ok = br.audit.watertight && br.audit.folded_edges == 0;
-                    ui.label(
-                        RichText::new(format!(
-                            "{} | {} tris | {:.1} cm³ | {}: {}",
-                            if br.audit.watertight { "✔ Watertight" } else { tr("⚠ Revisar borde", "⚠ Check border", "⚠ Verificar borda") },
-                            br.audit.n_faces,
-                            br.audit.volume_mm3 / 1000.0,
-                            tr("Pliegues", "Folds", "Dobras"),
-                            br.audit.folded_edges
-                        ))
-                        .size(10.8)
-                        .color(if wt_ok { EMERALD } else { AMBER }),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} | {} tris | {:.1} cm³ | {}: {}",
+                                if br.audit.watertight { "✔ Watertight" } else { tr("⚠ Revisar borde", "⚠ Check border", "⚠ Verificar borda") },
+                                br.audit.n_faces,
+                                br.audit.volume_mm3 / 1000.0,
+                                tr("Pliegues", "Folds", "Dobras"),
+                                br.audit.folded_edges
+                            ))
+                            .size(10.2)
+                            .color(if wt_ok { theme::accent_emerald() } else { theme::accent_amber() }),
+                        )
+                        .wrap(),
                     );
                     if !br.connector_summary.is_empty() {
                         ui.add_space(2.0);
                         for line in &br.connector_summary {
-                            ui.label(RichText::new(format!("• {}", line)).size(10.2).color(CREAM_MUTED));
+                            ui.add(egui::Label::new(RichText::new(format!("• {}", line)).size(9.8).color(theme::text_muted())).wrap());
                         }
                     }
                 } else {
-                    ui.label(RichText::new(tr("⚠ No hay puentes fusionados activos.", "⚠ No active fused bridges.", "⚠ Nenhuma ponte fusionada ativa.")).color(AMBER));
+                    ui.label(RichText::new(tr("⚠ No hay puentes fusionados activos.", "⚠ No active fused bridges.", "⚠ Nenhuma ponte fusionada ativa.")).color(theme::accent_amber()));
                 }
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("↻ Re-fusionar desde Diseño", "↻ Re-fuse from Design", "↻ Re-fusionar do Desenho")).clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr("↻ Re-fusionar", "↻ Re-fuse", "↻ Re-fusionar")).clicked() {
                         self.load_case(case, case_manager, true);
                         action = BridgeSculptAction::StatusMessage(
                             tr(
@@ -998,13 +1295,21 @@ impl BridgeSculptPanelState {
                         action = BridgeSculptAction::ReturnToDesign;
                     }
                 });
-            });
+            },
+        );
 
         // ==================================================================
         // TARJETA IZQ 2: Transformación Libre y Esculpido del Puente
         // ==================================================================
-        win_style(tr("2. Transformación Libre y Esculpido", "2. Free Transform & Sculpting", "2. Transformação Livre e Escultura"), "bs_card_tools", egui::pos2(14.0, 278.0), 335.0, true)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "bridge",
+            "bs_card_tools",
+            tr("2. Transf. Libre y Esculpido", "2. Free Transform & Sculpt", "2. Transf. Livre e Escultura"),
+            theme::DockSide::Left,
+            1,
+            true,
+            |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (mode, lbl) in [
                         (BridgeToolMode::Morph, tr("✥ Morphing 3D", "✥ Morphing 3D", "✥ Morphing 3D")),
@@ -1012,7 +1317,9 @@ impl BridgeSculptPanelState {
                         (BridgeToolMode::Remove, tr("➖ Quitar", "➖ Remove", "➖ Remover")),
                         (BridgeToolMode::Smooth, tr("〰 Suavizar", "〰 Smooth", "〰 Suavizar")),
                     ] {
-                        if ui.selectable_label(self.tool_mode == mode, lbl).clicked() {
+                        let is_sel = self.tool_mode == mode;
+                        let col = if is_sel && theme::is_light() { Color32::WHITE } else { theme::text_primary() };
+                        if ui.selectable_label(is_sel, RichText::new(lbl).strong().color(col)).clicked() {
                             self.tool_mode = mode;
                         }
                     }
@@ -1022,55 +1329,70 @@ impl BridgeSculptPanelState {
                 match self.tool_mode {
                     BridgeToolMode::Morph => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("Zona Morphing:", "Morph Zone:", "Zona Morphing:")).strong().size(11.0));
+                            ui.spacing_mut().slider_width = 88.0;
+                            ui.label(RichText::new(tr("Zona:", "Zone:", "Zona:")).strong().size(10.5));
                             ui.add(egui::Slider::new(&mut self.morph_radius_mm, 0.50..=5.50).show_value(false));
-                            ui.label(RichText::new(format!("{:.2} mm", self.morph_radius_mm)).strong().color(AMETHYST_BRIGHT));
+                            ui.label(RichText::new(format!("{:.2} mm", self.morph_radius_mm)).strong().size(10.5).color(theme::accent_purple_bright()));
                         });
-                        ui.checkbox(&mut self.morph_normal_only, tr("Restringir a normal de superficie", "Constrain to surface normal", "Restringir à normal da superfície"));
-                        ui.label(
-                            RichText::new(tr(
-                                "Clic Izq y arrastra cualquier cúspide, póntico o conector unido (Ctrl + Rueda ajusta radio).",
-                                "Left-drag any cusp, pontic or united connector (Ctrl + Wheel adjusts radius).",
-                                "Clique Esq e arraste qualquer cúspide, pôntico ou conector unido (Ctrl + Roda ajusta o raio).",
-                            ))
-                            .size(10.0)
-                            .color(CREAM_MUTED),
+                        ui.checkbox(&mut self.morph_normal_only, tr("Restringir a normal", "Constrain to normal", "Restringir à normal"));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "Clic Izq y arrastra cualquier cúspide, póntico o conector unido (Ctrl + Rueda ajusta radio).",
+                                    "Left-drag any cusp, pontic or united connector (Ctrl + Wheel adjusts radius).",
+                                    "Clique Esq e arraste qualquer cúspide, pôntico ou conector unido (Ctrl + Roda ajusta o raio).",
+                                ))
+                                .size(9.8)
+                                .color(theme::text_muted()),
+                            )
+                            .wrap(),
                         );
                     }
                     BridgeToolMode::Add | BridgeToolMode::Remove | BridgeToolMode::Smooth => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("Radio pincel:", "Brush radius:", "Raio pincel:")).strong().size(11.0));
+                            ui.spacing_mut().slider_width = 88.0;
+                            ui.label(RichText::new(tr("Radio:", "Radius:", "Raio:")).strong().size(10.5));
                             ui.add(egui::Slider::new(&mut self.brush_radius_mm, 0.35..=4.50).show_value(false));
-                            ui.label(RichText::new(format!("{:.2} mm", self.brush_radius_mm)).strong().color(EMERALD));
+                            ui.label(RichText::new(format!("{:.2} mm", self.brush_radius_mm)).strong().size(10.5).color(theme::accent_emerald()));
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("Intensidad:", "Strength:", "Intensidade:")).strong().size(11.0));
+                            ui.spacing_mut().slider_width = 88.0;
+                            ui.label(RichText::new(tr("Fuerza:", "Strength:", "Força:")).strong().size(10.5));
                             ui.add(egui::Slider::new(&mut self.brush_strength_mm, 0.03..=0.45).show_value(false));
-                            ui.label(RichText::new(format!("{:.2} mm", self.brush_strength_mm)).strong().color(CREAM));
+                            ui.label(RichText::new(format!("{:.2} mm", self.brush_strength_mm)).strong().size(10.5).color(theme::text_primary()));
                         });
                     }
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 let can_undo = !self.undo_stack.is_empty();
                 if ui.add_enabled(can_undo, egui::Button::new(tr("↶ Deshacer (Ctrl+Z)", "↶ Undo (Ctrl+Z)", "↶ Desfazer (Ctrl+Z)"))).clicked() {
                     self.undo(case, case_manager);
                 }
-            });
+            },
+        );
 
         // ==================================================================
         // TARJETA IZQ 3: Herramientas Inteligentes del Puente Unido
         // ==================================================================
-        win_style(tr("3. Herramientas Inteligentes (Puente)", "3. Smart Tools (Bridge)", "3. Ferramentas Inteligentes (Ponte)"), "bs_card_smart", egui::pos2(14.0, 495.0), 335.0, true)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "bridge",
+            "bs_card_smart",
+            tr("3. Herram. Inteligentes (Puente)", "3. Smart Tools (Bridge)", "3. Ferram. Inteligentes (Ponte)"),
+            theme::DockSide::Left,
+            2,
+            true,
+            |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Claro Oclusal:", "Occlusal Clearance:", "Espaço Oclusal:")).size(10.5).strong());
+                    ui.spacing_mut().slider_width = 76.0;
+                    ui.label(RichText::new(tr("Oclusal:", "Occlusal:", "Oclusal:")).size(10.0).strong());
                     ui.add(egui::Slider::new(&mut self.smart_occ_clearance_mm, -0.15..=0.50).show_value(false));
-                    ui.label(RichText::new(format!("{:+.2} mm", self.smart_occ_clearance_mm)).size(10.5).color(EMERALD).strong());
+                    ui.label(RichText::new(format!("{:+.2} mm", self.smart_occ_clearance_mm)).size(10.0).color(theme::accent_emerald()).strong());
                 });
 
                 let bi = self.active_bridge_idx;
-                if ui.add_sized([ui.available_width(), 24.0], egui::Button::new(tr("⚡ Adaptar Oclusión al Antagonista", "⚡ Adapt Occlusion to Antagonist", "⚡ Adaptar Oclusão ao Antagonista"))).clicked() {
+                if ui.add_sized([ui.available_width(), 24.0], egui::Button::new(tr("⚡ Adaptar Oclusión al Antag.", "⚡ Adapt Occlusion", "⚡ Adaptar Oclusão"))).clicked() {
                     if let (Some(br_m), Some((ant, _))) = (
                         self.bridges.get(bi).map(|b| b.mesh.clone()),
                         self.ant_mesh.as_ref(),
@@ -1102,9 +1424,10 @@ impl BridgeSculptPanelState {
 
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Espacio Gingival:", "Gingival Offset:", "Espaço Gengival:")).size(10.5).strong());
+                    ui.spacing_mut().slider_width = 76.0;
+                    ui.label(RichText::new(tr("Gingival:", "Gingival:", "Gengival:")).size(10.0).strong());
                     ui.add(egui::Slider::new(&mut self.smart_gingival_offset_mm, -0.50..=0.50).show_value(false));
-                    ui.label(RichText::new(format!("{:+.2} mm", self.smart_gingival_offset_mm)).size(10.5).color(CYAN).strong());
+                    ui.label(RichText::new(format!("{:+.2} mm", self.smart_gingival_offset_mm)).size(10.0).color(theme::accent_cyan()).strong());
                 });
                 if ui.add_sized([ui.available_width(), 24.0], egui::Button::new(tr("🦷 Adaptar Póntico a la Encía", "🦷 Adapt Pontic to Gingiva", "🦷 Adaptar Pôntico à Gengiva"))).clicked() {
                     let zones_opt = self.bridges.get(bi).map(|b| b.pontic_zones.clone());
@@ -1146,8 +1469,8 @@ impl BridgeSculptPanelState {
                 }
 
                 ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("🛡 Grosor Mínimo", "🛡 Min. Thickness", "🛡 Espessura Mínima")).clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr("🛡 Grosor Mín.", "🛡 Min. Wall", "🛡 Espessura Mín.")).clicked() {
                         if let Some(br_m) = self.bridges.get(bi).map(|b| b.mesh.clone()) {
                             self.push_undo(bi);
                             let res = SmartToolsEngine::smart_enforce_min_thickness(
@@ -1163,7 +1486,7 @@ impl BridgeSculptPanelState {
                             ).to_string());
                         }
                     }
-                    if ui.button(tr("✨ Suavizar Uniones", "✨ Smooth Junctions", "✨ Suavizar Uniões")).clicked() {
+                    if ui.button(tr("✨ Suavizar Uniones", "✨ Smooth Joins", "✨ Suavizar Uniões")).clicked() {
                         if let Some(br_m) = self.bridges.get(bi).map(|b| b.mesh.clone()) {
                             self.push_undo(bi);
                             let res = SmartToolsEngine::smart_anatomical_smooth(
@@ -1181,24 +1504,24 @@ impl BridgeSculptPanelState {
                         }
                     }
                 });
-
-                ui.separator();
-                ui.label(RichText::new(tr("Mapa de Calor 3D:", "3D Heatmap:", "Mapa Térmico 3D:")).size(10.5).strong());
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.color_mode, CrownColorMode::Ceramic, tr("Cerámica", "Ceramic", "Cerâmica"));
-                    ui.radio_value(&mut self.color_mode, CrownColorMode::OcclusalHeatmap, tr("Oclusión", "Occlusion", "Oclusão"));
-                    ui.radio_value(&mut self.color_mode, CrownColorMode::ThicknessHeatmap, tr("Espesor", "Thickness", "Espessura"));
-                });
-            });
+            },
+        );
 
         // ==================================================================
-        // TARJETA SUP. DERECHA: Transparencias 3D
+        // TARJETA SUP. DERECHA: Transparencias 3D + Estética Visual
         // ==================================================================
-        let right_x = (ctx.screen_rect().width() - 325.0).max(360.0);
-        win_style(tr("Menú de Transparencias 3D", "3D Visibility & Opacity", "Menu de Transparências 3D"), "bs_card_vis", egui::pos2(right_x, 72.0), 310.0, true)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "bridge",
+            "bs_card_vis",
+            tr("Menú de Transparencias 3D", "3D Visibility & Opacity", "Menu de Transparências 3D"),
+            theme::DockSide::Right,
+            0,
+            true,
+            |ui| {
                 let mut layer_row = |vis: &mut bool, op: &mut f32, lbl: &str| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 72.0;
                         ui.checkbox(vis, lbl);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add(
@@ -1210,11 +1533,83 @@ impl BridgeSculptPanelState {
                     });
                 };
                 layer_row(&mut self.vis_bridge, &mut self.op_bridge, tr("Puente Unido", "United Bridge", "Ponte Unida"));
-                layer_row(&mut self.vis_model, &mut self.op_model, tr("Modelo / Muñones", "Master Model / Dies", "Modelo / Preparos"));
-                layer_row(&mut self.vis_antagonist, &mut self.op_antagonist, tr("Antagonista", "Opposing Arch", "Antagonista"));
-                ui.checkbox(&mut self.vis_margins, tr("Líneas de Margen Cervical", "Cervical Margin Lines", "Linhas de Término Cervical"));
-                ui.checkbox(&mut self.cross_section, tr("Corte Transversal 50% (GPU)", "50% Cross-Section (GPU)", "Corte Transversal 50% (GPU)"));
-            });
+                layer_row(&mut self.vis_model, &mut self.op_model, tr("Modelo / Muñones", "Model / Dies", "Modelo / Preparos"));
+                layer_row(&mut self.vis_antagonist, &mut self.op_antagonist, tr("Antagonista", "Opposing", "Antagonista"));
+                ui.checkbox(&mut self.vis_margins, tr("Líneas de Margen", "Margin Lines", "Linhas de Término"));
+                let has_scan_rgb = self
+                    .prep_mesh
+                    .as_ref()
+                    .map(|(m, _)| m.has_vertex_colors())
+                    .unwrap_or(false)
+                    || self
+                        .ant_mesh
+                        .as_ref()
+                        .map(|(m, _)| m.has_vertex_colors())
+                        .unwrap_or(false);
+                if has_scan_rgb {
+                    ui.checkbox(
+                        &mut self.show_scan_colors,
+                        tr(
+                            "🎨 Mostrar color real (PLY / OBJ)",
+                            "🎨 Show true scan color (PLY / OBJ)",
+                            "🎨 Mostrar cor real (PLY / OBJ)",
+                        ),
+                    );
+                }
+
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("Estética:", "Finish:", "Estética:"))
+                            .size(10.0)
+                            .strong()
+                            .color(theme::text_muted()),
+                    );
+                    egui::ComboBox::from_id_salt("bs_color_mode")
+                        .width((ui.available_width() - 4.0).max(120.0))
+                        .selected_text(self.color_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                CrownColorMode::Ceramic,
+                                CrownColorMode::DiagnosticWax,
+                            ] {
+                                ui.selectable_value(&mut self.color_mode, m, m.label());
+                            }
+                        });
+                });
+
+                ui.checkbox(&mut self.cross_section, tr("Corte Transversal 50%", "50% Cross-Section", "Corte Transversal 50%"));
+            },
+        );
+
+        // ==================================================================
+        // TARJETA DER 1: Análisis Clínico Desacoplado (Proximidad / Grosores / Alcance)
+        // ==================================================================
+        theme::show_cad_window(
+            ctx,
+            "bridge",
+            "bs_card_clinical",
+            tr("Análisis Clínico", "Clinical Analysis", "Análise Clínica"),
+            theme::DockSide::Right,
+            1,
+            true,
+            |ui| {
+                let (m_ch, s_ch, _) = draw_clinical_analysis_controls(
+                    ui,
+                    &mut self.clinical_analysis,
+                    &mut self.analysis_scope,
+                    &mut self.proximity_range_mm,
+                    self.ant_mesh.is_some(),
+                    tr("Solo puente activo", "Active bridge", "Apenas ponte ativa"),
+                    self.color_mode.label(),
+                );
+                if m_ch || s_ch {
+                    self.occlusal_map_dirty = true;
+                    self.thickness_map_dirty = true;
+                    self.refresh_clinical_maps_if_needed(case);
+                }
+            },
+        );
 
         // ==================================================================
         // BOTÓN PRINCIPAL FLOTANTE INF. DERECHA: Exportar Puente Final
@@ -1225,8 +1620,8 @@ impl BridgeSculptPanelState {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(0x21, 0x05, 0x2C, 240))
-                    .stroke(Stroke::new(1.5_f32, if has_br { EMERALD } else { Color32::from_rgb(0xFB, 0x71, 0x85) }))
+                    .fill(theme::floating_bar_fill())
+                    .stroke(Stroke::new(1.5_f32, if has_br { theme::accent_emerald() } else { Color32::from_rgb(0xFB, 0x71, 0x85) }))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {

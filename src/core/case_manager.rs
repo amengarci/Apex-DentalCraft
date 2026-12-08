@@ -4,11 +4,16 @@
 //! preservando órdenes multi-proceso (Coronas individuales, Pilares/Pónticos de puente,
 //! Carillas, Incrustaciones y Cofias) y los 7 presets clínicos de materiales CAD/CAM.
 
+use crate::geometry::mesh::build_orthonormal_basis;
 use chrono::Local;
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Canonical process identifier for Diagnostic Wax-Up (`Encerado de Diagnóstico`).
+pub const DIAGNOSTIC_WAXUP_PROCESS: &str = "Encerado de Diagnóstico (DiagnosticWaxUp)";
 
 /// Tipos de proceso protésico asignables en el Odontograma FDI.
 pub const APEX_PROCESS_TYPES: &[&str] = &[
@@ -16,9 +21,38 @@ pub const APEX_PROCESS_TYPES: &[&str] = &[
     "Pilar de Puente",
     "Póntico de Puente",
     "Carilla Estética (Veneer)",
-    "Incrustación (Inlay / Onlay)",
+    "Incrustación Inlay",
+    "Incrustación Onlay",
     "Cofia / Estructura",
+    DIAGNOSTIC_WAXUP_PROCESS,
 ];
+
+/// Returns `true` if `raw` identifies a Diagnostic Wax-Up process (`DiagnosticWaxUp`, `Encerado de Diagnóstico`, etc.).
+pub fn is_diagnostic_waxup_str(raw: &str) -> bool {
+    let lo = raw.to_lowercase();
+    lo.contains("encerado")
+        || lo.contains("enceramento")
+        || lo.contains("wax-up")
+        || lo.contains("waxup")
+        || lo.contains("diagnostic wax")
+}
+
+/// Returns the homologous contralateral FDI tooth across the sagittal midline (`#11 ↔ #21`, `#43 ↔ #33`, etc.).
+pub fn contralateral_fdi(fdi: i32) -> Option<i32> {
+    let quad = fdi / 10;
+    let num = fdi % 10;
+    if !(1..=8).contains(&num) {
+        return None;
+    }
+    let mirror_quad = match quad {
+        1 => 2,
+        2 => 1,
+        3 => 4,
+        4 => 3,
+        _ => return None,
+    };
+    Some(mirror_quad * 10 + num)
+}
 
 /// Tonos guía VITA Classical / Bleached.
 pub const VITA_SHADES: &[&str] = &[
@@ -187,6 +221,8 @@ pub struct DesignParameters {
     pub drill_radius_mm: f32,
     pub drill_compensation_offset_mm: f32,
     pub remove_undercuts: bool,
+    #[serde(default)]
+    pub lock_insertion_axis: bool,
     pub auto_adapt_antagonist: bool,
     pub min_thickness_mm: f32,
     pub proximal_contact_offset_mm: f32,
@@ -224,6 +260,7 @@ impl Default for DesignParameters {
             drill_radius_mm: 0.55,
             drill_compensation_offset_mm: 0.05,
             remove_undercuts: true,
+            lock_insertion_axis: false,
             auto_adapt_antagonist: true,
             min_thickness_mm: 0.60,
             proximal_contact_offset_mm: -0.02,
@@ -247,6 +284,34 @@ impl Default for DesignParameters {
 }
 
 impl DesignParameters {
+    pub fn is_veneer(&self) -> bool {
+        let lo = self.process_type.to_lowercase();
+        lo.contains("carilla") || lo.contains("veneer") || lo.contains("faceta") || lo.contains("lente")
+    }
+
+    pub fn is_inlay(&self) -> bool {
+        let lo = self.process_type.to_lowercase();
+        lo.contains("inlay") && !lo.contains("onlay")
+    }
+
+    pub fn is_onlay(&self) -> bool {
+        let lo = self.process_type.to_lowercase();
+        lo.contains("onlay")
+            || ((lo.contains("incrustación") || lo.contains("incrustacion")) && !lo.contains("inlay"))
+    }
+
+    pub fn is_inlay_onlay(&self) -> bool {
+        let lo = self.process_type.to_lowercase();
+        lo.contains("incrustación")
+            || lo.contains("incrustacion")
+            || lo.contains("inlay")
+            || lo.contains("onlay")
+    }
+
+    pub fn is_diagnostic_waxup(&self) -> bool {
+        is_diagnostic_waxup_str(&self.process_type)
+    }
+
     pub fn apply_material_and_process_preset(&mut self, material_name: &str, process_type: &str) {
         let preset = find_material_preset(material_name);
         self.material_preset = preset.name.to_string();
@@ -262,9 +327,17 @@ impl DesignParameters {
         self.drill_compensation_offset_mm = preset.drill_compensation_offset_mm;
         self.remove_undercuts = true;
 
-        if self.process_type.contains("Carilla") {
+        if self.is_diagnostic_waxup() {
+            self.cement_gap_mm = 0.0;
+            self.marginal_gap_mm = 0.0;
+            self.drill_compensation_enabled = false;
+            self.remove_undercuts = false;
+            self.min_thickness_mm = preset.min_thickness_mm;
+        } else if self.is_veneer() {
             self.min_thickness_mm = preset.min_thickness_veneer_mm;
             self.cement_gap_mm = self.cement_gap_mm.min(0.035);
+        } else if self.is_inlay_onlay() {
+            self.min_thickness_mm = preset.min_thickness_mm.max(0.75);
         } else if self.process_type.contains("Cofia") {
             self.min_thickness_mm = (preset.min_thickness_mm * 0.75).max(0.40);
         } else {
@@ -301,10 +374,14 @@ pub struct ToothRestorationUnit {
     pub shade: String,
     pub connected_to: Vec<i32>,
     pub insertion_axis: [f32; 3],
+    #[serde(default)]
+    pub insertion_axis_set: bool,
     pub margin_control_points: Vec<[f32; 3]>,
     pub margin_points: Vec<[f32; 3]>,
     pub design_params: DesignParameters,
     pub crown_design_path: Option<String>,
+    #[serde(default)]
+    pub implant_config: ImplantCrownConfig,
 }
 
 impl Default for ToothRestorationUnit {
@@ -316,15 +393,52 @@ impl Default for ToothRestorationUnit {
             shade: "A2".to_string(),
             connected_to: Vec::new(),
             insertion_axis: [0.0, 0.0, 1.0],
+            insertion_axis_set: false,
             margin_control_points: Vec::new(),
             margin_points: Vec::new(),
             design_params: DesignParameters::default(),
             crown_design_path: None,
+            implant_config: ImplantCrownConfig::default(),
         }
     }
 }
 
 impl ToothRestorationUnit {
+    /// Computes the anatomical initial insertion axis for an FDI tooth and prosthetic process.
+    /// Full crowns / inlays / onlays start along the occlusal vertical (`-Z` maxilla, `+Z` mandible),
+    /// whereas Veneers (`Carillas`) start along a vestibular-incisal outward vector following the arch curve.
+    pub fn default_insertion_axis_for_unit(tooth_number: i32, process_type: &str) -> [f32; 3] {
+        let quad = tooth_number / 10;
+        let unit = (tooth_number.abs() % 10).clamp(1, 8);
+        let is_upper = matches!(quad, 1 | 2);
+        let is_right = matches!(quad, 1 | 4);
+        let z_incisal = if is_upper { -1.0_f32 } else { 1.0_f32 };
+
+        let lo = process_type.to_lowercase();
+        let is_veneer =
+            lo.contains("carilla") || lo.contains("veneer") || lo.contains("faceta") || lo.contains("lente");
+        if is_veneer {
+            // Vestibular direction along the dental arch: anterior teeth face -Y, rotating toward ±X posteriorly
+            let arch_yaw_deg: f32 = match unit {
+                1 => 6.0,
+                2 => 18.0,
+                3 => 36.0,
+                4 => 58.0,
+                5 => 70.0,
+                _ => 78.0,
+            };
+            let yaw = arch_yaw_deg.to_radians();
+            let sign_x = if is_right { -1.0_f32 } else { 1.0_f32 };
+            let vx = sign_x * yaw.sin() * 0.89;
+            let vy = -yaw.cos() * 0.89;
+            let vz = z_incisal * 0.45;
+            let len = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-6);
+            [vx / len, vy / len, vz / len]
+        } else {
+            [0.0, 0.0, z_incisal]
+        }
+    }
+
     pub fn from_material_preset(
         tooth_number: i32,
         process_type: &str,
@@ -332,8 +446,7 @@ impl ToothRestorationUnit {
         shade: &str,
         connected_to: Vec<i32>,
     ) -> Self {
-        let is_upper = matches!(tooth_number / 10, 1 | 2);
-        let default_ax = if is_upper { [0.0, 0.0, -1.0] } else { [0.0, 0.0, 1.0] };
+        let default_ax = Self::default_insertion_axis_for_unit(tooth_number, process_type);
         let mut params = DesignParameters::default();
         params.apply_material_and_process_preset(material, process_type);
         Self {
@@ -343,16 +456,279 @@ impl ToothRestorationUnit {
             shade: shade.to_string(),
             connected_to,
             insertion_axis: default_ax,
+            insertion_axis_set: false,
             margin_control_points: Vec::new(),
             margin_points: Vec::new(),
             design_params: params,
             crown_design_path: None,
+            implant_config: ImplantCrownConfig::default(),
         }
     }
 
     pub fn is_pontic(&self) -> bool {
         let lo = self.process_type.to_lowercase();
-        lo.contains("póntico") || lo.contains("pontico")
+        lo.contains("póntico") || lo.contains("pontico") || lo.contains("pontic")
+    }
+
+    pub fn is_veneer(&self) -> bool {
+        self.design_params.is_veneer() || {
+            let lo = self.process_type.to_lowercase();
+            lo.contains("carilla") || lo.contains("veneer") || lo.contains("faceta")
+        }
+    }
+
+    pub fn is_inlay(&self) -> bool {
+        self.design_params.is_inlay() || {
+            let lo = self.process_type.to_lowercase();
+            lo.contains("inlay") && !lo.contains("onlay")
+        }
+    }
+
+    pub fn is_onlay(&self) -> bool {
+        self.design_params.is_onlay() || {
+            let lo = self.process_type.to_lowercase();
+            lo.contains("onlay")
+                || ((lo.contains("incrustación") || lo.contains("incrustacion"))
+                    && !lo.contains("inlay"))
+        }
+    }
+
+    pub fn is_inlay_onlay(&self) -> bool {
+        self.design_params.is_inlay_onlay() || {
+            let lo = self.process_type.to_lowercase();
+            lo.contains("incrustación")
+                || lo.contains("incrustacion")
+                || lo.contains("inlay")
+                || lo.contains("onlay")
+        }
+    }
+
+    pub fn is_diagnostic_waxup(&self) -> bool {
+        self.design_params.is_diagnostic_waxup() || is_diagnostic_waxup_str(&self.process_type)
+    }
+
+    pub fn requires_margin(&self) -> bool {
+        !self.is_pontic() && !self.is_diagnostic_waxup()
+    }
+
+    pub fn supports_implant_channel(&self) -> bool {
+        !self.is_pontic()
+            && !self.is_veneer()
+            && !self.is_inlay_onlay()
+            && !self.is_diagnostic_waxup()
+    }
+
+    pub fn is_implant_crown(&self) -> bool {
+        self.supports_implant_channel() && self.implant_config.enabled
+    }
+
+    pub fn compute_chimney_origin_and_axis(
+        &self,
+        fallback_center: Option<[f32; 3]>,
+    ) -> ([f32; 3], [f32; 3], f32) {
+        let ref_center = if self.margin_points.len() >= 2 {
+            let sum: Vec3 = self.margin_points.iter().map(|p| Vec3::from_array(*p)).sum();
+            sum / self.margin_points.len() as f32
+        } else if !self.margin_control_points.is_empty() {
+            let sum: Vec3 = self
+                .margin_control_points
+                .iter()
+                .map(|p| Vec3::from_array(*p))
+                .sum();
+            sum / self.margin_control_points.len() as f32
+        } else {
+            Vec3::from_array(fallback_center.unwrap_or([0.0, 0.0, 0.0]))
+        };
+
+        let base_origin = ref_center + Vec3::from_array(self.implant_config.position_offset_mm);
+        let z_default = if matches!(self.tooth_number / 10, 1 | 2) {
+            Vec3::NEG_Z
+        } else {
+            Vec3::Z
+        };
+        let mut ax = Vec3::from_array(self.insertion_axis).normalize_or_zero();
+        if ax.length_squared() < 1e-6 {
+            ax = z_default;
+        }
+        let (u, v, _) = build_orthonormal_basis(ax);
+        let max_tilt = 25.0_f32.to_radians().tan();
+        let tilt = (u * self.implant_config.axis_tilt_uv[0]
+            + v * self.implant_config.axis_tilt_uv[1])
+            .clamp_length_max(max_tilt);
+        let mut dir = (ax + tilt).normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            dir = ax;
+        }
+        let radius_mm = (self.implant_config.chimney_diameter_mm * 0.5).clamp(0.75, 2.25);
+        (base_origin.to_array(), dir.to_array(), radius_mm)
+    }
+}
+
+/// Persistent settings for Screw-Retained Implant Crown access channel (`Chimenea sobre Implante`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ImplantCrownConfig {
+    pub enabled: bool,
+    pub chimney_diameter_mm: f32,
+    pub position_offset_mm: [f32; 3],
+    pub axis_tilt_uv: [f32; 2],
+}
+
+impl Default for ImplantCrownConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chimney_diameter_mm: 2.30,
+            position_offset_mm: [0.0, 0.0, 0.0],
+            axis_tilt_uv: [0.0, 0.0],
+        }
+    }
+}
+
+/// Persistent settings for the Diagnostic Wax-Up (`Encerado de Diagnóstico`) workflow.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DiagnosticWaxUpConfig {
+    /// `false` = Individual tooth Gizmo transform; `true` = Arch Chain (all wax-up units together).
+    pub chain_mode: bool,
+    /// Mirrors transformations and sculpting/morphing strokes between homologous right/left teeth (`#11 ↔ #21`, etc.).
+    pub bilateral_symmetry: bool,
+    /// Displays a subtle translucent 3D occlusal plane guide in the viewport.
+    pub show_occlusal_plane: bool,
+    /// Vertical offset (mm) relative to the occlusal/incisal reference height.
+    pub occlusal_plane_offset_z: f32,
+    /// Displays a subtle 3D facial/dental midline guide in the viewport.
+    pub show_midline_guide: bool,
+    /// Lateral X offset (mm) relative to the base arch sagittal center.
+    pub midline_offset_x: f32,
+    /// Fast Before/After wax-up opacity (`0.0` = raw model only, `1.0` = full wax-up).
+    pub before_after_opacity: f32,
+    /// Applies warm Diagnostic Wax visual shading in Module 4 & 6.
+    pub wax_visual_finish: bool,
+}
+
+impl Default for DiagnosticWaxUpConfig {
+    fn default() -> Self {
+        Self {
+            chain_mode: false,
+            bilateral_symmetry: false,
+            show_occlusal_plane: false,
+            occlusal_plane_offset_z: 0.0,
+            show_midline_guide: false,
+            midline_offset_x: 0.0,
+            before_after_opacity: 1.0,
+            wax_visual_finish: true,
+        }
+    }
+}
+
+fn identity_mat4_cols() -> [f32; 16] {
+    Mat4::IDENTITY.to_cols_array()
+}
+
+fn default_proximity_range_mm() -> f32 {
+    1.20
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MovableArchRole {
+    Antagonist,
+    WorkingArch,
+}
+
+impl Default for MovableArchRole {
+    fn default() -> Self {
+        Self::Antagonist
+    }
+}
+
+/// Persistent occlusal alignment (bite registration correction) across Modules 2–6 and `.apexscene`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OcclusionAlignmentConfig {
+    pub movable_role: MovableArchRole,
+    pub target_clearance_mm: f32,
+    pub proximity_map_enabled: bool,
+    #[serde(default = "default_proximity_range_mm")]
+    pub proximity_range_mm: f32,
+    #[serde(default = "identity_mat4_cols")]
+    pub maxilla_transform_cols: [f32; 16],
+    #[serde(default = "identity_mat4_cols")]
+    pub mandible_transform_cols: [f32; 16],
+}
+
+impl Default for OcclusionAlignmentConfig {
+    fn default() -> Self {
+        Self {
+            movable_role: MovableArchRole::Antagonist,
+            target_clearance_mm: 0.0,
+            proximity_map_enabled: false,
+            proximity_range_mm: 1.20,
+            maxilla_transform_cols: Mat4::IDENTITY.to_cols_array(),
+            mandible_transform_cols: Mat4::IDENTITY.to_cols_array(),
+        }
+    }
+}
+
+impl OcclusionAlignmentConfig {
+    pub fn arch_mat4(&self, arch: &str) -> Mat4 {
+        let cols = if arch == "maxilla" {
+            self.maxilla_transform_cols
+        } else {
+            self.mandible_transform_cols
+        };
+        Mat4::from_cols_array(&cols)
+    }
+
+    /// Stores a clean re-orthonormalized rigid body transform for `"maxilla"` or `"mandible"`.
+    pub fn set_arch_mat4(&mut self, arch: &str, mat: Mat4) {
+        let t = mat.w_axis.truncate();
+        let q = Quat::from_mat4(&mat).normalize();
+        let clean = Mat4::from_rotation_translation(q, t);
+        let cols = clean.to_cols_array();
+        if arch == "maxilla" {
+            self.maxilla_transform_cols = cols;
+        } else if arch == "mandible" {
+            self.mandible_transform_cols = cols;
+        }
+    }
+
+    pub fn append_arch_delta(&mut self, arch: &str, delta: Mat4) {
+        let updated = delta * self.arch_mat4(arch);
+        self.set_arch_mat4(arch, updated);
+    }
+
+    pub fn has_custom_transform(&self) -> bool {
+        let id = Mat4::IDENTITY.to_cols_array();
+        self.maxilla_transform_cols
+            .iter()
+            .zip(id.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-5)
+            || self
+                .mandible_transform_cols
+                .iter()
+                .zip(id.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-5)
+    }
+
+    pub fn movable_and_fixed_keys(&self, prep_arch: &str) -> (&'static str, &'static str) {
+        let prep_is_max = prep_arch == "maxilla";
+        match self.movable_role {
+            MovableArchRole::Antagonist => {
+                if prep_is_max {
+                    ("mandible", "maxilla")
+                } else {
+                    ("maxilla", "mandible")
+                }
+            }
+            MovableArchRole::WorkingArch => {
+                if prep_is_max {
+                    ("maxilla", "mandible")
+                } else {
+                    ("mandible", "maxilla")
+                }
+            }
+        }
     }
 }
 
@@ -499,6 +875,8 @@ pub struct DentalCase {
     pub updated_at: String,
     pub scans_raw: BTreeMap<String, Option<String>>,
     pub scans_working: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub scans_trimmed: BTreeMap<String, Option<String>>,
     pub prep_arch: String,
     pub insertion_axis: [f32; 3],
     pub margin_control_points: Vec<[f32; 3]>,
@@ -508,6 +886,10 @@ pub struct DentalCase {
     pub last_export_path: Option<String>,
     pub restorations: BTreeMap<i32, ToothRestorationUnit>,
     pub bridge_connectors: Vec<BridgeConnectorConfig>,
+    #[serde(default)]
+    pub waxup_config: DiagnosticWaxUpConfig,
+    #[serde(default)]
+    pub occlusion_config: OcclusionAlignmentConfig,
 }
 
 impl Default for DentalCase {
@@ -528,7 +910,8 @@ impl Default for DentalCase {
             created_at: now.clone(),
             updated_at: now,
             scans_raw: scans.clone(),
-            scans_working: scans,
+            scans_working: scans.clone(),
+            scans_trimmed: scans,
             prep_arch: "mandible".to_string(),
             insertion_axis: [0.0, 0.0, 1.0],
             margin_control_points: Vec::new(),
@@ -538,6 +921,8 @@ impl Default for DentalCase {
             last_export_path: None,
             restorations: BTreeMap::new(),
             bridge_connectors: Vec::new(),
+            waxup_config: DiagnosticWaxUpConfig::default(),
+            occlusion_config: OcclusionAlignmentConfig::default(),
         }
     }
 }
@@ -629,6 +1014,62 @@ impl DentalCase {
         self.connected_bridge_groups().iter().any(|g| g.len() >= 2)
     }
 
+    /// Returns `true` if at least one restoration in the case is a `DiagnosticWaxUp`.
+    pub fn has_diagnostic_waxup(&self) -> bool {
+        self.restorations.values().any(|u| u.is_diagnostic_waxup())
+    }
+
+    /// Returns `true` when the case is non-empty and ALL assigned units are `DiagnosticWaxUp`.
+    /// Pure Wax-Up cases skip Module 3 (Margin) and proceed directly from `2. Modelo 3D` to `4. Diseño`.
+    pub fn is_diagnostic_waxup_only(&self) -> bool {
+        !self.restorations.is_empty() && self.restorations.values().all(|u| u.is_diagnostic_waxup())
+    }
+
+    pub fn has_implant_crown(&self) -> bool {
+        self.restorations.values().any(|u| u.is_implant_crown())
+    }
+
+    /// Returns the connected bridge group (of size >= 2) containing `fdi`, or `None` if `fdi` is a single unit.
+    pub fn bridge_group_for_tooth(&self, fdi: i32) -> Option<Vec<i32>> {
+        self.connected_bridge_groups()
+            .into_iter()
+            .find(|g| g.len() >= 2 && g.contains(&fdi))
+    }
+
+    /// Updates saved margins and insertion axes on units belonging to `prep_arch` when the
+    /// working arch itself is moved/rotated or reset during Occlusal Alignment.
+    pub fn transform_working_arch_annotations(&mut self, delta: Mat4) {
+        let q = Quat::from_mat4(&delta).normalize();
+        for p in &mut self.margin_control_points {
+            let v = delta.transform_point3(Vec3::from_array(*p));
+            *p = v.to_array();
+        }
+        for p in &mut self.margin_points {
+            let v = delta.transform_point3(Vec3::from_array(*p));
+            *p = v.to_array();
+        }
+        let rot_ax = q * Vec3::from_array(self.insertion_axis);
+        if rot_ax.length_squared() > 1e-6 {
+            self.insertion_axis = rot_ax.normalize().to_array();
+        }
+        let prep_is_upper = self.prep_arch == "maxilla";
+        for (&fdi, unit) in &mut self.restorations {
+            let is_upper_tooth = matches!(fdi / 10, 1 | 2);
+            if is_upper_tooth == prep_is_upper {
+                for p in &mut unit.margin_control_points {
+                    *p = delta.transform_point3(Vec3::from_array(*p)).to_array();
+                }
+                for p in &mut unit.margin_points {
+                    *p = delta.transform_point3(Vec3::from_array(*p)).to_array();
+                }
+                let u_ax = q * Vec3::from_array(unit.insertion_axis);
+                if u_ax.length_squared() > 1e-6 {
+                    unit.insertion_axis = u_ax.normalize().to_array();
+                }
+            }
+        }
+    }
+
     /// Sincroniza la lista de configuraciones de conectores 3D con los enlaces `●` del odontograma.
     pub fn sync_bridge_connectors(&mut self) {
         let active_pairs = self.connected_pairs();
@@ -675,9 +1116,10 @@ impl DentalCase {
         }
     }
 
-    pub fn set_active_tooth(&mut self, fdi: i32) {
+    /// Copies unit-specific state from `self.restorations[fdi]` into the flat active-unit fields of `DentalCase`
+    /// without overwriting `self.restorations` first (safe for initial case creation and `.apexscene` import).
+    pub fn sync_unit_to_active(&mut self, fdi: i32) {
         self.ensure_restorations_initialized();
-        self.sync_active_to_unit();
         if !self.restorations.contains_key(&fdi) {
             self.restorations.insert(
                 fdi,
@@ -703,6 +1145,12 @@ impl DentalCase {
         }
     }
 
+    pub fn set_active_tooth(&mut self, fdi: i32) {
+        self.ensure_restorations_initialized();
+        self.sync_active_to_unit();
+        self.sync_unit_to_active(fdi);
+    }
+
     pub fn get_active_unit(&self) -> Option<&ToothRestorationUnit> {
         self.restorations.get(&self.tooth_number)
     }
@@ -722,14 +1170,16 @@ impl DentalCase {
         if self.restorations.len() == 1 {
             if let Some(u) = self.restorations.values().next() {
                 let mat_short = u.material.split('(').next().unwrap_or(&u.material).trim();
-                return format!("#{} {} ({})", u.tooth_number, u.process_type, mat_short);
+                let imp_tag = if u.is_implant_crown() { " [Sobre Implante]" } else { "" };
+                return format!("#{} {}{} ({})", u.tooth_number, u.process_type, imp_tag, mat_short);
             }
         }
         self.restorations
             .values()
             .map(|u| {
                 let p_short = u.process_type.split('(').next().unwrap_or(&u.process_type).trim();
-                format!("#{}:{}", u.tooth_number, p_short)
+                let imp_tag = if u.is_implant_crown() { ":Implante" } else { "" };
+                format!("#{}:{}{}", u.tooth_number, p_short, imp_tag)
             })
             .collect::<Vec<_>>()
             .join(" | ")
@@ -737,12 +1187,47 @@ impl DentalCase {
 }
 
 /// Detecta si el ejecutable corre en **Modo Portable USB** comprobando la presencia de
-/// `portable.flag` (o `PORTABLE.txt`) junto al ejecutable `ApexDentalCraft.exe`.
-/// Si existe, devuelve la carpeta raíz del ejecutable en la memoria USB para guardar allí
-/// todos los casos (`Casos/`) y librerías (`Librerias/`) sin escribir nada en `C:/`.
+/// `portable.flag` (o `PORTABLE.txt`) junto al ejecutable `ApexDentalCraft.exe` (o junto al `.AppImage` en Linux).
+/// Si existe, devuelve la carpeta raíz en la memoria USB para guardar allí
+/// todos los casos (`Casos/`) y librerías (`Librerias/`) sin escribir fuera de la unidad.
 pub fn detect_portable_root() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        if let Some(dir) = PathBuf::from(appimage).parent() {
+            if dir.join("portable.flag").exists() || dir.join("PORTABLE.txt").exists() {
+                return Some(dir.to_path_buf());
+            }
+        }
+    }
     let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        for anc in exe.ancestors() {
+            if anc
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+            {
+                if let Some(parent) = anc.parent() {
+                    if parent.join("portable.flag").exists() || parent.join("PORTABLE.txt").exists()
+                    {
+                        return Some(parent.to_path_buf());
+                    }
+                }
+                break;
+            }
+        }
+    }
     let dir = exe.parent()?.to_path_buf();
+    // Nunca usar el montaje SquashFS de solo lectura (/tmp/.mount_*) como raíz de escritura portable
+    if std::env::var_os("APPDIR")
+        .map(PathBuf::from)
+        .as_ref()
+        .map(|appdir| dir.starts_with(appdir))
+        .unwrap_or(false)
+    {
+        return None;
+    }
     if dir.join("portable.flag").exists() || dir.join("PORTABLE.txt").exists() {
         Some(dir)
     } else {
@@ -840,7 +1325,7 @@ impl CaseManager {
             ..Default::default()
         };
         dental_case.ensure_restorations_initialized();
-        dental_case.set_active_tooth(tooth_number);
+        dental_case.sync_unit_to_active(tooth_number);
         self.save_case(&mut dental_case)?;
         Ok(dental_case)
     }
@@ -913,23 +1398,105 @@ impl CaseManager {
             .and_then(|s| s.to_str())
             .unwrap_or("stl")
             .to_lowercase();
-        if !matches!(ext.as_str(), "stl" | "obj" | "ply") {
-            return Err(format!("Formato .{} no soportado (use STL, OBJ o PLY).", ext));
+        if !matches!(ext.as_str(), "stl" | "obj" | "ply" | "eoff" | "off") {
+            return Err(format!("Formato .{} no soportado (use STL, OBJ, PLY, EOFF u OFF).", ext));
         }
 
         let case_dir = self.get_case_dir(&dental_case.case_id);
-        let raw_rel = format!("raw/{}.{}", scan_type, ext);
-        let work_rel = format!("working/{}_work.{}", scan_type, ext);
+        for old_ext in ["stl", "obj", "ply", "eoff", "off"] {
+            let _ = fs::remove_file(case_dir.join(format!("raw/{}.{}", scan_type, old_ext)));
+            let _ = fs::remove_file(case_dir.join(format!("working/{}_work.{}", scan_type, old_ext)));
+            let _ = fs::remove_file(case_dir.join(format!("working/{}_trimmed.{}", scan_type, old_ext)));
+        }
 
-        fs::copy(source_path, case_dir.join(&raw_rel)).map_err(|e| e.to_string())?;
-        fs::copy(source_path, case_dir.join(&work_rel)).map_err(|e| e.to_string())?;
+        // Si es un OBJ que usa materiales externos (.mtl / mapa de textura) o un EOFF con textura,
+        // guardar una copia binaria autocontenida en .ply dentro del caso para no perder jamás sus colores.
+        let (raw_rel, work_rel) = if matches!(ext.as_str(), "obj" | "eoff") {
+            if let Ok(parsed) = crate::geometry::mesh::TriMeshData::load_from_path(source_path) {
+                if parsed.has_vertex_colors() {
+                    let r_rel = format!("raw/{}.ply", scan_type);
+                    let w_rel = format!("working/{}_work.ply", scan_type);
+                    parsed.save_ply_binary(&case_dir.join(&r_rel))?;
+                    parsed.save_ply_binary(&case_dir.join(&w_rel))?;
+                    (r_rel, w_rel)
+                } else {
+                    let r_rel = format!("raw/{}.{}", scan_type, ext);
+                    let w_rel = format!("working/{}_work.{}", scan_type, ext);
+                    fs::copy(source_path, case_dir.join(&r_rel)).map_err(|e| e.to_string())?;
+                    fs::copy(source_path, case_dir.join(&w_rel)).map_err(|e| e.to_string())?;
+                    (r_rel, w_rel)
+                }
+            } else {
+                let r_rel = format!("raw/{}.{}", scan_type, ext);
+                let w_rel = format!("working/{}_work.{}", scan_type, ext);
+                fs::copy(source_path, case_dir.join(&r_rel)).map_err(|e| e.to_string())?;
+                fs::copy(source_path, case_dir.join(&w_rel)).map_err(|e| e.to_string())?;
+                (r_rel, w_rel)
+            }
+        } else {
+            let r_rel = format!("raw/{}.{}", scan_type, ext);
+            let w_rel = format!("working/{}_work.{}", scan_type, ext);
+            fs::copy(source_path, case_dir.join(&r_rel)).map_err(|e| e.to_string())?;
+            fs::copy(source_path, case_dir.join(&w_rel)).map_err(|e| e.to_string())?;
+            (r_rel, w_rel)
+        };
 
         dental_case.scans_raw.insert(scan_type.to_string(), Some(raw_rel));
         dental_case.scans_working.insert(scan_type.to_string(), Some(work_rel.clone()));
+        dental_case.scans_trimmed.insert(scan_type.to_string(), None);
         self.save_case(dental_case)?;
         Ok(case_dir.join(work_rel))
     }
 
+    /// Removes an uploaded arch scan (`maxilla`, `mandible`, or `bite`) from both `scans_raw`
+    /// and `scans_working` and cleans its files on disk so the user can move a single-arch scan
+    /// between arches or clear an unintended upload.
+    pub fn remove_scan(
+        &self,
+        dental_case: &mut DentalCase,
+        scan_type: &str,
+    ) -> Result<(), String> {
+        if !matches!(scan_type, "maxilla" | "mandible" | "bite") {
+            return Err(format!("Tipo de escaneo inválido: {}", scan_type));
+        }
+        let case_dir = self.get_case_dir(&dental_case.case_id);
+        for rel_opt in [
+            dental_case.scans_raw.get(scan_type).and_then(|o| o.as_ref()),
+            dental_case.scans_working.get(scan_type).and_then(|o| o.as_ref()),
+            dental_case.scans_trimmed.get(scan_type).and_then(|o| o.as_ref()),
+        ] {
+            if let Some(rel) = rel_opt {
+                let p = case_dir.join(rel);
+                if p.exists() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        // Limpiar posibles extensiones alternativas residuales en raw/ y working/
+        for ext in ["stl", "obj", "ply"] {
+            let rp = case_dir.join(format!("raw/{}.{}", scan_type, ext));
+            if rp.exists() {
+                let _ = fs::remove_file(&rp);
+            }
+            let wp = case_dir.join(format!("working/{}_work.{}", scan_type, ext));
+            if wp.exists() {
+                let _ = fs::remove_file(&wp);
+            }
+            let tp = case_dir.join(format!("working/{}_trimmed.{}", scan_type, ext));
+            if tp.exists() {
+                let _ = fs::remove_file(&tp);
+            }
+        }
+        dental_case.scans_raw.insert(scan_type.to_string(), None);
+        dental_case.scans_working.insert(scan_type.to_string(), None);
+        dental_case.scans_trimmed.insert(scan_type.to_string(), None);
+        dental_case.occlusion_config.set_arch_mat4(scan_type, Mat4::IDENTITY);
+        self.save_case(dental_case)?;
+        Ok(())
+    }
+
+    /// Devuelve la ruta del modelo activo completo (con Zócalo Sólido o Hollow si fue generado),
+    /// empleada en el Módulo 2 (Modelo 3D) y en el Módulo de Exportación.
     pub fn get_active_scan_path(&self, dental_case: &DentalCase, scan_type: &str) -> Option<PathBuf> {
         let case_dir = self.get_case_dir(&dental_case.case_id);
         if let Some(Some(rel)) = dental_case.scans_working.get(scan_type) {
@@ -945,6 +1512,20 @@ impl CaseManager {
             }
         }
         None
+    }
+
+    /// Devuelve el modelo recortado abierto sin zócalo ni hollow para los Módulos 3 y 4 (Margen y Diseño),
+    /// permitiendo inspeccionar con nitidez transparencias, traspasos oclusales y contactos proximales.
+    /// Si no se ha generado zócalo/hollow, usa automáticamente `get_active_scan_path`.
+    pub fn get_design_scan_path(&self, dental_case: &DentalCase, scan_type: &str) -> Option<PathBuf> {
+        let case_dir = self.get_case_dir(&dental_case.case_id);
+        if let Some(Some(rel)) = dental_case.scans_trimmed.get(scan_type) {
+            let p = case_dir.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        self.get_active_scan_path(dental_case, scan_type)
     }
 
     pub fn get_crown_design_path(&self, dental_case: &DentalCase, fdi: Option<i32>) -> PathBuf {
@@ -980,9 +1561,19 @@ impl CaseManager {
         let work_rel = format!("working/{}_work.{}", scan_type, ext);
         let work_path = case_dir.join(&work_rel);
         fs::copy(&raw_path, &work_path).ok()?;
+        for old_ext in ["stl", "obj", "ply"] {
+            let _ = fs::remove_file(case_dir.join(format!("working/{}_trimmed.{}", scan_type, old_ext)));
+            if old_ext != ext {
+                let _ = fs::remove_file(case_dir.join(format!("working/{}_work.{}", scan_type, old_ext)));
+            }
+        }
         dental_case
             .scans_working
             .insert(scan_type.to_string(), Some(work_rel));
+        dental_case
+            .scans_trimmed
+            .insert(scan_type.to_string(), None);
+        dental_case.occlusion_config.set_arch_mat4(scan_type, Mat4::IDENTITY);
         let _ = self.save_case(dental_case);
         Some(work_path)
     }

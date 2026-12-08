@@ -6,7 +6,9 @@
 //! restauraciones/puentes diseñados) y el estado de vista para poder reabrir cualquier
 //! escena en el programa o en Apex 3D Viewer.
 
-use crate::core::case_manager::{CaseManager, DentalCase};
+use crate::core::case_manager::{
+    CaseManager, DentalCase, DiagnosticWaxUpConfig, OcclusionAlignmentConfig,
+};
 use crate::geometry::mesh::TriMeshData;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,6 +27,10 @@ pub struct ApexSceneModels {
     pub antagonist_model: Option<String>,
     pub antagonist_arch: String,
     pub bite_model: Option<String>,
+    #[serde(default)]
+    pub trimmed_die_model: Option<String>,
+    #[serde(default)]
+    pub trimmed_antagonist_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -71,6 +77,16 @@ pub struct ApexSceneFile {
     pub models: ApexSceneModels,
     pub restorations: Vec<ApexSceneRestoration>,
     pub unit_designs: BTreeMap<i32, String>,
+    #[serde(default)]
+    pub unit_insertion_axes: BTreeMap<i32, [f32; 3]>,
+    #[serde(default)]
+    pub waxup_config: Option<DiagnosticWaxUpConfig>,
+    #[serde(default)]
+    pub occlusion_config: Option<OcclusionAlignmentConfig>,
+    #[serde(default)]
+    pub mockup_fused_model: Option<String>,
+    #[serde(default)]
+    pub waxup_only_model: Option<String>,
     pub view_state: ApexSceneViewState,
 }
 
@@ -85,22 +101,44 @@ impl Default for ApexSceneFile {
             models: ApexSceneModels::default(),
             restorations: Vec::new(),
             unit_designs: BTreeMap::new(),
+            unit_insertion_axes: BTreeMap::new(),
+            waxup_config: None,
+            occlusion_config: None,
+            mockup_fused_model: None,
+            waxup_only_model: None,
             view_state: ApexSceneViewState::default(),
         }
     }
 }
 
-/// Directorio raíz donde se encuentra el ejecutable del programa.
+/// Directorio raíz donde se encuentra el ejecutable del programa (o el archivo `.AppImage` real en Linux).
 pub fn program_dir() -> PathBuf {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let p = PathBuf::from(appimage);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Carpeta `Casos` dentro del directorio del programa.
+/// Carpeta `Casos` predeterminada para exportación rápida de escenas (con respaldo en `~/LabCAD/Casos` si el directorio del binario es de solo lectura).
 pub fn default_casos_dir() -> PathBuf {
-    program_dir().join("Casos")
+    let primary = program_dir().join("Casos");
+    if cfg!(unix) && std::env::var_os("APPDIR").is_some() {
+        if fs::create_dir_all(&primary).is_ok() {
+            return primary;
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("LabCAD").join("Casos");
+        }
+    }
+    primary
 }
 
 /// Carpeta específica de un caso dentro de una carpeta raíz `Casos`.
@@ -173,6 +211,12 @@ pub fn import_scene_into_case_manager(
         .ok_or_else(|| "La ruta de escena no tiene directorio padre.".to_string())?;
 
     let mut dental_case = scene.case_data.clone();
+    if let Some(wcfg) = &scene.waxup_config {
+        dental_case.waxup_config = wcfg.clone();
+    }
+    if let Some(ocfg) = &scene.occlusion_config {
+        dental_case.occlusion_config = ocfg.clone();
+    }
     if dental_case.case_id.trim().is_empty() {
         let stem = scene_path
             .file_stem()
@@ -184,6 +228,14 @@ pub fn import_scene_into_case_manager(
             .collect();
     }
     dental_case.ensure_restorations_initialized();
+    for (&fdi, &ax) in &scene.unit_insertion_axes {
+        if let Some(unit) = dental_case.restorations.get_mut(&fdi) {
+            unit.insertion_axis = ax;
+            unit.insertion_axis_set = true;
+        }
+    }
+    let init_active_fdi = dental_case.tooth_number;
+    dental_case.sync_unit_to_active(init_active_fdi);
 
     let case_dir = case_manager.get_case_dir(&dental_case.case_id);
     for sub in ["raw", "working", "design", "exports"] {
@@ -213,10 +265,40 @@ pub fn import_scene_into_case_manager(
             case_manager.import_scan(&mut dental_case, die_arch, &src)?;
         }
     }
+    if let Some(rel) = &scene.models.trimmed_die_model {
+        let src = base_dir.join(rel);
+        if src.is_file() {
+            let t_ext = src
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stl")
+                .to_ascii_lowercase();
+            let trim_rel = format!("working/{}_trimmed.{}", die_arch, t_ext);
+            copy_if_distinct(&src, &case_dir.join(&trim_rel))?;
+            dental_case
+                .scans_trimmed
+                .insert(die_arch.to_string(), Some(trim_rel));
+        }
+    }
     if let Some(rel) = &scene.models.antagonist_model {
         let src = base_dir.join(rel);
         if src.is_file() {
             case_manager.import_scan(&mut dental_case, ant_arch, &src)?;
+        }
+    }
+    if let Some(rel) = &scene.models.trimmed_antagonist_model {
+        let src = base_dir.join(rel);
+        if src.is_file() {
+            let t_ext = src
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stl")
+                .to_ascii_lowercase();
+            let trim_rel = format!("working/{}_trimmed.{}", ant_arch, t_ext);
+            copy_if_distinct(&src, &case_dir.join(&trim_rel))?;
+            dental_case
+                .scans_trimmed
+                .insert(ant_arch.to_string(), Some(trim_rel));
         }
     }
     if let Some(rel) = &scene.models.bite_model {
@@ -285,9 +367,9 @@ pub fn import_scene_into_case_manager(
         }
     }
 
-    // Sincronizar campos planos del diente activo antes de guardar
+    // Sync restored active unit fields into flat `DentalCase` fields before final save
     let active_fdi = dental_case.tooth_number;
-    dental_case.set_active_tooth(active_fdi);
+    dental_case.sync_unit_to_active(active_fdi);
     case_manager.save_case(&mut dental_case)?;
     Ok((dental_case, scene))
 }

@@ -13,6 +13,7 @@
 //! - Mediciones 3D persistentes múltiples: **Regla de Distancia (2 clics)** y **Goniómetro de Ángulo (3 clics)** con etiquetas flotantes en pantalla.
 //! - Auditoría CAM completa, inversión de normales en 1 clic, conversión/exportación STL/OBJ/PLY y Captura PNG.
 
+use crate::core::cad_interop::{self, ImportedMeshRole};
 use crate::core::case_manager::{CaseManager, DentalCase};
 use crate::core::i18n::{self, tr, AppLanguage};
 use crate::core::scene_file;
@@ -26,13 +27,10 @@ use crate::render::camera::OrbitCamera;
 use crate::render::gl_renderer::{
     make_viewport_paint_callback, ColorMapKind, GlViewportRenderer, RenderLayerSpec,
 };
-use crate::theme::{
-    self, AMBER, AMETHYST, AMETHYST_BRIGHT, BG_DEEP, BG_PANEL, BORDER_PLUM, CREAM, CREAM_MUTED,
-    CYAN, EMERALD,
-};
+use crate::theme::{self};
 use egui::{
     Align2, Area, Color32, CornerRadius, Frame, Key, Margin, Order, Pos2, Rect, RichText, Sense,
-    Stroke, Window,
+    Stroke,
 };
 use glam::{Vec3, Vec4};
 use std::path::{Path, PathBuf};
@@ -64,6 +62,7 @@ impl SceneRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StlColorMode {
     Solid,
+    TrueColor,
     WallThickness,
     OcclusalDistance,
     DieClearance,
@@ -305,6 +304,11 @@ impl StlViewerPanelState {
         let area_mm2 = mesh.surface_area_mm2();
         let max_edge_mm = mesh.max_edge_length_mm();
         let collider = MeshCollider::from_mesh(&mesh);
+        let init_color_mode = if mesh.has_vertex_colors() {
+            StlColorMode::TrueColor
+        } else {
+            StlColorMode::Solid
+        };
         let id = self.alloc_id();
         let rev = self.bump();
         self.objects.push(SceneObject {
@@ -322,7 +326,7 @@ impl StlViewerPanelState {
             opacity,
             tint,
             wireframe: false,
-            color_mode: StlColorMode::Solid,
+            color_mode: init_color_mode,
             thickness_stats: None,
             thin_vert_pct: 0.0,
             distance_stats: None,
@@ -332,7 +336,7 @@ impl StlViewerPanelState {
         idx
     }
 
-    /// Expande carpetas y filtra extensiones 3D válidas (`.stl`, `.obj`, `.ply`).
+    /// Expande carpetas y filtra extensiones 3D válidas (`.stl`, `.obj`, `.ply`, `.eoff`, `.off`).
     fn collect_3d_paths(inputs: &[PathBuf]) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for p in inputs {
@@ -341,16 +345,7 @@ impl StlViewerPanelState {
                     let mut children: Vec<PathBuf> = entries
                         .flatten()
                         .map(|e| e.path())
-                        .filter(|cp| {
-                            cp.is_file()
-                                && matches!(
-                                    cp.extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|s| s.to_ascii_lowercase())
-                                        .as_deref(),
-                                    Some("stl") | Some("obj") | Some("ply")
-                                )
-                        })
+                        .filter(|cp| cad_interop::is_supported_mesh_path(cp))
                         .collect();
                     children.sort();
                     out.extend(children);
@@ -360,6 +355,123 @@ impl StlViewerPanelState {
             }
         }
         out
+    }
+
+    fn find_first_portable_case(inputs: &[PathBuf]) -> Option<PathBuf> {
+        for p in inputs {
+            if cad_interop::is_portable_dental_case_path(p) {
+                return Some(p.clone());
+            }
+            if p.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(p) {
+                    let mut cands: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|cp| cad_interop::is_portable_dental_case_path(cp))
+                        .collect();
+                    cands.sort();
+                    if let Some(pref) = cands.iter().find(|cp| {
+                        cp.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dentalproject"))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(pref.clone());
+                    }
+                    if let Some(first) = cands.into_iter().next() {
+                        return Some(first);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Abre un proyecto o escena dental portable (`.dentalProject`, `.constructionInfo`,
+    /// `.dentalCAD`, `.partialCAD`, `.partialInfo`, `.scanInfo`) cargando todas sus mallas y márgenes.
+    pub fn open_external_scene(&mut self, entry_path: &Path) -> String {
+        let bundle = match cad_interop::collect_external_scene_bundle(entry_path) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if bundle.meshes.is_empty() {
+            return format!(
+                "{} '{}'.",
+                tr(
+                    "No se encontraron mallas 3D asociadas a",
+                    "No 3D meshes found associated with",
+                    "Nenhuma malha 3D encontrada associada a",
+                ),
+                bundle.title
+            );
+        }
+
+        self.clear_scene();
+        let mut loaded_count = 0usize;
+        let mut first_rest_idx = None;
+        let t0 = std::time::Instant::now();
+
+        for item in &bundle.meshes {
+            if let Ok(mut mesh) = TriMeshData::load_from_path(&item.path) {
+                let id_cols = glam::Mat4::IDENTITY.to_cols_array();
+                let is_non_id = item
+                    .transform
+                    .to_cols_array()
+                    .iter()
+                    .zip(id_cols.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-4);
+                if is_non_id {
+                    mesh.transform_mat4(item.transform);
+                }
+                let role = match item.role {
+                    ImportedMeshRole::Restoration | ImportedMeshRole::Framework => SceneRole::Restoration,
+                    ImportedMeshRole::MaxillaScan => SceneRole::Antagonist,
+                    ImportedMeshRole::MandibleScan | ImportedMeshRole::Gingiva => SceneRole::ModelDie,
+                    ImportedMeshRole::BiteScan
+                    | ImportedMeshRole::PreopScan
+                    | ImportedMeshRole::Auxiliary => SceneRole::GenericStl,
+                };
+                let idx = self.add_mesh_object(
+                    item.label.clone(),
+                    Some(item.path.clone()),
+                    role,
+                    mesh,
+                    item.tint,
+                    item.opacity,
+                    item.visible,
+                );
+                if matches!(item.role, ImportedMeshRole::Restoration | ImportedMeshRole::Framework)
+                    && first_rest_idx.is_none()
+                {
+                    first_rest_idx = Some(idx);
+                }
+                loaded_count += 1;
+            }
+        }
+
+        if bundle.primary_margin_curve.len() >= 4 {
+            self.margin_curve = bundle.primary_margin_curve.clone();
+            self.margin_rev = self.bump();
+        }
+        if let Some(ridx) = first_rest_idx {
+            self.selected_idx = Some(ridx);
+        }
+        self.frame_scene();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match i18n::current_language() {
+            AppLanguage::Es => format!(
+                "Proyecto/escena '{}' abierto en Apex 3D Viewer ({} objetos 3D en {:.0} ms).",
+                bundle.patient_name, loaded_count, ms
+            ),
+            AppLanguage::En => format!(
+                "Project/scene '{}' opened in Apex 3D Viewer ({} 3D objects in {:.0} ms).",
+                bundle.patient_name, loaded_count, ms
+            ),
+            AppLanguage::Pt => format!(
+                "Projeto/cena '{}' aberto no Apex 3D Viewer ({} objetos 3D em {:.0} ms).",
+                bundle.patient_name, loaded_count, ms
+            ),
+        }
     }
 
     fn find_first_apex_scene(inputs: &[PathBuf]) -> Option<PathBuf> {
@@ -519,6 +631,9 @@ impl StlViewerPanelState {
         if let Some(scene_p) = Self::find_first_apex_scene(paths) {
             return self.open_apex_scene(&scene_p);
         }
+        if let Some(ext_p) = Self::find_first_portable_case(paths) {
+            return self.open_external_scene(&ext_p);
+        }
         let expanded = Self::collect_3d_paths(paths);
         let mut loaded = 0usize;
         let mut errors = Vec::new();
@@ -569,6 +684,9 @@ impl StlViewerPanelState {
     pub fn replace_with_files(&mut self, paths: &[PathBuf]) -> String {
         if let Some(scene_p) = Self::find_first_apex_scene(paths) {
             return self.open_apex_scene(&scene_p);
+        }
+        if let Some(ext_p) = Self::find_first_portable_case(paths) {
+            return self.open_external_scene(&ext_p);
         }
         let expanded = Self::collect_3d_paths(paths);
         if expanded.is_empty() {
@@ -903,7 +1021,7 @@ impl StlViewerPanelState {
         }
         let warn_mm = self.min_thickness_warn_mm;
         match mode {
-            StlColorMode::Solid => {}
+            StlColorMode::Solid | StlColorMode::TrueColor => {}
             StlColorMode::WallThickness => {
                 let stats = self.objects[idx].mesh.compute_self_wall_thickness();
                 let n = self.objects[idx].mesh.thickness_mm.len().max(1);
@@ -1014,7 +1132,7 @@ impl StlViewerPanelState {
     }
 
     fn paint_colorbar_legend(&self, painter: &egui::Painter, rect: Rect, mode: StlColorMode) {
-        if mode == StlColorMode::Solid {
+        if matches!(mode, StlColorMode::Solid | StlColorMode::TrueColor) {
             return;
         }
         let bar_w = 14.0_f32;
@@ -1025,8 +1143,8 @@ impl StlViewerPanelState {
             return;
         }
         let bg_rect = Rect::from_min_size(Pos2::new(bx - 10.0, by - 28.0), egui::vec2(72.0, bar_h + 44.0));
-        painter.rect_filled(bg_rect, CornerRadius::same(7), Color32::from_rgba_unmultiplied(0x16, 0x04, 0x1E, 215));
-        painter.rect_stroke(bg_rect, CornerRadius::same(7), Stroke::new(1.0_f32, BORDER_PLUM), egui::StrokeKind::Inside);
+        painter.rect_filled(bg_rect, CornerRadius::same(7), theme::overlay_pill_fill());
+        painter.rect_stroke(bg_rect, CornerRadius::same(7), Stroke::new(1.0_f32, theme::border_plum()), egui::StrokeKind::Inside);
 
         let (title, ticks, stops): (&str, [&str; 4], [Color32; 4]) = match mode {
             StlColorMode::WallThickness | StlColorMode::DieClearance => (
@@ -1074,7 +1192,7 @@ impl StlViewerPanelState {
                     Color32::from_rgb(0x18, 0x0F, 0x3E),
                 ],
             ),
-            StlColorMode::Solid => return,
+            StlColorMode::Solid | StlColorMode::TrueColor => return,
         };
 
         painter.text(
@@ -1082,7 +1200,7 @@ impl StlViewerPanelState {
             Align2::CENTER_CENTER,
             title,
             egui::FontId::proportional(10.5),
-            CREAM,
+            theme::text_primary(),
         );
 
         let steps = 24usize;
@@ -1105,7 +1223,7 @@ impl StlViewerPanelState {
         painter.rect_stroke(
             Rect::from_min_size(Pos2::new(bx, by), egui::vec2(bar_w, bar_h)),
             CornerRadius::ZERO,
-            Stroke::new(1.0_f32, CREAM_MUTED),
+            Stroke::new(1.0_f32, theme::text_muted()),
             egui::StrokeKind::Outside,
         );
 
@@ -1116,7 +1234,7 @@ impl StlViewerPanelState {
                 Align2::LEFT_CENTER,
                 *tick,
                 egui::FontId::proportional(9.2),
-                CREAM,
+                theme::text_primary(),
             );
         }
     }
@@ -1188,10 +1306,13 @@ impl StlViewerPanelState {
                         "Abrir Cena (.apexscene) ou Malha 3D no Apex 3D Viewer",
                     ))
                     .add_filter(
-                        tr("Escenas y Mallas 3D", "3D Scenes & Meshes", "Cenas e Malhas 3D"),
-                        &["apexscene", "stl", "obj", "ply"],
+                        tr("Escenas, Proyectos y Mallas 3D", "3D Scenes, Projects & Meshes", "Cenas, Projetos e Malhas 3D"),
+                        &[
+                            "apexscene", "stl", "obj", "ply", "eoff", "off",
+                            "dentalproject", "constructioninfo", "dentalcad", "partialcad", "partialinfo", "scaninfo",
+                        ],
                     )
-                    .add_filter("Escena Apex DentalCraft (.apexscene)", &["apexscene"]);
+                    .add_filter("Escena / Proyecto Dental", &["apexscene", "dentalproject", "constructioninfo", "dentalcad", "partialcad", "partialinfo"]);
                 let casos_root = scene_file::default_casos_dir();
                 if casos_root.exists() {
                     dlg = dlg.set_directory(&casos_root);
@@ -1237,7 +1358,7 @@ impl StlViewerPanelState {
         // LIENZO 3D A PANTALLA COMPLETA (Visor 3D Multi-Objeto OpenGL 3.3)
         // ==================================================================
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG_DEEP))
+            .frame(Frame::NONE.fill(theme::bg_deep()))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -1319,6 +1440,13 @@ impl StlViewerPanelState {
                         }
                         let (cmap, suffix, use_vc) = match obj.color_mode {
                             StlColorMode::Solid => (ColorMapKind::Solid, "s", false),
+                            StlColorMode::TrueColor => {
+                                if obj.mesh.has_vertex_colors() {
+                                    (ColorMapKind::MeshVertexColor, "rgb", true)
+                                } else {
+                                    (ColorMapKind::Solid, "s", false)
+                                }
+                            }
                             StlColorMode::WallThickness | StlColorMode::DieClearance => {
                                 (ColorMapKind::ThicknessViridis, "th", true)
                             }
@@ -1410,35 +1538,38 @@ impl StlViewerPanelState {
 
                 // Etiquetas flotantes en pantalla para cada distancia (mm) y ángulo (°)
                 let painter = ui.painter();
+                let pill_bg = theme::overlay_pill_fill();
+                let em = theme::accent_emerald();
+                let amb = theme::accent_amber();
                 for (i, dm) in self.distances.iter().enumerate() {
                     let mid = 0.5 * (dm.p1 + dm.p2);
                     if let Some(sp) = self.camera.world_to_screen(mid, rect) {
                         let txt = format!("#{} {:.2} mm", i + 1, dm.p1.distance(dm.p2));
                         let bg = Rect::from_center_size(sp + egui::vec2(0.0, -14.0), egui::vec2(84.0, 20.0));
-                        painter.rect_filled(bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(0x16, 0x04, 0x1E, 232));
-                        painter.rect_stroke(bg, CornerRadius::same(5), Stroke::new(1.0_f32, EMERALD), egui::StrokeKind::Inside);
-                        painter.text(bg.center(), Align2::CENTER_CENTER, txt, egui::FontId::proportional(10.5), EMERALD);
+                        painter.rect_filled(bg, CornerRadius::same(5), pill_bg);
+                        painter.rect_stroke(bg, CornerRadius::same(5), Stroke::new(1.0_f32, em), egui::StrokeKind::Inside);
+                        painter.text(bg.center(), Align2::CENTER_CENTER, txt, egui::FontId::proportional(10.5), em);
                     }
                 }
                 for (i, am) in self.angles.iter().enumerate() {
                     if let Some(sp) = self.camera.world_to_screen(am.vertex, rect) {
                         let txt = format!("∠{} {:.1}°", i + 1, am.angle_deg());
                         let bg = Rect::from_center_size(sp + egui::vec2(0.0, -16.0), egui::vec2(72.0, 20.0));
-                        painter.rect_filled(bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(0x16, 0x04, 0x1E, 232));
-                        painter.rect_stroke(bg, CornerRadius::same(5), Stroke::new(1.0_f32, AMBER), egui::StrokeKind::Inside);
-                        painter.text(bg.center(), Align2::CENTER_CENTER, txt, egui::FontId::proportional(10.5), AMBER);
+                        painter.rect_filled(bg, CornerRadius::same(5), pill_bg);
+                        painter.rect_stroke(bg, CornerRadius::same(5), Stroke::new(1.0_f32, amb), egui::StrokeKind::Inside);
+                        painter.text(bg.center(), Align2::CENTER_CENTER, txt, egui::FontId::proportional(10.5), amb);
                     }
                 }
 
                 // Leyenda graduada flotante en el borde derecho del viewport si hay mapa de color activo
                 if let Some(sel) = self.selected_idx.filter(|&i| i < self.objects.len()) {
                     let cm = self.objects[sel].color_mode;
-                    if cm != StlColorMode::Solid {
+                    if !matches!(cm, StlColorMode::Solid | StlColorMode::TrueColor) {
                         self.paint_colorbar_legend(painter, rect, cm);
                     }
                 }
 
-                // Pantalla de bienvenida si aún no hay STL cargado
+                // Welcome overlay if no mesh is loaded yet
                 if self.objects.is_empty() {
                     painter.text(
                         rect.center() - egui::vec2(0.0, 22.0),
@@ -1449,7 +1580,7 @@ impl StlViewerPanelState {
                             "Apex 3D Viewer — Visualizador Dental Nativo 60 FPS",
                         ),
                         egui::FontId::proportional(22.0),
-                        CREAM,
+                        theme::text_primary(),
                     );
                     painter.text(
                         rect.center() + egui::vec2(0.0, 10.0),
@@ -1460,7 +1591,7 @@ impl StlViewerPanelState {
                             "Arraste arquivos ou pastas .STL / .OBJ / .PLY aqui, ou clique em '📂 Abrir STL/OBJ...' (Ctrl+O)",
                         ),
                         egui::FontId::proportional(13.0),
-                        CREAM_MUTED,
+                        theme::text_muted(),
                     );
                     painter.text(
                         rect.center() + egui::vec2(0.0, 34.0),
@@ -1471,7 +1602,7 @@ impl StlViewerPanelState {
                             "Atalhos: [1-5] Vistas | [F] Enquadrar | [W] Malha | [C] Corte | [M] Régua | [A] Ângulo | [H] Ocultar painéis",
                         ),
                         egui::FontId::proportional(11.0),
-                        AMETHYST_BRIGHT,
+                        theme::accent_purple_bright(),
                     );
                 }
             });
@@ -1479,14 +1610,14 @@ impl StlViewerPanelState {
         // ==================================================================
         // BARRA FLOTANTE SUPERIOR CENTRAL: Vistas Rápidas 360° + Modo Presentación
         // ==================================================================
-        let top_y = if self.standalone_mode { 56.0 } else { 68.0 };
+        let top_y = theme::viewport_top_offset(ctx);
         Area::new(egui::Id::new("sv_cam_bar"))
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, top_y))
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(0x21, 0x05, 0x2C, 238))
-                    .stroke(Stroke::new(1.3_f32, AMETHYST))
+                    .fill(theme::floating_bar_fill())
+                    .stroke(Stroke::new(1.3_f32, theme::accent_purple()))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -1514,24 +1645,26 @@ impl StlViewerPanelState {
             return status_msg;
         }
 
-        let card_y = if self.standalone_mode { 62.0 } else { 74.0 };
+        let _ = self.standalone_mode;
 
         // ==================================================================
         // VENTANA FLOTANTE IZQ 1: Archivos y Escenas (estilo 3Shape 3D Viewer)
         // ==================================================================
-        Window::new(tr(
-            "1. Escena y Objetos 3D",
-            "1. 3D Scene & Objects",
-            "1. Cena e Objetos 3D",
-        ))
-            .id(egui::Id::new("sv_card_scene"))
-            .default_pos(egui::pos2(14.0, card_y))
-            .default_width(342.0)
-            .collapsible(true)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, tr("📂 Abrir STL / Escena...", "📂 Open STL / Scene...", "📂 Abrir STL / Cena...")).clicked() {
+        theme::show_cad_window(
+            ctx,
+            "stlviewer",
+            "sv_card_scene",
+            tr(
+                "1. Escena y Objetos 3D",
+                "1. 3D Scene & Objects",
+                "1. Cena e Objetos 3D",
+            ),
+            theme::DockSide::Left,
+            0,
+            true,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_button(ui, tr("📂 Abrir STL...", "📂 Open STL...", "📂 Abrir STL...")).clicked() {
                         let mut dlg = rfd::FileDialog::new()
                             .set_title(tr(
                                 "Abrir Escena (.apexscene) o Malla(s) 3D",
@@ -1539,10 +1672,13 @@ impl StlViewerPanelState {
                                 "Abrir Cena (.apexscene) ou Malha(s) 3D",
                             ))
                             .add_filter(
-                                tr("Escenas y Mallas 3D", "3D Scenes & Meshes", "Cenas e Malhas 3D"),
-                                &["apexscene", "stl", "obj", "ply"],
+                                tr("Escenas, Proyectos y Mallas 3D", "3D Scenes, Projects & Meshes", "Cenas, Projetos e Malhas 3D"),
+                                &[
+                                    "apexscene", "stl", "obj", "ply", "eoff", "off",
+                                    "dentalproject", "constructioninfo", "dentalcad", "partialcad", "partialinfo", "scaninfo",
+                                ],
                             )
-                            .add_filter("Escena Apex DentalCraft (.apexscene)", &["apexscene"]);
+                            .add_filter("Escena / Proyecto Dental", &["apexscene", "dentalproject", "constructioninfo", "dentalcad", "partialcad", "partialinfo"]);
                         let casos_root = scene_file::default_casos_dir();
                         if casos_root.exists() {
                             dlg = dlg.set_directory(&casos_root);
@@ -1581,13 +1717,12 @@ impl StlViewerPanelState {
                 });
 
                 if let Some(case) = active_case {
-                    if theme::accent_button(ui, tr("★ Cargar Escena del Caso Activo", "★ Load Active Case Scene", "★ Carregar Cena do Caso Ativo")).clicked() {
+                    if theme::accent_button(ui, tr("★ Cargar Escena Caso Activo", "★ Load Active Case Scene", "★ Carregar Cena Caso Ativo")).clicked() {
                         status_msg = Some(self.load_active_case_scene(case, case_manager));
                     }
                 }
 
-                // Integración Windows ("Abrir con Apex 3D Viewer") y Captura PNG rápida
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(tr("📷 Captura PNG", "📷 PNG Snapshot", "📷 Captura PNG"))
                         .on_hover_text(tr(
@@ -1608,7 +1743,7 @@ impl StlViewerPanelState {
                         }
                     }
                     if ui
-                        .button(tr("📌 Asociar en Windows", "📌 Associate in Windows", "📌 Associar no Windows"))
+                        .button(tr("📌 Asociar Windows", "📌 Associate Win", "📌 Associar Win"))
                         .on_hover_text(tr(
                             "Añade 'Apex 3D Viewer' al menú clic derecho → Abrir con... para archivos .STL/.OBJ/.PLY",
                             "Adds 'Apex 3D Viewer' to right-click → Open with... for .STL/.OBJ/.PLY files",
@@ -1634,16 +1769,16 @@ impl StlViewerPanelState {
                     }
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 ui.label(
                     RichText::new(tr(
-                        "Escenas Rápidas (estilo 3Shape):",
-                        "Quick Presets (3Shape style):",
-                        "Cenas Rápidas (estilo 3Shape):",
+                        "Escenas Rápidas:",
+                        "Quick Presets:",
+                        "Cenas Rápidas:",
                     ))
                     .strong()
                     .size(10.5)
-                    .color(AMETHYST_BRIGHT),
+                    .color(theme::accent_purple_bright()),
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button(tr("Clínica", "Clinical", "Clínica")).clicked() { self.apply_scene_preset("clinical"); }
@@ -1656,9 +1791,9 @@ impl StlViewerPanelState {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("Sombreado:", "Shading:", "Sombreamento:")).size(10.0).color(CREAM_MUTED));
+                    ui.label(RichText::new(tr("Sombreado:", "Shading:", "Sombreamento:")).size(10.0).color(theme::text_muted()));
                     egui::ComboBox::from_id_salt("sv_shading_style")
-                        .width(150.0)
+                        .width((ui.available_width() - 4.0).max(120.0))
                         .selected_text(self.shading_style.label())
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.shading_style, ShadingStyle::CeramicGloss, ShadingStyle::CeramicGloss.label());
@@ -1668,32 +1803,37 @@ impl StlViewerPanelState {
                 });
 
                 if !self.margin_curve.is_empty() {
-                    ui.checkbox(&mut self.show_margin, tr("Mostrar Línea de Margen Vectorial", "Show Vector Margin Line", "Mostrar Linha de Margem Vetorial"));
+                    ui.checkbox(&mut self.show_margin, tr("Mostrar Línea de Margen", "Show Margin Line", "Mostrar Linha de Margem"));
                 }
 
                 ui.separator();
                 ui.label(
                     RichText::new(format!("{} ({}):", tr("Objetos en Escena", "Scene Objects", "Objetos na Cena"), self.objects.len()))
                         .strong()
-                        .size(11.0)
-                        .color(CREAM),
+                        .size(10.8)
+                        .color(theme::text_primary()),
                 );
 
                 let mut remove_idx = None;
                 let mut isolate_idx = None;
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("sv_obj_list_scroll").max_height(190.0).show(ui, |ui| {
                     for idx in 0..self.objects.len() {
                         let is_sel = self.selected_idx == Some(idx);
                         let frame_stroke = if is_sel {
-                            Stroke::new(1.4_f32, EMERALD)
+                            Stroke::new(1.3_f32, theme::accent_emerald())
                         } else {
-                            Stroke::new(1.0_f32, BORDER_PLUM)
+                            Stroke::new(1.0_f32, theme::border_plum())
+                        };
+                        let sel_bg = if theme::is_light() {
+                            Color32::from_rgb(0xE2, 0xD0, 0xF2)
+                        } else {
+                            Color32::from_rgb(0x2B, 0x09, 0x3A)
                         };
                         Frame::NONE
-                            .fill(if is_sel { Color32::from_rgb(0x2B, 0x09, 0x3A) } else { BG_PANEL })
+                            .fill(if is_sel { sel_bg } else { theme::bg_panel() })
                             .stroke(frame_stroke)
                             .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(6))
+                            .inner_margin(Margin::same(5))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut self.objects[idx].visible, "");
@@ -1702,8 +1842,9 @@ impl StlViewerPanelState {
                                         self.objects[idx].name,
                                         self.objects[idx].role.label()
                                     );
+                                    let lbl_col = if is_sel && theme::is_light() { Color32::WHITE } else { theme::text_primary() };
                                     if ui
-                                        .selectable_label(is_sel, RichText::new(lbl).size(10.5).strong())
+                                        .selectable_label(is_sel, RichText::new(lbl).size(10.0).strong().color(lbl_col))
                                         .clicked()
                                     {
                                         self.selected_idx = Some(idx);
@@ -1718,17 +1859,17 @@ impl StlViewerPanelState {
                                     });
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(tr("Opacidad:", "Opacity:", "Opacidade:")).size(9.8).color(CREAM_MUTED));
+                                    ui.label(RichText::new(tr("Opac:", "Opac:", "Opac:")).size(9.5).color(theme::text_muted()));
                                     ui.add(
                                         egui::Slider::new(&mut self.objects[idx].opacity, 0.05..=1.0)
                                             .show_value(false),
                                     );
                                     ui.label(
                                         RichText::new(format!("{:.0}%", self.objects[idx].opacity * 100.0))
-                                            .size(9.8)
-                                            .color(CREAM_MUTED),
+                                            .size(9.5)
+                                            .color(theme::text_muted()),
                                     );
-                                    ui.checkbox(&mut self.objects[idx].wireframe, RichText::new(tr("Malla", "Wire", "Malha")).size(9.8));
+                                    ui.checkbox(&mut self.objects[idx].wireframe, RichText::new(tr("Malla", "Wire", "Malha")).size(9.5));
                                 });
                             });
                         ui.add_space(3.0);
@@ -1753,41 +1894,48 @@ impl StlViewerPanelState {
                         self.selected_idx = Some(rm.min(self.objects.len() - 1));
                     }
                 }
-            });
+            },
+        );
 
         // ==================================================================
         // VENTANA FLOTANTE DER 1: Análisis 3Shape (Grosores, Distancias, Socavados, CAM)
         // ==================================================================
-        let right_x = (ctx.screen_rect().width() - 344.0).max(380.0);
-        Window::new(tr(
-            "2. Análisis 3Shape y Auditoría CAM",
-            "2. 3Shape Analysis & CAM Audit",
-            "2. Análise 3Shape e Auditoria CAM",
-        ))
-            .id(egui::Id::new("sv_card_analysis"))
-            .default_pos(egui::pos2(right_x, card_y))
-            .default_width(330.0)
-            .collapsible(true)
-            .resizable(false)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "stlviewer",
+            "sv_card_analysis",
+            tr(
+                "2. Análisis y Auditoría CAM",
+                "2. Analysis & CAM Audit",
+                "2. Análise e Auditoria CAM",
+            ),
+            theme::DockSide::Right,
+            0,
+            true,
+            |ui| {
                 if let Some(sel) = self.selected_idx.filter(|&i| i < self.objects.len()) {
                     let obj_name = self.objects[sel].name.clone();
                     let cur_mode = self.objects[sel].color_mode;
-                    ui.label(
-                        RichText::new(format!("{} {}", tr("Objeto activo:", "Active object:", "Objeto ativo:"), obj_name))
-                            .strong()
-                            .color(EMERALD)
-                            .size(11.0),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} {}", tr("Activo:", "Active:", "Ativo:"), obj_name))
+                                .strong()
+                                .color(theme::accent_emerald())
+                                .size(10.5),
+                        )
+                        .wrap(),
                     );
 
+                    let has_mesh_rgb = self.objects[sel].mesh.has_vertex_colors();
                     let mode_label = |m: StlColorMode| -> &'static str {
                         match m {
-                            StlColorMode::Solid => tr("Acabado Sólido / Material PBR", "Solid Finish / PBR Material", "Acabamento Sólido / Material PBR"),
-                            StlColorMode::WallThickness => tr("★ Mapa de Grosor de Pared (mm)", "★ Wall Thickness Map (mm)", "★ Mapa de Espessura de Parede (mm)"),
-                            StlColorMode::DieClearance => tr("Holgura / Espesor contra Referencia (mm)", "Clearance / Thickness vs Reference (mm)", "Folga / Espessura vs Referência (mm)"),
-                            StlColorMode::OcclusalDistance => tr("Contactos / Distancia Oclusal (mm)", "Occlusal Contacts / Distance (mm)", "Contatos / Distância Oclusal (mm)"),
-                            StlColorMode::Undercut => tr("Mapa de Socavados (° Eje Inserción)", "Undercut Map (° Insertion Axis)", "Mapa de Retenções (° Eixo Inserção)"),
-                            StlColorMode::Curvature => tr("Mapa de Curvatura / Líneas y Filos", "Curvature / Margins & Sharp Edges", "Mapa de Curvatura / Margens e Arestas"),
+                            StlColorMode::TrueColor => tr("🎨 Color Real (PLY / OBJ)", "🎨 True Scan Color (PLY / OBJ)", "🎨 Cor Real (PLY / OBJ)"),
+                            StlColorMode::Solid => tr("Acabado Sólido PBR", "Solid PBR Finish", "Acabamento Sólido PBR"),
+                            StlColorMode::WallThickness => tr("★ Grosor de Pared (mm)", "★ Wall Thickness (mm)", "★ Espessura de Parede (mm)"),
+                            StlColorMode::DieClearance => tr("Holgura vs Referencia (mm)", "Clearance vs Reference (mm)", "Folga vs Referência (mm)"),
+                            StlColorMode::OcclusalDistance => tr("Distancia Oclusal (mm)", "Occlusal Distance (mm)", "Distância Oclusal (mm)"),
+                            StlColorMode::Undercut => tr("Socavados (° Eje)", "Undercut Map (° Axis)", "Retenções (° Eixo)"),
+                            StlColorMode::Curvature => tr("Curvatura / Filos", "Curvature / Ridges", "Curvatura / Arestas"),
                         }
                     };
                     let mut wanted_mode = cur_mode;
@@ -1795,6 +1943,9 @@ impl StlViewerPanelState {
                         .width(ui.available_width())
                         .selected_text(mode_label(cur_mode))
                         .show_ui(ui, |ui| {
+                            if has_mesh_rgb || cur_mode == StlColorMode::TrueColor {
+                                ui.selectable_value(&mut wanted_mode, StlColorMode::TrueColor, mode_label(StlColorMode::TrueColor));
+                            }
                             ui.selectable_value(&mut wanted_mode, StlColorMode::Solid, mode_label(StlColorMode::Solid));
                             ui.selectable_value(&mut wanted_mode, StlColorMode::WallThickness, mode_label(StlColorMode::WallThickness));
                             ui.selectable_value(&mut wanted_mode, StlColorMode::DieClearance, mode_label(StlColorMode::DieClearance));
@@ -1813,7 +1964,7 @@ impl StlViewerPanelState {
                     ) && self.objects.len() >= 2
                     {
                         let sel_id = self.objects[sel].id;
-                        let auto_lbl = tr("Automático (según rol)", "Automatic (by role)", "Automático (por função)");
+                        let auto_lbl = tr("Automático", "Automatic", "Automático");
                         let ref_label = self
                             .reference_obj_id
                             .and_then(|rid| self.objects.iter().find(|o| o.id == rid && o.id != sel_id))
@@ -1821,9 +1972,9 @@ impl StlViewerPanelState {
                             .unwrap_or_else(|| auto_lbl.to_string());
                         let mut changed_ref = false;
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("Referencia:", "Reference:", "Referência:")).size(10.0).color(CREAM_MUTED));
+                            ui.label(RichText::new(tr("Ref:", "Ref:", "Ref:")).size(10.0).color(theme::text_muted()));
                             egui::ComboBox::from_id_salt("sv_ref_obj")
-                                .width(215.0)
+                                .width((ui.available_width() - 4.0).max(120.0))
                                 .selected_text(ref_label)
                                 .show_ui(ui, |ui| {
                                     if ui.selectable_value(&mut self.reference_obj_id, None, auto_lbl).clicked() {
@@ -1848,10 +1999,9 @@ impl StlViewerPanelState {
                         }
                     }
 
-                    // Botón 3Shape "Fijar eje de inserción desde vista actual" en modo Socavados
                     if self.objects[sel].color_mode == StlColorMode::Undercut {
-                        ui.horizontal(|ui| {
-                            if ui.small_button(tr("🧭 Fijar Eje desde Vista Actual", "🧭 Set Axis from Current View", "🧭 Definir Eixo da Vista Atual")).clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(tr("🧭 Eje desde Vista", "🧭 Axis from View", "🧭 Eixo da Vista")).clicked() {
                                 self.undercut_axis = (-self.camera.forward()).normalize_or_zero();
                                 self.ensure_color_analysis(sel, StlColorMode::Undercut);
                             }
@@ -1863,7 +2013,7 @@ impl StlViewerPanelState {
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("Umbral grosor:", "Thickness threshold:", "Limiar de espessura:")).size(10.0).color(CREAM_MUTED));
+                        ui.label(RichText::new(tr("Umbral:", "Thresh:", "Limiar:")).size(10.0).color(theme::text_muted()));
                         if ui
                             .add(egui::Slider::new(&mut self.min_thickness_warn_mm, 0.25..=1.50).suffix(" mm"))
                             .changed()
@@ -1876,74 +2026,94 @@ impl StlViewerPanelState {
                         }
                     });
 
-                    // Estadísticas clínicas del modo activo
                     match self.objects[sel].color_mode {
                         StlColorMode::WallThickness | StlColorMode::DieClearance => {
                             if let Some((mn, avg, mx)) = self.objects[sel].thickness_stats {
                                 let pct = self.objects[sel].thin_vert_pct;
+                                let em = theme::accent_emerald();
+                                let amb = theme::accent_amber();
                                 Frame::NONE
-                                    .fill(BG_DEEP)
-                                    .stroke(Stroke::new(1.0_f32, if pct > 5.0 { AMBER } else { EMERALD }))
+                                    .fill(theme::bg_deep())
+                                    .stroke(Stroke::new(1.0_f32, if pct > 5.0 { amb } else { em }))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::same(6))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} {:.2} mm | {} {:.2} mm | {} {:.2} mm",
-                                                tr("Mín:", "Min:", "Mín:"),
-                                                mn,
-                                                tr("Prom:", "Avg:", "Méd:"),
-                                                avg,
-                                                tr("Máx:", "Max:", "Máx:"),
-                                                mx
-                                            ))
-                                            .strong()
-                                            .size(10.5)
-                                            .color(CREAM),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} {:.2} | {} {:.2} | {} {:.2} mm",
+                                                    tr("Mín:", "Min:", "Mín:"),
+                                                    mn,
+                                                    tr("Prom:", "Avg:", "Méd:"),
+                                                    avg,
+                                                    tr("Máx:", "Max:", "Máx:"),
+                                                    mx
+                                                ))
+                                                .strong()
+                                                .size(10.0)
+                                                .color(theme::text_primary()),
+                                            )
+                                            .wrap(),
                                         );
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} < {:.2} mm: {:.1}% {}",
+                                                "{} < {:.2} mm: {:.1}%",
                                                 tr("Zona", "Zone", "Zona"),
                                                 self.min_thickness_warn_mm,
                                                 pct,
-                                                tr("de la superficie", "of surface", "da superfície")
                                             ))
-                                            .size(10.0)
-                                            .color(if pct > 5.0 { AMBER } else { EMERALD }),
+                                            .size(9.8)
+                                            .color(if pct > 5.0 { amb } else { em }),
                                         );
                                     });
                             }
                         }
                         StlColorMode::OcclusalDistance => {
                             if let Some((mn, avg, mx)) = self.objects[sel].distance_stats {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {:.2} mm | {} {:.2} mm | {} {:.2} mm",
-                                        tr("Distancia Mín:", "Min Dist:", "Distância Mín:"),
-                                        mn,
-                                        tr("Prom:", "Avg:", "Méd:"),
-                                        avg,
-                                        tr("Máx:", "Max:", "Máx:"),
-                                        mx
-                                    ))
-                                    .size(10.2)
-                                    .color(CYAN),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} {:.2} | {} {:.2} | {} {:.2} mm",
+                                            tr("Dist Mín:", "Min:", "Dist Mín:"),
+                                            mn,
+                                            tr("Prom:", "Avg:", "Méd:"),
+                                            avg,
+                                            tr("Máx:", "Max:", "Máx:"),
+                                            mx
+                                        ))
+                                        .size(10.0)
+                                        .color(theme::accent_cyan()),
+                                    )
+                                    .wrap(),
                                 );
                             } else {
-                                ui.label(
-                                    RichText::new(tr(
-                                        "Carga una segunda malla (ej. Antagonista) para medir contactos.",
-                                        "Load a second mesh (e.g. Antagonist) to measure contacts.",
-                                        "Carregue uma segunda malha (ex. Antagonista) para medir contatos.",
-                                    ))
-                                    .size(9.8)
-                                    .color(AMBER),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(
+                                            "Carga una segunda malla (ej. Antagonista) para medir contactos.",
+                                            "Load a second mesh (e.g. Antagonist) to measure contacts.",
+                                            "Carregue uma segunda malha (ex. Antagonista) para medir contatos.",
+                                        ))
+                                        .size(9.8)
+                                        .color(theme::accent_amber()),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         }
+                        StlColorMode::TrueColor => {
+                            ui.label(
+                                RichText::new(tr(
+                                    "✔ Mostrando colores RGB originales del archivo PLY / OBJ.",
+                                    "✔ Displaying original RGB scan colors from PLY / OBJ.",
+                                    "✔ Exibindo cores RGB originais do arquivo PLY / OBJ.",
+                                ))
+                                .size(9.8)
+                                .color(theme::accent_emerald()),
+                            );
+                        }
                         StlColorMode::Solid => {
-                            ui.label(RichText::new(tr("Material / Color:", "Material / Shade:", "Material / Cor:")).size(10.0).color(CREAM_MUTED));
+                            ui.label(RichText::new(tr("Material / Color:", "Material / Shade:", "Material / Cor:")).size(10.0).color(theme::text_muted()));
                             ui.horizontal_wrapped(|ui| {
                                 for &(lbl, rgb) in MATERIAL_SWATCHES {
                                     let c32 = Color32::from_rgb(
@@ -1962,89 +2132,100 @@ impl StlViewerPanelState {
                             });
                         }
                         StlColorMode::Undercut => {
-                            ui.label(
-                                RichText::new(tr(
-                                    "Rojo = Socavado retentivo (< 0°) | Verde = Expulsivo (> 0°)",
-                                    "Red = Retentive undercut (< 0°) | Green = Non-undercut (> 0°)",
-                                    "Vermelho = Retenção (< 0°) | Verde = Expulsivo (> 0°)",
-                                ))
-                                .size(9.8)
-                                .color(CREAM_MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Rojo = Socavado (< 0°) | Verde = Expulsivo (> 0°)",
+                                        "Red = Undercut (< 0°) | Green = Clear (> 0°)",
+                                        "Vermelho = Retenção (< 0°) | Verde = Expulsivo (> 0°)",
+                                    ))
+                                    .size(9.8)
+                                    .color(theme::text_muted()),
+                                )
+                                .wrap(),
                             );
                         }
                         StlColorMode::Curvature => {
-                            ui.label(
-                                RichText::new(tr(
-                                    "Amarillo/Rojo = Filos, márgenes o crestas agudas",
-                                    "Yellow/Red = Sharp edges, margins, or ridges",
-                                    "Amarelo/Vermelho = Margens, arestas ou cristas agudas",
-                                ))
-                                .size(9.8)
-                                .color(CREAM_MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Amarillo/Rojo = Filos, márgenes o crestas agudas",
+                                        "Yellow/Red = Sharp edges, margins, or ridges",
+                                        "Amarelo/Vermelho = Margens, arestas ou cristas agudas",
+                                    ))
+                                    .size(9.8)
+                                    .color(theme::text_muted()),
+                                )
+                                .wrap(),
                             );
                         }
                     }
 
-                    // Auditoría CAM + Herramientas rápidas de malla
                     ui.separator();
                     let a = &self.objects[sel].audit;
                     if a.watertight && a.folded_edges == 0 {
-                        ui.label(
-                            RichText::new(tr(
-                                "✔ MALLA WATERTIGHT 2-MANIFOLD (0 PLIEGUES)",
-                                "✔ WATERTIGHT 2-MANIFOLD MESH (0 FOLDS)",
-                                "✔ MALHA ESTANQUE 2-MANIFOLD (0 DOBRAS)",
-                            ))
-                            .strong()
-                            .size(10.2)
-                            .color(EMERALD),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "✔ WATERTIGHT 2-MANIFOLD (0 PLIEGUES)",
+                                    "✔ WATERTIGHT 2-MANIFOLD (0 FOLDS)",
+                                    "✔ ESTANQUE 2-MANIFOLD (0 DOBRAS)",
+                                ))
+                                .strong()
+                                .size(10.0)
+                                .color(theme::accent_emerald()),
+                            )
+                            .wrap(),
                         );
                     } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "⚠ {}: {} | {}: {} | Inv: {} | {}: {}",
-                                tr("Abiertas", "Open", "Abertas"),
-                                a.open_edges,
-                                tr("No-manif", "Non-manif", "Não-manif"),
-                                a.non_manifold_edges,
-                                a.flipped_winding_edges,
-                                tr("Pliegues", "Folds", "Dobras"),
-                                a.folded_edges
-                            ))
-                            .strong()
-                            .size(10.0)
-                            .color(AMBER),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "⚠ {}: {} | No-manif: {} | Inv: {} | {}: {}",
+                                    tr("Abiertas", "Open", "Abertas"),
+                                    a.open_edges,
+                                    a.non_manifold_edges,
+                                    a.flipped_winding_edges,
+                                    tr("Pliegues", "Folds", "Dobras"),
+                                    a.folded_edges
+                                ))
+                                .strong()
+                                .size(9.8)
+                                .color(theme::accent_amber()),
+                            )
+                            .wrap(),
                         );
                     }
                     let vol_cm3 = a.volume_mm3 / 1000.0;
-                    ui.label(
-                        RichText::new(format!(
-                            "Dim: {:.2}×{:.2}×{:.2} mm | {} {:.1} mm² | Vol: {:.1} mm³\n{} {} | Tris: {} | {} {:.2} mm\nZirconia: {:.2} g | {}: {:.2} g",
-                            a.dims_mm.x,
-                            a.dims_mm.y,
-                            a.dims_mm.z,
-                            tr("Área:", "Area:", "Área:"),
-                            self.objects[sel].area_mm2,
-                            a.volume_mm3,
-                            tr("Vért:", "Verts:", "Vért:"),
-                            a.n_vertices,
-                            a.n_faces,
-                            tr("Arista máx:", "Max edge:", "Aresta máx:"),
-                            self.objects[sel].max_edge_mm,
-                            vol_cm3 * 6.05,
-                            tr("Disilicato", "LiSi₂", "Dissilicato"),
-                            vol_cm3 * 2.50,
-                        ))
-                        .size(9.6)
-                        .color(CREAM_MUTED),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Dim: {:.1}×{:.1}×{:.1} mm | {:.1} mm² | Vol {:.1} mm³\n{} {} | Tris: {} | Max {:.2} mm\nZr: {:.2}g | {}: {:.2}g",
+                                a.dims_mm.x,
+                                a.dims_mm.y,
+                                a.dims_mm.z,
+                                self.objects[sel].area_mm2,
+                                a.volume_mm3,
+                                tr("Vért:", "Vtx:", "Vért:"),
+                                a.n_vertices,
+                                a.n_faces,
+                                self.objects[sel].max_edge_mm,
+                                vol_cm3 * 6.05,
+                                tr("LiSi", "LiSi", "LiSi"),
+                                vol_cm3 * 2.50,
+                            ))
+                            .size(9.5)
+                            .color(theme::text_muted()),
+                        )
+                        .wrap(),
                     );
 
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.small_button(tr("🔄 Invertir Normales", "🔄 Flip Normals", "🔄 Inverter Normais")).clicked() {
                             status_msg = self.flip_selected_normals();
                         }
-                        if ui.small_button(tr("💾 Guardar / Convertir STL·OBJ·PLY", "💾 Save / Convert STL·OBJ·PLY", "💾 Salvar / Converter STL·OBJ·PLY")).clicked() {
+                        if ui.small_button(tr("💾 Guardar STL/OBJ", "💾 Save STL/OBJ", "💾 Salvar STL/OBJ")).clicked() {
                             let def_name = format!("{}.stl", self.objects[sel].name.trim_end_matches(".stl"));
                             if let Some(out) = rfd::FileDialog::new()
                                 .set_title(tr("Exportar / Convertir Malla 3D", "Export / Convert 3D Mesh", "Exportar / Converter Malha 3D"))
@@ -2062,82 +2243,84 @@ impl StlViewerPanelState {
                         }
                     });
                 } else {
-                    ui.label(
-                        RichText::new(tr(
-                            "Carga o selecciona un objeto 3D para analizar grosores, distancias y malla.",
-                            "Load or select a 3D object to inspect thickness, distances, and mesh quality.",
-                            "Carregue ou selecione um objeto 3D para analisar espessuras, distâncias e malha.",
-                        ))
-                        .size(10.5)
-                        .color(CREAM_MUTED),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr(
+                                "Carga o selecciona un objeto 3D para analizar grosores, distancias y malla.",
+                                "Load or select a 3D object to inspect thickness, distances, and mesh quality.",
+                                "Carregue ou selecione um objeto 3D para analisar espessuras, distâncias e malha.",
+                            ))
+                            .size(10.2)
+                            .color(theme::text_muted()),
+                        )
+                        .wrap(),
                     );
                 }
-            });
+            },
+        );
 
         // ==================================================================
         // VENTANA FLOTANTE DER 2: Corte Transversal 2D/3D y Mediciones 3D (Regla + Ángulo)
         // ==================================================================
-        Window::new(tr(
-            "3. Corte Transversal y Mediciones 3D",
-            "3. Cross-Section & 3D Measurements",
-            "3. Corte Transversal e Medições 3D",
-        ))
-            .id(egui::Id::new("sv_card_tools"))
-            .default_pos(egui::pos2(right_x, card_y + 392.0))
-            .default_width(330.0)
-            .collapsible(true)
-            .resizable(false)
-            .show(ctx, |ui| {
+        theme::show_cad_window(
+            ctx,
+            "stlviewer",
+            "sv_card_tools",
+            tr(
+                "3. Corte y Mediciones 3D",
+                "3. Section & 3D Measure",
+                "3. Corte e Medições 3D",
+            ),
+            theme::DockSide::Right,
+            1,
+            false,
+            |ui| {
                 ui.checkbox(
                     &mut self.clip_enabled,
                     RichText::new(tr(
-                        "Activar Corte Transversal [C]",
-                        "Enable Cross-Section [C]",
-                        "Ativar Corte Transversal [C]",
+                        "Corte Transversal [C]",
+                        "Cross-Section [C]",
+                        "Corte Transversal [C]",
                     ))
                     .strong(),
                 );
                 if self.clip_enabled {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(tr("Eje:", "Axis:", "Eixo:"));
                         ui.selectable_value(&mut self.clip_axis, ClipAxisMode::X, "X");
                         ui.selectable_value(&mut self.clip_axis, ClipAxisMode::Y, "Y");
                         ui.selectable_value(&mut self.clip_axis, ClipAxisMode::Z, "Z");
-                        ui.selectable_value(&mut self.clip_axis, ClipAxisMode::Camera, tr("Cámara", "Camera", "Câmera"));
+                        ui.selectable_value(&mut self.clip_axis, ClipAxisMode::Camera, tr("Cám.", "Cam", "Câm."));
                         ui.checkbox(&mut self.clip_invert, tr("Invertir", "Invert", "Inverter"));
                     });
                     ui.add(egui::Slider::new(&mut self.clip_pos_norm, -1.0..=1.0).text(tr("Plano", "Plane", "Plano")));
                 }
 
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let r_sel = self.measure_tool == MeasureToolMode::Distance2Pt;
+                    let r_col = if r_sel && theme::is_light() { Color32::WHITE } else { theme::accent_cyan() };
                     if ui
                         .selectable_label(
-                            self.measure_tool == MeasureToolMode::Distance2Pt,
-                            RichText::new(tr("📏 Regla [M]", "📏 Ruler [M]", "📏 Régua [M]")).strong().color(CYAN),
+                            r_sel,
+                            RichText::new(tr("📏 Regla [M]", "📏 Ruler [M]", "📏 Régua [M]")).strong().color(r_col),
                         )
                         .clicked()
                     {
                         self.pending_pts.clear();
-                        self.measure_tool = if self.measure_tool == MeasureToolMode::Distance2Pt {
-                            MeasureToolMode::None
-                        } else {
-                            MeasureToolMode::Distance2Pt
-                        };
+                        self.measure_tool = if r_sel { MeasureToolMode::None } else { MeasureToolMode::Distance2Pt };
                     }
+                    let a_sel = self.measure_tool == MeasureToolMode::Angle3Pt;
+                    let a_col = if a_sel && theme::is_light() { Color32::WHITE } else { theme::accent_amber() };
                     if ui
                         .selectable_label(
-                            self.measure_tool == MeasureToolMode::Angle3Pt,
-                            RichText::new(tr("📐 Ángulo [A]", "📐 Angle [A]", "📐 Ângulo [A]")).strong().color(AMBER),
+                            a_sel,
+                            RichText::new(tr("📐 Ángulo [A]", "📐 Angle [A]", "📐 Ângulo [A]")).strong().color(a_col),
                         )
                         .clicked()
                     {
                         self.pending_pts.clear();
-                        self.measure_tool = if self.measure_tool == MeasureToolMode::Angle3Pt {
-                            MeasureToolMode::None
-                        } else {
-                            MeasureToolMode::Angle3Pt
-                        };
+                        self.measure_tool = if a_sel { MeasureToolMode::None } else { MeasureToolMode::Angle3Pt };
                     }
                     if ui.small_button(tr("Borrar todo", "Clear all", "Limpar tudo")).clicked() {
                         self.pending_pts.clear();
@@ -2149,22 +2332,25 @@ impl StlViewerPanelState {
 
                 match self.measure_tool {
                     MeasureToolMode::Distance2Pt => {
-                        ui.label(
-                            RichText::new(if self.pending_pts.is_empty() {
-                                tr(
-                                    "Haz clic en el Punto 1 sobre cualquier malla...",
-                                    "Click Point 1 on any mesh...",
-                                    "Clique no Ponto 1 em qualquer malha...",
-                                )
-                            } else {
-                                tr(
-                                    "Punto 1 fijado — Haz clic en el Punto 2...",
-                                    "Point 1 set — Click Point 2...",
-                                    "Ponto 1 definido — Clique no Ponto 2...",
-                                )
-                            })
-                            .size(9.8)
-                            .color(CYAN),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if self.pending_pts.is_empty() {
+                                    tr(
+                                        "Haz clic en el Punto 1 sobre cualquier malla...",
+                                        "Click Point 1 on any mesh...",
+                                        "Clique no Ponto 1 em qualquer malha...",
+                                    )
+                                } else {
+                                    tr(
+                                        "Punto 1 fijado — Haz clic en el Punto 2...",
+                                        "Point 1 set — Click Point 2...",
+                                        "Ponto 1 definido — Clique no Ponto 2...",
+                                    )
+                                })
+                                .size(9.8)
+                                .color(theme::accent_cyan()),
+                            )
+                            .wrap(),
                         );
                     }
                     MeasureToolMode::Angle3Pt => {
@@ -2173,7 +2359,7 @@ impl StlViewerPanelState {
                             1 => tr("Haz clic en el Vértice del ángulo...", "Click the Angle Vertex...", "Clique no Vértice do ângulo..."),
                             _ => tr("Haz clic en Punto B (lado 2)...", "Click Point B (side 2)...", "Clique no Ponto B (lado 2)..."),
                         };
-                        ui.label(RichText::new(msg).size(9.8).color(AMBER));
+                        ui.add(egui::Label::new(RichText::new(msg).size(9.8).color(theme::accent_amber())).wrap());
                     }
                     MeasureToolMode::None => {}
                 }
@@ -2188,8 +2374,8 @@ impl StlViewerPanelState {
                                 "#{}: {:.3} mm (Δ {:.1}/{:.1}/{:.1})",
                                 i + 1, d, dv.x, dv.y, dv.z
                             ))
-                            .size(10.2)
-                            .color(EMERALD),
+                            .size(10.0)
+                            .color(theme::accent_emerald()),
                         );
                         if ui.small_button("✕").clicked() {
                             del_dist = Some(i);
@@ -2206,8 +2392,8 @@ impl StlViewerPanelState {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("∠{}: {:.2}°", i + 1, am.angle_deg()))
-                                .size(10.2)
-                                .color(AMBER),
+                                .size(10.0)
+                                .color(theme::accent_amber()),
                         );
                         if ui.small_button("✕").clicked() {
                             del_ang = Some(i);
@@ -2218,7 +2404,8 @@ impl StlViewerPanelState {
                     self.angles.remove(i);
                     self.measure_rev = self.bump();
                 }
-            });
+            },
+        );
 
         status_msg
     }

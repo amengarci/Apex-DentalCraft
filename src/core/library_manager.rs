@@ -90,6 +90,18 @@ impl ToothLibraryManager {
         };
 
         let mut bundled_dirs = Vec::new();
+        // Soporte nativo para AppImage en Linux ($APPDIR y carpeta vecina a $APPIMAGE)
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            let ad = PathBuf::from(appdir);
+            bundled_dirs.push(ad.join("usr").join("share").join("apex-dentalcraft").join("libraries"));
+            bundled_dirs.push(ad.join("libraries"));
+        }
+        if let Some(appimage) = std::env::var_os("APPIMAGE") {
+            if let Some(dir) = PathBuf::from(appimage).parent() {
+                bundled_dirs.push(dir.join("libraries"));
+                bundled_dirs.push(dir.join("Librerias"));
+            }
+        }
         if let Some(ref usb_dir) = portable_root {
             bundled_dirs.push(usb_dir.join("libraries"));
         } else {
@@ -104,6 +116,8 @@ impl ToothLibraryManager {
                     bundled_dirs.push(dir.join("libraries"));
                     if let Some(p1) = dir.parent() {
                         bundled_dirs.push(p1.join("libraries"));
+                        bundled_dirs.push(p1.join("Resources").join("libraries"));
+                        bundled_dirs.push(p1.join("share").join("apex-dentalcraft").join("libraries"));
                         if let Some(p2) = p1.parent() {
                             bundled_dirs.push(p2.join("libraries"));
                             if let Some(p3) = p2.parent() {
@@ -211,7 +225,7 @@ impl ToothLibraryManager {
                 } else if p.is_file() {
                     if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                         let low = ext.to_lowercase();
-                        if matches!(low.as_str(), "stl" | "obj" | "ply") {
+                        if matches!(low.as_str(), "stl" | "obj" | "ply" | "eoff" | "off") {
                             out.push(p);
                         }
                     }
@@ -327,19 +341,30 @@ impl ToothLibraryManager {
                 fdi_map.entry(fdi).or_insert_with(|| f.clone());
                 continue;
             }
-            // 2. Subcarpetas tipo upper/1.stl..8.stl o lower/1.stl..8.stl
+            // 2. Subcarpetas o prefijos tipo upperjaw/1.eoff..8.eoff o lowerjaw/1.eoff..8.eoff
             let tokens = Self::extract_number_tokens(stem);
             if tokens.len() == 1 && (1..=8).contains(&tokens[0]) {
+                let stem_low = stem.to_lowercase();
                 let parent_low = f
                     .parent()
                     .and_then(|p| p.file_name())
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                if parent_low.contains("upper") || parent_low.contains("maxil") || parent_low.contains("sup") {
+                if parent_low.contains("upper")
+                    || parent_low.contains("maxil")
+                    || parent_low.contains("sup")
+                    || stem_low.contains("upper")
+                    || stem_low.contains("maxil")
+                {
                     fdi_map.entry(10 + tokens[0]).or_insert_with(|| f.clone());
                     continue;
-                } else if parent_low.contains("lower") || parent_low.contains("mandib") || parent_low.contains("inf") {
+                } else if parent_low.contains("lower")
+                    || parent_low.contains("mandib")
+                    || parent_low.contains("inf")
+                    || stem_low.contains("lower")
+                    || stem_low.contains("mandib")
+                {
                     fdi_map.entry(40 + tokens[0]).or_insert_with(|| f.clone());
                     continue;
                 }
@@ -380,14 +405,27 @@ impl ToothLibraryManager {
         fdi_map
     }
 
-    pub fn import_library_from_folder(&mut self, source_folder: &Path) -> Result<DentalLibraryInfo, String> {
-        if !source_folder.is_dir() {
-            return Err(format!("La carpeta no existe: {:?}", source_folder));
-        }
+    fn is_arch_subfolder_name(name: &str) -> bool {
+        let low = name.to_lowercase();
+        low.contains("upper")
+            || low.contains("lower")
+            || low.contains("maxil")
+            || low.contains("mandib")
+            || low == "sup"
+            || low == "inf"
+    }
+
+    fn import_single_library_folder_inner(
+        &mut self,
+        source_folder: &Path,
+    ) -> Result<DentalLibraryInfo, String> {
         let mut meshes = Vec::new();
         Self::collect_mesh_files_recursive(source_folder, &mut meshes);
         if meshes.is_empty() {
-            return Err("La carpeta seleccionada no contiene archivos .STL, .OBJ ni .PLY.".to_string());
+            return Err(
+                "La carpeta seleccionada no contiene archivos .STL, .OBJ, .PLY, .EOFF ni .OFF."
+                    .to_string(),
+            );
         }
 
         let raw_name = source_folder
@@ -396,7 +434,13 @@ impl ToothLibraryManager {
             .unwrap_or("Libreria_Personal");
         let safe_name: String = raw_name
             .chars()
-            .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '_' | '-') { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, ' ' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect::<String>()
             .trim()
             .to_string();
@@ -412,16 +456,12 @@ impl ToothLibraryManager {
         }
         fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
 
+        // Preservar subcarpetas relativas (ej. upperjaw/1.eoff, lowerjaw/1.eoff) para mantener mapeo FDI exacto
         for m in &meshes {
-            let fname = m.file_name().and_then(|s| s.to_str()).unwrap_or("tooth.stl");
-            let mut target = dest.join(fname);
-            if target.exists() {
-                let p_name = m
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sub");
-                target = dest.join(format!("{}_{}", p_name, fname));
+            let rel = m.strip_prefix(source_folder).unwrap_or(m.as_path());
+            let target = dest.join(rel);
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
             }
             fs::copy(m, &target).map_err(|e| e.to_string())?;
         }
@@ -441,6 +481,71 @@ impl ToothLibraryManager {
             .get(&safe_name)
             .cloned()
             .ok_or_else(|| "No fue posible indexar la librería recién importada.".to_string())
+    }
+
+    pub fn import_library_from_folder(&mut self, source_folder: &Path) -> Result<DentalLibraryInfo, String> {
+        if !source_folder.is_dir() {
+            return Err(format!("La carpeta no existe: {:?}", source_folder));
+        }
+
+        // Detectar si el usuario seleccionó una carpeta padre que agrupa múltiples librerías
+        // (ej. una carpeta raíz de librerías con varias subcarpetas que a su vez contienen upperjaw/lowerjaw o piezas)
+        let mut direct_meshes = false;
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(source_folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                        if matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "stl" | "obj" | "ply" | "eoff" | "off"
+                        ) {
+                            direct_meshes = true;
+                        }
+                    }
+                } else if p.is_dir() {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !name.starts_with('_') && !name.starts_with('.') {
+                        child_dirs.push(p);
+                    }
+                }
+            }
+        }
+        child_dirs.sort();
+
+        let all_children_are_arch_subs = !child_dirs.is_empty()
+            && child_dirs.iter().all(|d| {
+                d.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(Self::is_arch_subfolder_name)
+                    .unwrap_or(false)
+            });
+
+        if !direct_meshes && child_dirs.len() >= 2 && !all_children_are_arch_subs {
+            let mut imported_list: Vec<DentalLibraryInfo> = Vec::new();
+            for sub in &child_dirs {
+                let mut sub_meshes = Vec::new();
+                Self::collect_mesh_files_recursive(sub, &mut sub_meshes);
+                if !sub_meshes.is_empty() {
+                    if let Ok(info) = self.import_single_library_folder_inner(sub) {
+                        imported_list.push(info);
+                    }
+                }
+            }
+            if let Some(mut first) = imported_list.first().cloned() {
+                if imported_list.len() > 1 {
+                    first.display_name = format!(
+                        "{} (+{} librerías más)",
+                        first.display_name,
+                        imported_list.len() - 1
+                    );
+                }
+                return Ok(first);
+            }
+        }
+
+        self.import_single_library_folder_inner(source_folder)
     }
 
     pub fn list_libraries(&self) -> Vec<DentalLibraryInfo> {

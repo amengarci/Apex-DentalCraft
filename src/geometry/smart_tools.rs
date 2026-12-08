@@ -135,6 +135,141 @@ impl SmartToolsEngine {
         out
     }
 
+    /// Computes non-destructive per-vertex occlusal clearance (in mm) against a pre-built
+    /// world-space antagonist `MeshCollider` along `insertion_axis` (zero BVH rebuilds per unit).
+    pub fn compute_occlusal_clearances_with_ant_collider(
+        crown: &TriMeshData,
+        ant_col: &MeshCollider,
+        insertion_axis: Vec3,
+    ) -> Vec<f32> {
+        let n = crown.positions.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let has_ext = crown.is_external.len() == n;
+        let a = if insertion_axis.length_squared() > 1e-6 {
+            insertion_axis.normalize()
+        } else {
+            Vec3::Z
+        };
+
+        let mut z_min = f32::INFINITY;
+        let mut z_max = f32::NEG_INFINITY;
+        for i in 0..n {
+            if !has_ext || crown.is_external[i] {
+                let z = crown.positions[i].dot(a);
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+        let z_span = (z_max - z_min).max(2.0);
+        let mut clearances = vec![3.0_f32; n];
+        let n_threads = crate::render::gl_renderer::effective_accel_threads();
+        if n_threads > 1 && n >= 1_024 {
+            let chunk_len = n.div_ceil(n_threads).max(1);
+            let pos_ref = &crown.positions;
+            let ext_ref = &crown.is_external;
+            std::thread::scope(|s| {
+                for (ci, chunk) in clearances.chunks_mut(chunk_len).enumerate() {
+                    let base = ci * chunk_len;
+                    s.spawn(move || {
+                        for (k, slot) in chunk.iter_mut().enumerate() {
+                            let i = base + k;
+                            if has_ext && !ext_ref[i] {
+                                continue;
+                            }
+                            let p = pos_ref[i];
+                            if (p.dot(a) - z_min) / z_span < 0.28 {
+                                continue;
+                            }
+                            if let Some((_, hit)) = ant_col.cast_ray(p - a * 4.5, a, 18.5) {
+                                *slot = (hit - p).dot(a);
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for i in 0..n {
+                if has_ext && !crown.is_external[i] {
+                    continue;
+                }
+                let p = crown.positions[i];
+                if (p.dot(a) - z_min) / z_span < 0.28 {
+                    continue;
+                }
+                if let Some((_, hit)) = ant_col.cast_ray(p - a * 4.5, a, 18.5) {
+                    clearances[i] = (hit - p).dot(a);
+                }
+            }
+        }
+        clearances
+    }
+
+    /// Computes non-destructive per-vertex occlusal clearance (in mm) against `antagonist`
+    /// along `insertion_axis` so the live Occlusal Proximity Map works at any time
+    /// (including free-standing Diagnostic Wax-Up teeth without margins).
+    pub fn compute_occlusal_clearances(
+        crown: &TriMeshData,
+        antagonist: &TriMeshData,
+        insertion_axis: Vec3,
+    ) -> Vec<f32> {
+        let n = crown.positions.len();
+        if n == 0 || antagonist.is_empty() {
+            return vec![3.0_f32; n];
+        }
+        let Some(ant_col) = MeshCollider::from_mesh(antagonist) else {
+            return vec![3.0_f32; n];
+        };
+        Self::compute_occlusal_clearances_with_ant_collider(crown, &ant_col, insertion_axis)
+    }
+
+    /// Populates `mesh.thickness_mm` when missing (e.g. newly fused bridges or disk-loaded meshes)
+    /// from the distance between external vertices and the protected intaglio surface.
+    /// Returns `true` if `thickness_mm` was recomputed.
+    pub fn ensure_mesh_thickness_scalars(mesh: &mut TriMeshData) -> bool {
+        let n = mesh.positions.len();
+        if n == 0 || mesh.thickness_mm.len() == n {
+            return false;
+        }
+        let intaglio = collect_intaglio_pts(mesh);
+        if intaglio.is_empty() {
+            mesh.thickness_mm = vec![1.8_f32; n];
+            return true;
+        }
+        let ig = PointSpatialGrid::from_points(&intaglio, 0.70);
+        let has_ext = mesh.is_external.len() == n;
+        let mut th = vec![0.60_f32; n];
+        let n_threads = crate::render::gl_renderer::effective_accel_threads();
+        if n_threads > 1 && n >= 1_500 {
+            let chunk_len = n.div_ceil(n_threads).max(1);
+            let pos_ref = &mesh.positions;
+            let ext_ref = &mesh.is_external;
+            let ig_ref = &ig;
+            std::thread::scope(|s| {
+                for (ci, chunk) in th.chunks_mut(chunk_len).enumerate() {
+                    let base = ci * chunk_len;
+                    s.spawn(move || {
+                        for (k, slot) in chunk.iter_mut().enumerate() {
+                            let i = base + k;
+                            if !has_ext || ext_ref[i] {
+                                *slot = ig_ref.nearest(pos_ref[i]).0;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for i in 0..n {
+                if !has_ext || mesh.is_external[i] {
+                    th[i] = ig.nearest(mesh.positions[i]).0;
+                }
+            }
+        }
+        mesh.thickness_mm = th;
+        true
+    }
+
     /// Detecta dientes vecinos Mesial/Distal sobre `prep_mesh` y ajusta el área de contacto proximal.
     pub fn smart_proximal_contacts(
         crown: &TriMeshData,
@@ -145,7 +280,10 @@ impl SmartToolsEngine {
         target_clearance_mm: f32,
         min_thickness_mm: f32,
     ) -> TriMeshData {
-        if crown.is_empty() || margin_curve.len() < 4 {
+        if crown.is_empty() {
+            return crown.clone();
+        }
+        if margin_curve.len() < 4 && other_restorations.is_empty() && prep_mesh.is_none() {
             return crown.clone();
         }
         let mut out = crown.clone();
@@ -155,16 +293,29 @@ impl SmartToolsEngine {
         let int_grid = (!intaglio.is_empty()).then(|| PointSpatialGrid::from_points(&intaglio, 0.65));
 
         let (u, v, a) = build_orthonormal_basis(insertion_axis);
-        let origin = margin_curve.iter().copied().sum::<Vec3>() / margin_curve.len() as f32;
+        let origin = if margin_curve.len() >= 4 {
+            margin_curve.iter().copied().sum::<Vec3>() / margin_curve.len() as f32
+        } else {
+            out.center()
+        };
 
         let mut m_rad_u = 2.5_f32;
         let mut m_rad_v = 2.5_f32;
         let mut m_z_min = f32::INFINITY;
-        for &mp in margin_curve {
-            let r = mp - origin;
-            m_rad_u = m_rad_u.max(r.dot(u).abs());
-            m_rad_v = m_rad_v.max(r.dot(v).abs());
-            m_z_min = m_z_min.min(r.dot(a));
+        if margin_curve.len() >= 4 {
+            for &mp in margin_curve {
+                let r = mp - origin;
+                m_rad_u = m_rad_u.max(r.dot(u).abs());
+                m_rad_v = m_rad_v.max(r.dot(v).abs());
+                m_z_min = m_z_min.min(r.dot(a));
+            }
+        } else {
+            for &cp in &out.positions {
+                let r = cp - origin;
+                m_rad_u = m_rad_u.max(r.dot(u).abs() * 0.88);
+                m_rad_v = m_rad_v.max(r.dot(v).abs() * 0.88);
+                m_z_min = m_z_min.min(r.dot(a));
+            }
         }
 
         let mut neigh_pts: Vec<Vec3> = Vec::new();
@@ -212,6 +363,23 @@ impl SmartToolsEngine {
         }
         let z_span = (z_max - z_min).max(2.0);
 
+        // Bloqueo 3D exacto de la curva de margen (esencial en dientes anteriores festoneados como #12,
+        // donde la papila interproximal tiene zn ~0.35 pero sigue perteneciendo al margen cervical).
+        let margin_dist: Vec<f32> = if margin_curve.len() >= 4 {
+            out.positions
+                .iter()
+                .map(|&wp| {
+                    margin_curve
+                        .iter()
+                        .map(|&mp| wp.distance_squared(mp))
+                        .fold(f32::INFINITY, f32::min)
+                        .sqrt()
+                })
+                .collect()
+        } else {
+            vec![f32::INFINITY; n]
+        };
+
         for sign_u in [1.0_f32, -1.0_f32] {
             let mut side_n_u: Vec<f32> = neigh_pts
                 .iter()
@@ -231,6 +399,9 @@ impl SmartToolsEngine {
             let mut side_c_u: Vec<f32> = Vec::new();
             for i in 0..n {
                 if has_ext && !out.is_external[i] {
+                    continue;
+                }
+                if margin_dist[i] < 0.25 {
                     continue;
                 }
                 let p = local[i];
@@ -254,9 +425,12 @@ impl SmartToolsEngine {
                 if has_ext && !out.is_external[i] {
                     continue;
                 }
+                if margin_dist[i] < 0.18 {
+                    continue;
+                }
                 let p = local[i];
                 let zn = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
-                let m_lock = smoothstep(0.08, 0.35, zn);
+                let m_lock = smoothstep(0.08, 0.35, zn) * smoothstep(0.18, 0.90, margin_dist[i]);
                 let u_w = smoothstep(m_rad_u * 0.35, m_rad_u * 0.95, p.x * sign_u);
                 let z_w = (-9.0 * (zn - 0.62).powi(2)).exp();
                 let v_w = (-3.5 * (p.y / (m_rad_v * 0.72).max(1.0)).powi(2)).exp();
@@ -266,11 +440,14 @@ impl SmartToolsEngine {
 
         let has_th = out.thickness_mm.len() == n;
         for i in 0..n {
+            if margin_dist[i] < 0.18 {
+                continue;
+            }
             let mut wp = origin + u * local[i].x + v * local[i].y + a * local[i].z;
             if let Some(ig) = &int_grid {
                 if !has_ext || out.is_external[i] {
                     let zn = ((local[i].z - z_min) / z_span).clamp(0.0, 1.0);
-                    let m_lock = smoothstep(0.08, 0.35, zn);
+                    let m_lock = smoothstep(0.08, 0.35, zn) * smoothstep(0.18, 0.90, margin_dist[i]);
                     let req = min_thickness_mm * m_lock * 0.92;
                     let probe = (req + 0.05).max(0.10);
                     if let Some((di, q_in)) = ig.nearest_within(wp, probe) {
@@ -407,7 +584,9 @@ impl SmartToolsEngine {
                 if !has_ext || out.is_external[i] {
                     let di = ig.nearest_within(out.positions[i], 1.45).map(|x| x.0).unwrap_or(1.45);
                     base_d[i] = di;
-                    guard[i] = smoothstep(0.15, 0.55, di);
+                    // Allow convex smoothing right up to external vertices adjacent to the locked margin
+                    // so gingival connector/margin creases relax cleanly while `!is_external` stays frozen.
+                    guard[i] = 0.62 + 0.38 * smoothstep(0.04, 0.45, di);
                 } else {
                     guard[i] = 0.0;
                 }

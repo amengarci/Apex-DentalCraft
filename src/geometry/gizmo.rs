@@ -21,12 +21,17 @@ use std::f32::consts::PI;
 pub enum TransformSubmode {
     All,
     MoveRotate,
+    ArchMoveRotate,
     Scale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrowKind {
     MoveCenter,
+    MoveRight,
+    MoveLeft,
+    MoveUp,
+    MoveDown,
     ScaleUniformCenter,
     ScaleRight,
     ScaleLeft,
@@ -97,6 +102,21 @@ impl PlacementOverlay {
         Some(rect)
     }
 
+    /// Anchors the fixed view-plane directional arrows directly around a 3D world centroid
+    /// (used for movable full-arch occlusion alignment as well as single-unit placement).
+    pub fn from_anchor_3d(
+        anchor_world: glam::Vec3,
+        half_size_px: f32,
+        camera: &OrbitCamera,
+        viewport_rect: Rect,
+        submode: TransformSubmode,
+    ) -> Option<Self> {
+        let c_screen = camera.world_to_screen(anchor_world, viewport_rect)?;
+        let hs = half_size_px.clamp(34.0, 96.0);
+        let rect = Rect::from_center_size(c_screen, EguiVec2::new(hs * 2.0, hs * 2.0));
+        Some(Self::build(rect, viewport_rect, submode))
+    }
+
     /// Construye el juego de flechas direccionales fijas alrededor de `tooth_rect`.
     pub fn build(tooth_rect: Rect, viewport_rect: Rect, submode: TransformSubmode) -> Self {
         let c = tooth_rect.center();
@@ -110,8 +130,12 @@ impl PlacementOverlay {
         };
 
         let mut controls = Vec::new();
-        let show_rot = matches!(submode, TransformSubmode::All | TransformSubmode::MoveRotate);
+        let show_rot = matches!(
+            submode,
+            TransformSubmode::All | TransformSubmode::MoveRotate | TransformSubmode::ArchMoveRotate
+        );
         let show_scale = matches!(submode, TransformSubmode::All | TransformSubmode::Scale);
+        let show_move_dirs = submode == TransformSubmode::ArchMoveRotate;
 
         // 1. Control Central (4 Flechas Cruzadas Mover / o Escala Uniforme en submodo Escalar)
         if submode == TransformSubmode::Scale {
@@ -133,6 +157,46 @@ impl PlacementOverlay {
                 dir_2d: EguiVec2::new(1.0, 0.0),
                 corner_angle: 0.0,
                 hit_radius: 19.0,
+            });
+        }
+
+        // 2a. Cuatro Flechas Verdes de Traslación Direccional 1D (Arriba / Abajo / Izquierda / Derecha)
+        if show_move_dirs {
+            controls.push(ArrowControl {
+                id: "move_right",
+                label: "▶ Mover a la Derecha en Plano Actual",
+                kind: ArrowKind::MoveRight,
+                pos: clamp_pt(Pos2::new(tooth_rect.right() + pad_edge, c.y)),
+                dir_2d: EguiVec2::new(1.0, 0.0),
+                corner_angle: 0.0,
+                hit_radius: 22.0,
+            });
+            controls.push(ArrowControl {
+                id: "move_left",
+                label: "◀ Mover a la Izquierda en Plano Actual",
+                kind: ArrowKind::MoveLeft,
+                pos: clamp_pt(Pos2::new(tooth_rect.left() - pad_edge, c.y)),
+                dir_2d: EguiVec2::new(-1.0, 0.0),
+                corner_angle: 0.0,
+                hit_radius: 22.0,
+            });
+            controls.push(ArrowControl {
+                id: "move_up",
+                label: "▲ Mover hacia Arriba en Plano Actual",
+                kind: ArrowKind::MoveUp,
+                pos: clamp_pt(Pos2::new(c.x, tooth_rect.top() - pad_edge)),
+                dir_2d: EguiVec2::new(0.0, -1.0),
+                corner_angle: 0.0,
+                hit_radius: 22.0,
+            });
+            controls.push(ArrowControl {
+                id: "move_down",
+                label: "▼ Mover hacia Abajo en Plano Actual",
+                kind: ArrowKind::MoveDown,
+                pos: clamp_pt(Pos2::new(c.x, tooth_rect.bottom() + pad_edge)),
+                dir_2d: EguiVec2::new(0.0, 1.0),
+                corner_angle: 0.0,
+                hit_radius: 22.0,
             });
         }
 
@@ -233,13 +297,25 @@ impl PlacementOverlay {
         best
     }
 
-    /// Dibuja las flechas vectoriales nítidas estilo 3Shape directamente sobre el visor 3D.
+    /// Dibuja las flechas vectoriales nítidas directamente sobre el visor 3D.
     pub fn paint(
         &self,
         painter: &Painter,
         hovered_id: Option<&str>,
         active_id: Option<&str>,
         active_angle_deg: Option<f32>,
+    ) {
+        self.paint_with_readouts(painter, hovered_id, active_id, active_angle_deg, None);
+    }
+
+    /// Dibuja las flechas vectoriales con medidor en vivo de ángulo (`°`) o desplazamiento (`mm`).
+    pub fn paint_with_readouts(
+        &self,
+        painter: &Painter,
+        hovered_id: Option<&str>,
+        active_id: Option<&str>,
+        active_angle_deg: Option<f32>,
+        active_move_label: Option<&str>,
     ) {
         let dark_halo = Color32::from_rgba_unmultiplied(0x14, 0x02, 0x1D, 225);
         let gold_hi = Color32::from_rgb(0xFA, 0xCC, 0x15);
@@ -248,7 +324,7 @@ impl PlacementOverlay {
         let amethyst = Color32::from_rgb(0xC0, 0x84, 0xFC);
         let cream = Color32::from_rgb(0xF2, 0xEA, 0xD3);
 
-        // Marco guía ultra sutil alrededor de la silueta del diente
+        // Marco guía ultra sutil alrededor de la silueta del diente / pivote
         painter.rect_stroke(
             self.tooth_rect.expand(4.0),
             6.0,
@@ -262,7 +338,11 @@ impl PlacementOverlay {
             let scale_vis = if is_hov { 1.18 } else { 1.0 };
 
             match ctrl.kind {
-                ArrowKind::ScaleRight
+                ArrowKind::MoveRight
+                | ArrowKind::MoveLeft
+                | ArrowKind::MoveUp
+                | ArrowKind::MoveDown
+                | ArrowKind::ScaleRight
                 | ArrowKind::ScaleLeft
                 | ArrowKind::ScaleUp
                 | ArrowKind::ScaleDown => {
@@ -284,7 +364,7 @@ impl PlacementOverlay {
             }
         }
 
-        // Indicador en vivo de ángulo al rotar con una flecha curva azul
+        // Indicador en vivo de ángulo al rotar o medida en milímetros al trasladar
         if let Some(deg) = active_angle_deg {
             let badge_pos = Pos2::new(self.center.x, self.tooth_rect.top() - 48.0);
             let rect = Rect::from_center_size(badge_pos, EguiVec2::new(72.0, 22.0));
@@ -294,6 +374,18 @@ impl PlacementOverlay {
                 badge_pos,
                 Align2::CENTER_CENTER,
                 format!("{:+.1}°", deg),
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+        } else if let Some(move_txt) = active_move_label {
+            let badge_pos = Pos2::new(self.center.x, self.tooth_rect.top() - 48.0);
+            let rect = Rect::from_center_size(badge_pos, EguiVec2::new(98.0, 22.0));
+            painter.rect_filled(rect, 5.0, dark_halo);
+            painter.rect_stroke(rect, 5.0, Stroke::new(1.2_f32, green), egui::StrokeKind::Outside);
+            painter.text(
+                badge_pos,
+                Align2::CENTER_CENTER,
+                move_txt,
                 FontId::proportional(11.5),
                 Color32::WHITE,
             );
