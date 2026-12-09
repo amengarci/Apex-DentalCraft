@@ -1,1 +1,0 @@
-D:\Open\ Dental\ 3d\apex-dentalcraft-rs\thumb-shell-ext\target\release\apex_3d_thumb.dll: D:\Open\ Dental\ 3d\apex-dentalcraft-rs\thumb-shell-ext\src\lib.rs D:\Open\ Dental\ 3d\apex-dentalcraft-rs\thumb-shell-ext\src\mesh_loader.rs D:\Open\ Dental\ 3d\apex-dentalcraft-rs\thumb-shell-ext\src\raster.rs
