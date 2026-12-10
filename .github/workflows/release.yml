@@ -142,6 +142,8 @@ jobs:
         env:
           APEX_VERSION: ${{ needs.version.outputs.version }}
         run: |
+          # build_appimage.sh busca libraries/ en la carpeta padre del proyecto
+          if [ -d libraries ]; then cp -r libraries ../libraries; fi
           bash scripts/build_appimage.sh
           mkdir -p dist
           mv "../ApexDentalCraft-${VERSION}-x86_64.AppImage" dist/
@@ -159,6 +161,8 @@ jobs:
     name: macOS arm64 (Apple Silicon)
     needs: version
     runs-on: macos-latest
+    # Si GitHub no asigna una Mac o la compilación se cuelga, no bloquea la Release.
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -179,6 +183,7 @@ jobs:
           APP="dist/ApexDentalCraft.app"
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
           cp target/release/apex-dentalcraft target/release/apex-3d-viewer "${APP}/Contents/MacOS/"
+          if [ -d libraries ]; then cp -r libraries "${APP}/Contents/Resources/libraries"; fi
 
           # Icono .icns a partir del PNG del proyecto
           ICONSET="$(mktemp -d)/AppIcon.iconset"
@@ -227,7 +232,11 @@ jobs:
 
   release:
     name: Subir a Releases
-    if: github.ref_type == 'tag'
+    if: >-
+      always() && github.ref_type == 'tag' &&
+      needs.version.result == 'success' &&
+      needs.windows.result == 'success' &&
+      needs.linux.result == 'success'
     needs: [version, windows, linux, macos]
     runs-on: ubuntu-22.04
     permissions:
@@ -236,6 +245,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.version.outputs.version }}
+      MACOS_RESULT: ${{ needs.macos.result }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -251,3 +261,6 @@ jobs:
               --notes "Compilada automáticamente desde el commit ${GITHUB_SHA}. Revisa las notas y publica la Release cuando esté lista."
           fi
           gh release upload "${TAG}" dist/* -R "${GITHUB_REPOSITORY}" --clobber
+          if [ "${MACOS_RESULT}" != "success" ]; then
+            echo "::warning::macOS no se compiló (${MACOS_RESULT}); la Release tiene solo Windows y Linux. Vuelve a ejecutar el job de macOS desde Actions para añadirlo."
+          fi
