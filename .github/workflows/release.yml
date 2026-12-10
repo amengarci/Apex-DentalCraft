@@ -1,0 +1,266 @@
+# Compila Apex DentalCraft para Windows, Linux y macOS desde el código del repositorio.
+#
+# - Al subir un tag de versión (por ejemplo 0.6.7 o v0.6.7): compila los tres sistemas,
+#   genera un archivo .sha256 por paquete y los sube a la Release de ese tag. Si la Release
+#   no existe, la crea como borrador para revisarla antes de publicarla.
+# - Manualmente (pestaña Actions → "Compilar versiones" → Run workflow): compila los tres
+#   sistemas y deja los paquetes como artefactos descargables, sin tocar Releases.
+#
+# El tag tiene que coincidir con la versión de Cargo.toml; si no coincide, no se compila nada.
+# Así cada ejecutable publicado sale exactamente del código que está en GitHub.
+
+name: Compilar versiones
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Comprobar versión
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: Leer versión de Cargo.toml
+        run: |
+          CARGO_VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION}" != "${CARGO_VERSION}" ]; then
+              echo "::error::El tag ${GITHUB_REF_NAME} no coincide con la versión de Cargo.toml (${CARGO_VERSION})."
+              exit 1
+            fi
+          fi
+          echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Versión: ${CARGO_VERSION}"
+
+  windows:
+    name: Windows x86_64 (portable)
+    needs: version
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Instalar Rust y el target de Windows
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add "${TARGET}"
+
+      # Mismo toolchain que el desarrollo local (.cargo/config.toml): LLVM-MinGW UCRT.
+      # Incluye x86_64-w64-mingw32-clang (enlazador) y x86_64-w64-mingw32-windres (icono del .exe).
+      - name: Instalar LLVM-MinGW
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLVM_MINGW_TAG: "20261202"
+        run: |
+          gh release download "${LLVM_MINGW_TAG}" -R mstorsjo/llvm-mingw \
+            -p "llvm-mingw-*-ucrt-ubuntu-*-x86_64.tar.xz" -D /tmp/llvm-mingw
+          mkdir -p "$HOME/llvm-mingw"
+          tar -xf /tmp/llvm-mingw/*.tar.xz -C "$HOME/llvm-mingw" --strip-components=1
+          echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          workspaces: |
+            . -> target
+            thumb-shell-ext -> target
+
+      - name: Compilar suite CAD, visor 3D y miniaturas
+        run: |
+          cargo build --release --locked --target "${TARGET}" --bins
+          # Desde su carpeta, para que también aplique thumb-shell-ext/.cargo/config.toml
+          (cd thumb-shell-ext && cargo build --release --locked --target "${TARGET}" --lib)
+
+      - name: Empaquetar
+        run: |
+          PKG="ApexDentalCraft_Portable_USB"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/apex-dentalcraft.exe" "dist/${PKG}/ApexDentalCraft.exe"
+          cp "target/${TARGET}/release/apex-3d-viewer.exe" "dist/${PKG}/Apex3DViewer.exe"
+          cp "thumb-shell-ext/target/${TARGET}/release/apex_3d_thumb.dll" "dist/${PKG}/Apex3DThumb.dll"
+          touch "dist/${PKG}/portable.flag"
+          cp LICENSE README.md "dist/${PKG}/"
+          if [ -d libraries ]; then cp -r libraries "dist/${PKG}/libraries"; fi
+          cd dist
+          ZIP="${VERSION}_ApexDentalCraft_Portable_USB.zip"
+          zip -r -9 "${ZIP}" "${PKG}"
+          sha256sum "${ZIP}" > "${ZIP}.sha256"
+          rm -rf "${PKG}"
+          ls -la
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 (AppImage)
+    needs: version
+    # Ubuntu 22.04 para que el AppImage funcione también en distribuciones algo más antiguas.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Instalar dependencias del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev file
+
+      - name: Instalar Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
+          workspaces: |
+            . -> target
+            thumb-shell-ext -> target
+
+      # Usa el mismo script que el desarrollo local; deja el AppImage en la carpeta padre.
+      - name: Compilar y generar AppImage
+        env:
+          APEX_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # build_appimage.sh busca libraries/ en la carpeta padre del proyecto
+          if [ -d libraries ]; then cp -r libraries ../libraries; fi
+          bash scripts/build_appimage.sh
+          mkdir -p dist
+          mv "../ApexDentalCraft-${VERSION}-x86_64.AppImage" dist/
+          cd dist
+          sha256sum "ApexDentalCraft-${VERSION}-x86_64.AppImage" > "ApexDentalCraft-${VERSION}-x86_64.AppImage.sha256"
+          ls -la
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64 (Apple Silicon)
+    needs: version
+    runs-on: macos-latest
+    # Si GitHub no asigna una Mac o la compilación se cuelga, no bloquea la Release.
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Instalar Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+
+      - name: Compilar suite CAD y visor 3D
+        run: cargo build --release --locked --bins
+
+      - name: Crear ApexDentalCraft.app
+        run: |
+          APP="dist/ApexDentalCraft.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/release/apex-dentalcraft target/release/apex-3d-viewer "${APP}/Contents/MacOS/"
+          if [ -d libraries ]; then cp -r libraries "${APP}/Contents/Resources/libraries"; fi
+
+          # Icono .icns a partir del PNG del proyecto
+          ICONSET="$(mktemp -d)/AppIcon.iconset"
+          mkdir -p "${ICONSET}"
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/apex_dentalcraft.png --out "${ICONSET}/icon_${s}x${s}.png" >/dev/null
+            sips -z $((s*2)) $((s*2)) assets/apex_dentalcraft.png --out "${ICONSET}/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Apex DentalCraft</string>
+            <key>CFBundleDisplayName</key><string>Apex DentalCraft</string>
+            <key>CFBundleIdentifier</key><string>tech.apexcraft.dentalcraft</string>
+            <key>CFBundleExecutable</key><string>apex-dentalcraft</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "${APP}/Contents/Info.plist"
+
+          # Firma ad-hoc (sin certificado de Apple): macOS pedirá confirmar al abrirla la primera vez.
+          codesign --force --deep --sign - "${APP}"
+
+          cd dist
+          ZIP="ApexDentalCraft-${VERSION}-macOS-arm64.zip"
+          ditto -c -k --keepParent ApexDentalCraft.app "${ZIP}"
+          shasum -a 256 "${ZIP}" > "${ZIP}.sha256"
+          rm -rf ApexDentalCraft.app
+          ls -la
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Subir a Releases
+    if: >-
+      always() && github.ref_type == 'tag' &&
+      needs.version.result == 'success' &&
+      needs.windows.result == 'success' &&
+      needs.linux.result == 'success'
+    needs: [version, windows, linux, macos]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOS_RESULT: ${{ needs.macos.result }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Crear la Release si no existe y subir los paquetes
+        run: |
+          ls -la dist
+          if ! gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" -R "${GITHUB_REPOSITORY}" --draft \
+              --title "Apex DentalCraft ${VERSION}" \
+              --notes "Compilada automáticamente desde el commit ${GITHUB_SHA}. Revisa las notas y publica la Release cuando esté lista."
+          fi
+          gh release upload "${TAG}" dist/* -R "${GITHUB_REPOSITORY}" --clobber
+          if [ "${MACOS_RESULT}" != "success" ]; then
+            echo "::warning::macOS no se compiló (${MACOS_RESULT}); la Release tiene solo Windows y Linux. Vuelve a ejecutar el job de macOS desde Actions para añadirlo."
+          fi
