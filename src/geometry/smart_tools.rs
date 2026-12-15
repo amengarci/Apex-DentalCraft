@@ -10,7 +10,7 @@
 use crate::geometry::mesh::{build_orthonormal_basis, smoothstep, MeshCollider, TriMeshData};
 use crate::geometry::sculpt::{collect_intaglio_pts, PointSpatialGrid};
 use glam::{Vec2, Vec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub struct SmartToolsEngine;
 
@@ -334,6 +334,9 @@ impl SmartToolsEngine {
                 }
             }
         }
+        // Los puntos del escaneo (prep) incluyen el propio pilar, por eso se filtran por fuera del
+        // radio del margen. Las otras restauraciones son siempre vecinas: no necesitan ese filtro.
+        let n_prep_pts = neigh_pts.len();
         for other in other_restorations.values() {
             for &p in &other.positions {
                 let r = p - origin;
@@ -380,61 +383,120 @@ impl SmartToolsEngine {
             vec![f32::INFINITY; n]
         };
 
+        // Ajuste proximal por lado (mesial / distal) con medición real del contacto:
+        // 1) Para cada vértice externo de la zona proximal se mide la distancia al vecino en la
+        //    misma posición (y, z), usando el frente del vecino más cercano en X.
+        // 2) Se toma el punto de contacto real (mínima distancia) y se desplaza exactamente
+        //    `distancia - objetivo`, con una falloff suave centrada en ese punto.
+        // 3) Se repite hasta cumplir el objetivo (±0.004 mm) o agotar las iteraciones.
+        const CELL: f32 = 0.40;
+        const SEARCH_R: f32 = 0.45;
+        const MAX_ITERS: usize = 10;
         for sign_u in [1.0_f32, -1.0_f32] {
-            let mut side_n_u: Vec<f32> = neigh_pts
+            let side_pts: Vec<Vec3> = neigh_pts
                 .iter()
-                .filter(|p| {
-                    p.x * sign_u > m_rad_u * 1.08
-                        && p.x * sign_u < m_rad_u * 2.85
-                        && p.y.abs() < m_rad_v * 1.05
+                .enumerate()
+                .filter(|(k, p)| {
+                    let min_x = if *k < n_prep_pts { m_rad_u * 1.08 } else { m_rad_u * 0.30 };
+                    p.x * sign_u > min_x && p.x * sign_u < m_rad_u * 2.85 && p.y.abs() < m_rad_v * 1.05
                 })
-                .map(|p| p.x * sign_u)
+                .map(|(_, p)| *p)
                 .collect();
-            if side_n_u.len() < 12 {
+            if side_pts.len() < 12 {
                 continue;
             }
-            side_n_u.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            let min_n_u = side_n_u[((side_n_u.len() as f32 * 0.04) as usize).min(side_n_u.len() - 1)];
+            // Rejilla 2D (y, z) con la posición X (con signo) de cada punto del vecino.
+            let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
+            for p in &side_pts {
+                let key = ((p.y / CELL).floor() as i32, (p.z / CELL).floor() as i32);
+                grid.entry(key).or_default().push((p.y, p.z, p.x * sign_u));
+            }
+            let neighbor_front = |y: f32, z: f32| -> Option<f32> {
+                let (cy, cz) = ((y / CELL).floor() as i32, (z / CELL).floor() as i32);
+                // Interpolación por distancia inversa de los 4 puntos del vecino más cercanos en (y, z):
+                // estima la superficie del vecino justo enfrente del vértice (no el punto más saliente).
+                let mut near: [(f32, f32); 4] = [(f32::INFINITY, 0.0); 4];
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(cell) = grid.get(&(cy + dy, cz + dz)) {
+                            for &(py, pz, px) in cell {
+                                let d2 = (py - y).powi(2) + (pz - z).powi(2);
+                                if d2 <= SEARCH_R * SEARCH_R && d2 < near[3].0 {
+                                    near[3] = (d2, px);
+                                    near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                }
+                            }
+                        }
+                    }
+                }
+                let (mut ws, mut acc) = (0.0_f32, 0.0_f32);
+                for &(d2, px) in near.iter().filter(|e| e.0.is_finite()) {
+                    let w = 1.0 / (d2 + 1e-4);
+                    ws += w;
+                    acc += w * px;
+                }
+                (ws > 0.0).then(|| acc / ws)
+            };
 
-            let mut side_c_u: Vec<f32> = Vec::new();
-            for i in 0..n {
-                if has_ext && !out.is_external[i] {
-                    continue;
+            for _iter in 0..MAX_ITERS {
+                // Punto de contacto real: vértice con menor distancia (o mayor penetración) al vecino.
+                let mut contact: Option<(usize, f32)> = None;
+                for i in 0..n {
+                    if has_ext && !out.is_external[i] {
+                        continue;
+                    }
+                    if margin_dist[i] < 0.25 {
+                        continue;
+                    }
+                    let p = local[i];
+                    let zn = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
+                    if p.x * sign_u <= m_rad_u * 0.40 || !(0.30..=0.95).contains(&zn) || p.y.abs() > m_rad_v * 0.85 {
+                        continue;
+                    }
+                    if let Some(front) = neighbor_front(p.y, p.z) {
+                        let gap = front - p.x * sign_u;
+                        if contact.map_or(true, |(_, g)| gap < g) {
+                            contact = Some((i, gap));
+                        }
+                    }
                 }
-                if margin_dist[i] < 0.25 {
-                    continue;
+                let Some((ci, gap)) = contact else {
+                    break;
+                };
+                let shift = (gap - target_clearance_mm).clamp(-0.65, 0.85);
+                if shift.abs() < 0.004 {
+                    break;
                 }
-                let p = local[i];
-                let zn = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
-                if p.x * sign_u > m_rad_u * 0.55 && (0.35..=0.86).contains(&zn) && p.y.abs() <= m_rad_v * 0.65 {
-                    side_c_u.push(p.x * sign_u);
-                }
-            }
-            if side_c_u.is_empty() {
-                continue;
-            }
-            side_c_u.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            let max_c_u = side_c_u[((side_c_u.len() as f32 * 0.96) as usize).min(side_c_u.len() - 1)];
-            let signed_gap = min_n_u - max_c_u;
-            let shift = (signed_gap - target_clearance_mm).clamp(-0.65, 0.85);
-            if shift.abs() < 0.005 {
-                continue;
-            }
 
-            for i in 0..n {
-                if has_ext && !out.is_external[i] {
-                    continue;
+                let pc = local[ci];
+                let zn_c = ((pc.z - z_min) / z_span).clamp(0.0, 1.0);
+                let weight = |i: usize| -> f32 {
+                    let p = local[i];
+                    let zn = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
+                    let m_lock = smoothstep(0.08, 0.35, zn) * smoothstep(0.18, 0.90, margin_dist[i]);
+                    let u_w = smoothstep(m_rad_u * 0.35, m_rad_u * 0.95, p.x * sign_u);
+                    let z_w = (-9.0 * (zn - zn_c).powi(2)).exp();
+                    let v_w = (-3.5 * ((p.y - pc.y) / (m_rad_v * 0.72).max(1.0)).powi(2)).exp();
+                    u_w * z_w * v_w * m_lock
+                };
+                let ws: Vec<f32> = (0..n).map(weight).collect();
+                let w_c = ws[ci];
+                if w_c < 0.05 {
+                    // El contacto está dentro de la zona protegida del margen: no se deforma.
+                    break;
                 }
-                if margin_dist[i] < 0.18 {
-                    continue;
+                for i in 0..n {
+                    if has_ext && !out.is_external[i] {
+                        continue;
+                    }
+                    if margin_dist[i] < 0.18 {
+                        continue;
+                    }
+                    let w = (ws[i] / w_c).min(1.0);
+                    if w > 1e-4 {
+                        local[i].x += sign_u * shift * w;
+                    }
                 }
-                let p = local[i];
-                let zn = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
-                let m_lock = smoothstep(0.08, 0.35, zn) * smoothstep(0.18, 0.90, margin_dist[i]);
-                let u_w = smoothstep(m_rad_u * 0.35, m_rad_u * 0.95, p.x * sign_u);
-                let z_w = (-9.0 * (zn - 0.62).powi(2)).exp();
-                let v_w = (-3.5 * (p.y / (m_rad_v * 0.72).max(1.0)).powi(2)).exp();
-                local[i].x += sign_u * shift * (u_w * z_w * v_w * m_lock);
             }
         }
 
