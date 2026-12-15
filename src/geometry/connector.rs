@@ -2423,40 +2423,45 @@ fn repair_folds_and_razor_seams(assembled: &mut TriMeshData, allow_locked_flip: 
                 continue;
             }
             let mid_uv = 0.5 * (pu + pv);
+            let el = pu.distance(pv).clamp(0.012, 0.16);
+            let sep_thresh = (0.28 * el).clamp(0.005, 0.025);
+            let sep_target = (0.42 * el).clamp(0.008, 0.038);
+            let max_step = (0.55 * el).clamp(0.012, 0.12);
+            let uv_step = (0.22 * el).clamp(0.004, 0.022);
             let pc = assembled.positions[c as usize];
             let pd = assembled.positions[d as usize];
             let sc = (pc - mid_uv).dot(perp_c);
             let sd = (pd - mid_uv).dot(perp_c);
-            // Valid unfolded state requires `sc > +0.02` (`c` on +perp_c) and `sd < -0.02` (`d` on -perp_c)
+            // Valid unfolded state requires `sc > +sep_thresh` (`c` on +perp_c) and `sd < -sep_thresh` (`d` on -perp_c)
             let c_ext = !has_e || assembled.is_external[c as usize];
             let d_ext = !has_e || assembled.is_external[d as usize];
             let u_ext = !has_e || assembled.is_external[u0 as usize];
             let v_ext = !has_e || assembled.is_external[v0 as usize];
-            if sc <= 0.025 {
+            if sc <= sep_thresh {
                 if c_ext {
-                    shifts[c as usize] += perp_c * (0.038 - sc).clamp(0.025, 0.14);
+                    shifts[c as usize] += perp_c * (sep_target - sc).clamp(sep_thresh, max_step);
                     any_dart = true;
                 }
                 if u_ext {
-                    shifts[u0 as usize] -= perp_c * 0.022;
+                    shifts[u0 as usize] -= perp_c * uv_step;
                     any_dart = true;
                 }
                 if v_ext {
-                    shifts[v0 as usize] -= perp_c * 0.022;
+                    shifts[v0 as usize] -= perp_c * uv_step;
                     any_dart = true;
                 }
             }
-            if sd >= -0.025 {
+            if sd >= -sep_thresh {
                 if d_ext {
-                    shifts[d as usize] -= perp_c * (sd + 0.038).clamp(0.025, 0.14);
+                    shifts[d as usize] -= perp_c * (sd + sep_target).clamp(sep_thresh, max_step);
                     any_dart = true;
                 }
                 if u_ext {
-                    shifts[u0 as usize] += perp_c * 0.022;
+                    shifts[u0 as usize] += perp_c * uv_step;
                     any_dart = true;
                 }
                 if v_ext {
-                    shifts[v0 as usize] += perp_c * 0.022;
+                    shifts[v0 as usize] += perp_c * uv_step;
                     any_dart = true;
                 }
             }
@@ -2466,7 +2471,7 @@ fn repair_folds_and_razor_seams(assembled: &mut TriMeshData, allow_locked_flip: 
         }
         for i in 0..nv_d {
             if (!has_e || assembled.is_external[i]) && shifts[i].length_squared() > 1e-10 {
-                assembled.positions[i] += shifts[i].clamp_length_max(0.14);
+                assembled.positions[i] += shifts[i].clamp_length_max(0.12);
             }
         }
         // Smoothly blend dart-uncrossed vertices into their external 1-ring so zero bumps remain
@@ -2482,6 +2487,190 @@ fn repair_folds_and_razor_seams(assembled: &mut TriMeshData, allow_locked_flip: 
                 let cand = prev_d[i].lerp(avg, 0.35);
                 assembled.positions[i] = cand;
             }
+        }
+    }
+
+    // Final strictly-monotone local minimax dihedral optimizer for any residual micro-fold (`dot < -0.955`)
+    // on fine HD triangle junctions: never worsens any incident dihedral and converges to Folds == 0 cleanly.
+    for _opt_round in 0..24 {
+        let nv_o = assembled.positions.len();
+        let nf_o = assembled.indices.len();
+        let has_e = assembled.is_external.len() == nv_o;
+        let mut f_nrms = vec![Vec3::ZERO; nf_o];
+        let mut e2f_o: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf_o * 2);
+        let mut v2f: Vec<Vec<usize>> = vec![Vec::new(); nv_o];
+        for (fi, &[a, b, c]) in assembled.indices.iter().enumerate() {
+            f_nrms[fi] = (assembled.positions[b as usize] - assembled.positions[a as usize])
+                .cross(assembled.positions[c as usize] - assembled.positions[a as usize])
+                .normalize_or_zero();
+            v2f[a as usize].push(fi);
+            v2f[b as usize].push(fi);
+            v2f[c as usize].push(fi);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let k = if u < v { (u, v) } else { (v, u) };
+                e2f_o.entry(k).or_default().push(fi);
+            }
+        }
+
+        let mut cand_verts: Vec<usize> = Vec::new();
+        let mut in_cand = vec![false; nv_o];
+        let mut fold_count = 0usize;
+        for (&(eu, ev), flist) in &e2f_o {
+            if flist.len() != 2 {
+                continue;
+            }
+            let (f0, f1) = (flist[0], flist[1]);
+            if f_nrms[f0].length_squared() > 0.5
+                && f_nrms[f1].length_squared() > 0.5
+                && f_nrms[f0].dot(f_nrms[f1]) < -0.955
+            {
+                fold_count += 1;
+                let _ = (eu, ev);
+                for &fi in &[f0, f1] {
+                    for &fv in &assembled.indices[fi] {
+                        let vi = fv as usize;
+                        if (!has_e || assembled.is_external[vi]) && !in_cand[vi] {
+                            in_cand[vi] = true;
+                            cand_verts.push(vi);
+                        }
+                    }
+                }
+            }
+        }
+        if fold_count == 0 || cand_verts.is_empty() {
+            break;
+        }
+        // Include 1-ring external neighbors of folded vertices so tight micro-clusters can relax
+        let base_len = cand_verts.len();
+        for idx in 0..base_len {
+            let vi = cand_verts[idx];
+            for &fi in &v2f[vi] {
+                for &fv in &assembled.indices[fi] {
+                    let nb = fv as usize;
+                    if (!has_e || assembled.is_external[nb]) && !in_cand[nb] {
+                        in_cand[nb] = true;
+                        cand_verts.push(nb);
+                    }
+                }
+            }
+        }
+
+        // Helper: evaluate (folded_edge_cnt, penalty_sum, -min_dot) across all dihedral edges of faces incident to `vi`
+        let eval_star = |mesh: &TriMeshData, vi: usize| -> (usize, f32, f32) {
+            let mut local_faces: Vec<usize> = Vec::new();
+            let mut local_edges: Vec<(usize, usize)> = Vec::new();
+            for &fi in &v2f[vi] {
+                if !local_faces.contains(&fi) {
+                    local_faces.push(fi);
+                }
+                let [a, b, c] = mesh.indices[fi];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let k = if u < v { (u, v) } else { (v, u) };
+                    if let Some(fl) = e2f_o.get(&k) {
+                        if fl.len() == 2 {
+                            let pair = (fl[0].min(fl[1]), fl[0].max(fl[1]));
+                            if !local_edges.contains(&pair) {
+                                local_edges.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+            let face_n = |fi: usize| -> Vec3 {
+                let [a, b, c] = mesh.indices[fi];
+                (mesh.positions[b as usize] - mesh.positions[a as usize])
+                    .cross(mesh.positions[c as usize] - mesh.positions[a as usize])
+                    .normalize_or_zero()
+            };
+            let mut n_fold = 0usize;
+            let mut pen = 0.0_f32;
+            let mut min_d = 1.0_f32;
+            for &(f0, f1) in &local_edges {
+                let n0 = face_n(f0);
+                let n1 = face_n(f1);
+                if n0.length_squared() <= 0.5 || n1.length_squared() <= 0.5 {
+                    n_fold += 1;
+                    pen += 2.0;
+                    min_d = -1.0;
+                } else {
+                    let d = n0.dot(n1);
+                    if d < -0.955 {
+                        n_fold += 1;
+                    }
+                    if d < -0.82 {
+                        pen += -0.82 - d;
+                    }
+                    min_d = min_d.min(d);
+                }
+            }
+            (n_fold, pen, -min_d)
+        };
+
+        let mut any_improved = false;
+        for &vi in &cand_verts {
+            let mut ring_nbs: Vec<usize> = Vec::new();
+            let mut avg_nrm = Vec3::ZERO;
+            for &fi in &v2f[vi] {
+                let [a, b, c] = assembled.indices[fi];
+                let fn_i = (assembled.positions[b as usize] - assembled.positions[a as usize])
+                    .cross(assembled.positions[c as usize] - assembled.positions[a as usize])
+                    .normalize_or_zero();
+                avg_nrm += fn_i;
+                for &fv in &[a, b, c] {
+                    let nb = fv as usize;
+                    if nb != vi && !ring_nbs.contains(&nb) {
+                        ring_nbs.push(nb);
+                    }
+                }
+            }
+            if ring_nbs.is_empty() {
+                continue;
+            }
+            let p0 = assembled.positions[vi];
+            let avg: Vec3 = ring_nbs.iter().map(|&nb| assembled.positions[nb]).sum::<Vec3>()
+                / ring_nbs.len() as f32;
+            let avg_edge = (ring_nbs
+                .iter()
+                .map(|&nb| assembled.positions[nb].distance(avg))
+                .sum::<f32>()
+                / ring_nbs.len() as f32)
+                .clamp(0.015, 0.25);
+            let n_dir = avg_nrm.normalize_or_zero();
+
+            let mut best_pos = p0;
+            let mut best_score = eval_star(assembled, vi);
+            let mut candidates: Vec<Vec3> = vec![
+                p0.lerp(avg, 0.30),
+                p0.lerp(avg, 0.60),
+                p0.lerp(avg, 0.90),
+                avg,
+            ];
+            if n_dir.length_squared() > 0.5 {
+                for &s in &[-0.35_f32, -0.18, -0.08, 0.08, 0.18, 0.35] {
+                    candidates.push(avg + n_dir * (s * avg_edge));
+                    candidates.push(p0 + n_dir * (s * avg_edge));
+                }
+            }
+            for cand in candidates {
+                assembled.positions[vi] = cand;
+                let sc = eval_star(assembled, vi);
+                let strictly_better = sc.0 < best_score.0
+                    || (sc.0 == best_score.0 && sc.1 + 1e-4 < best_score.1)
+                    || (sc.0 == best_score.0
+                        && (sc.1 - best_score.1).abs() <= 1e-4
+                        && sc.2 + 1e-4 < best_score.2);
+                if strictly_better {
+                    best_score = sc;
+                    best_pos = cand;
+                }
+            }
+            assembled.positions[vi] = best_pos;
+            if best_pos.distance_squared(p0) > 1e-10 {
+                any_improved = true;
+            }
+        }
+        if !any_improved {
+            break;
         }
     }
 }

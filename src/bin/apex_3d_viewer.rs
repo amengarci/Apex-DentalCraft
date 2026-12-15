@@ -177,6 +177,30 @@ impl Apex3DViewerApp {
                 ui.separator();
 
                 ui.label(RichText::new(tr("1. Cámara 3D Libre 360°", "1. 360° 3D Camera", "1. Câmera 3D Livre 360°")).strong().color(theme::text_primary()));
+                ui.label(
+                    RichText::new(tr(
+                        "Perfil de navegación de cámara:",
+                        "Camera navigation profile:",
+                        "Perfil de navegação da câmera:",
+                    ))
+                    .size(10.5)
+                    .color(theme::text_muted()),
+                );
+                ui.horizontal(|ui| {
+                    for preset in apex_dentalcraft_lib::render::camera::CameraNavPreset::ALL {
+                        let mut is_sel = self.settings.camera_nav_preset == preset;
+                        if ui.checkbox(&mut is_sel, preset.label()).changed() {
+                            self.settings.camera_nav_preset = preset;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(self.settings.camera_nav_preset.controls_summary())
+                        .size(10.0)
+                        .color(theme::accent_cyan()),
+                );
+                ui.add_space(4.0);
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut self.settings.camera_rotate_sensitivity, 0.40..=2.20)
@@ -191,6 +215,16 @@ impl Apex3DViewerApp {
                     .changed();
                 changed |= ui
                     .checkbox(&mut self.settings.camera_invert_zoom, tr("Invertir rueda de zoom", "Invert scroll zoom", "Inverter roda do zoom"))
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut self.settings.tablet_pen_alt_navigation,
+                        tr(
+                            "Navegación 3D con lápiz de tableta (Alt+Lápiz: Orbitar · Espacio+Lápiz: Paneo)",
+                            "Tablet stylus 3D nav (Alt+Pen: Orbit · Space+Pen: Pan)",
+                            "Navegação 3D com caneta (Alt+Caneta: Orbitar · Espaço+Caneta: Pan)",
+                        ),
+                    )
                     .changed();
 
                 ui.separator();

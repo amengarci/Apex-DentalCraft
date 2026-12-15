@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// Canonical process identifier for Diagnostic Wax-Up (`Encerado de Diagnóstico`).
 pub const DIAGNOSTIC_WAXUP_PROCESS: &str = "Encerado de Diagnóstico (DiagnosticWaxUp)";
 
+/// Canonical process identifier for Anatomical Core (`Núcleo Anatómico`).
+pub const ANATOMICAL_CORE_PROCESS: &str = "Núcleo Anatómico";
+
 /// Tipos de proceso protésico asignables en el Odontograma FDI.
 pub const APEX_PROCESS_TYPES: &[&str] = &[
     "Corona Individual",
@@ -24,8 +27,23 @@ pub const APEX_PROCESS_TYPES: &[&str] = &[
     "Incrustación Inlay",
     "Incrustación Onlay",
     "Cofia / Estructura",
+    ANATOMICAL_CORE_PROCESS,
     DIAGNOSTIC_WAXUP_PROCESS,
 ];
+
+/// Returns `true` if `raw` identifies an Anatomical Core (`Núcleo Anatómico`) process.
+pub fn is_anatomical_core_str(raw: &str) -> bool {
+    let lo = raw.to_lowercase();
+    lo.contains("núcleo anatómico")
+        || lo.contains("nucleo anatomico")
+        || lo.contains("núcleo anatômico")
+        || lo.contains("anatomical core")
+}
+
+/// Returns `true` if `fdi` is an anterior tooth (`#13–#11`, `#21–#23`, `#33–#31`, `#41–#43`).
+pub fn is_anterior_fdi(fdi: i32) -> bool {
+    matches!(fdi.abs() % 10, 1..=3)
+}
 
 /// Returns `true` if `raw` identifies a Diagnostic Wax-Up process (`DiagnosticWaxUp`, `Encerado de Diagnóstico`, etc.).
 pub fn is_diagnostic_waxup_str(raw: &str) -> bool {
@@ -254,8 +272,8 @@ impl Default for DesignParameters {
             marginal_gap_mm: 0.020,
             margin_ramp_width_mm: 1.00,
             smooth_distance_mm: 0.25,
-            margin_bevel_mm: 0.06,
-            margin_bevel_angle_deg: 45.0,
+            margin_bevel_mm: 0.02,
+            margin_bevel_angle_deg: 28.0,
             drill_compensation_enabled: true,
             drill_radius_mm: 0.55,
             drill_compensation_offset_mm: 0.05,
@@ -334,11 +352,17 @@ impl DesignParameters {
             self.remove_undercuts = false;
             self.min_thickness_mm = preset.min_thickness_mm;
         } else if self.is_veneer() {
-            self.min_thickness_mm = preset.min_thickness_veneer_mm;
-            self.cement_gap_mm = self.cement_gap_mm.min(0.035);
+            self.min_thickness_mm = preset.min_thickness_veneer_mm.min(0.35);
+            self.cement_gap_mm = self.cement_gap_mm.min(0.030);
+            self.marginal_gap_mm = self.marginal_gap_mm.min(0.015);
+            self.margin_ramp_width_mm = 0.50;
+            self.smooth_distance_mm = 0.15;
+            self.margin_bevel_mm = 0.01;
+            self.margin_bevel_angle_deg = 25.0;
+            self.auto_adapt_antagonist = false;
         } else if self.is_inlay_onlay() {
             self.min_thickness_mm = preset.min_thickness_mm.max(0.75);
-        } else if self.process_type.contains("Cofia") {
+        } else if self.process_type.contains("Cofia") || is_anatomical_core_str(&self.process_type) {
             self.min_thickness_mm = (preset.min_thickness_mm * 0.75).max(0.40);
         } else {
             self.min_thickness_mm = preset.min_thickness_mm;
@@ -364,6 +388,22 @@ impl DesignParameters {
     }
 }
 
+fn default_cutback_depth_mm() -> f32 {
+    0.80
+}
+
+fn default_cutback_lingual_collar_mm() -> f32 {
+    2.00
+}
+
+fn default_core_reduction_mm() -> f32 {
+    0.75
+}
+
+fn default_core_smooth_strength() -> f32 {
+    0.75
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToothRestorationUnit {
@@ -382,6 +422,21 @@ pub struct ToothRestorationUnit {
     pub crown_design_path: Option<String>,
     #[serde(default)]
     pub implant_config: ImplantCrownConfig,
+    /// Habilita reducción estética vestibular/incisal (**Cutback**) en coronas anteriores para estratificación cerámica.
+    #[serde(default)]
+    pub cutback_enabled: bool,
+    /// Profundidad de reducción vestibular/incisal del Cutback (mm).
+    #[serde(default = "default_cutback_depth_mm")]
+    pub cutback_depth_mm: f32,
+    /// Altura del collar protector palatino/lingual sin reducir durante el Cutback (mm).
+    #[serde(default = "default_cutback_lingual_collar_mm")]
+    pub cutback_lingual_collar_mm: f32,
+    /// Profundidad de reducción anatómica uniforme para **Núcleo Anatómico** (mm).
+    #[serde(default = "default_core_reduction_mm")]
+    pub core_reduction_mm: f32,
+    /// Intensidad de suavizado orgánico aplicado durante la reducción a **Núcleo Anatómico** (`0.0 ..= 1.0`).
+    #[serde(default = "default_core_smooth_strength")]
+    pub core_smooth_strength: f32,
 }
 
 impl Default for ToothRestorationUnit {
@@ -399,6 +454,11 @@ impl Default for ToothRestorationUnit {
             design_params: DesignParameters::default(),
             crown_design_path: None,
             implant_config: ImplantCrownConfig::default(),
+            cutback_enabled: false,
+            cutback_depth_mm: default_cutback_depth_mm(),
+            cutback_lingual_collar_mm: default_cutback_lingual_collar_mm(),
+            core_reduction_mm: default_core_reduction_mm(),
+            core_smooth_strength: default_core_smooth_strength(),
         }
     }
 }
@@ -462,6 +522,11 @@ impl ToothRestorationUnit {
             design_params: params,
             crown_design_path: None,
             implant_config: ImplantCrownConfig::default(),
+            cutback_enabled: false,
+            cutback_depth_mm: default_cutback_depth_mm(),
+            cutback_lingual_collar_mm: default_cutback_lingual_collar_mm(),
+            core_reduction_mm: default_core_reduction_mm(),
+            core_smooth_strength: default_core_smooth_strength(),
         }
     }
 
@@ -520,6 +585,23 @@ impl ToothRestorationUnit {
 
     pub fn is_implant_crown(&self) -> bool {
         self.supports_implant_channel() && self.implant_config.enabled
+    }
+
+    pub fn is_anatomical_core(&self) -> bool {
+        is_anatomical_core_str(&self.process_type)
+    }
+
+    pub fn supports_cutback(&self) -> bool {
+        is_anterior_fdi(self.tooth_number)
+            && !self.is_pontic()
+            && !self.is_veneer()
+            && !self.is_inlay_onlay()
+            && !self.is_diagnostic_waxup()
+            && !self.is_anatomical_core()
+    }
+
+    pub fn is_cutback(&self) -> bool {
+        self.supports_cutback() && self.cutback_enabled
     }
 
     pub fn compute_chimney_origin_and_axis(
@@ -1014,6 +1096,20 @@ impl DentalCase {
         self.connected_bridge_groups().iter().any(|g| g.len() >= 2)
     }
 
+    pub fn has_cutback(&self) -> bool {
+        self.restorations.values().any(|u| u.is_cutback())
+    }
+
+    pub fn has_anatomical_core(&self) -> bool {
+        self.restorations.values().any(|u| u.is_anatomical_core())
+    }
+
+    /// Returns `true` when the case includes a bridge, an anterior Cutback crown, or an Anatomical Core,
+    /// activating Stage `5. Diseño Libre` between `4. Diseño` and `6. Exportar`.
+    pub fn needs_free_design_stage(&self) -> bool {
+        self.has_bridge() || self.has_cutback() || self.has_anatomical_core()
+    }
+
     /// Returns `true` if at least one restoration in the case is a `DiagnosticWaxUp`.
     pub fn has_diagnostic_waxup(&self) -> bool {
         self.restorations.values().any(|u| u.is_diagnostic_waxup())
@@ -1346,11 +1442,27 @@ impl CaseManager {
     }
 
     pub fn load_case(&self, case_id: &str) -> Result<DentalCase, String> {
-        let meta_path = self.get_case_dir(case_id).join("case_metadata.json");
+        let case_dir = self.get_case_dir(case_id);
+        let meta_path = case_dir.join("case_metadata.json");
         let content = fs::read_to_string(&meta_path)
             .map_err(|e| format!("No se pudo leer {:?}: {}", meta_path, e))?;
         let mut case: DentalCase = serde_json::from_str(&content)
             .map_err(|e| format!("JSON inválido en {:?}: {}", meta_path, e))?;
+        for scan_type in ["mandible", "maxilla", "bite"] {
+            let missing_or_absent = match case.scans_trimmed.get(scan_type).and_then(|o| o.as_ref()) {
+                Some(rel) => !case_dir.join(rel).exists(),
+                None => true,
+            };
+            if missing_or_absent {
+                for ext in ["ply", "stl", "obj"] {
+                    let rel = format!("working/{}_trimmed.{}", scan_type, ext);
+                    if case_dir.join(&rel).exists() {
+                        case.scans_trimmed.insert(scan_type.to_string(), Some(rel));
+                        break;
+                    }
+                }
+            }
+        }
         case.ensure_restorations_initialized();
         Ok(case)
     }
@@ -1521,6 +1633,12 @@ impl CaseManager {
         let case_dir = self.get_case_dir(&dental_case.case_id);
         if let Some(Some(rel)) = dental_case.scans_trimmed.get(scan_type) {
             let p = case_dir.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        for ext in ["ply", "stl", "obj"] {
+            let p = case_dir.join(format!("working/{}_trimmed.{}", scan_type, ext));
             if p.exists() {
                 return Some(p);
             }

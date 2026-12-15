@@ -10,6 +10,7 @@ use crate::geometry::connector::{
     ensure_pontic_closed, fuse_bridge_watertight, fuse_waxup_with_base_model_watertight,
     perforate_implant_screw_channel_watertight,
 };
+use crate::geometry::crown::{CrownDesigner, ReductionMode};
 use crate::ui::bridge_sculpt_panel::{
     collect_group_connectors, is_final_bridge_up_to_date, resolve_unit_design_path,
     BridgeSculptPanelState,
@@ -72,8 +73,16 @@ pub struct ExportPanelState {
     pub audit: CamAudit,
 
     pub isolated_crown: bool,
+    pub show_mandible: bool,
+    pub op_mandible: f32,
+    pub show_maxilla: bool,
+    pub op_maxilla: f32,
+    pub show_restorations: bool,
+    pub op_restorations: f32,
     pub show_wireframe: bool,
     pub show_scan_colors: bool,
+    pub model_color_mandible: [f32; 3],
+    pub model_color_maxilla: [f32; 3],
     pub format: ExportFormat,
     pub export_waxup_mockup: bool,
     pub export_waxup_units_only: bool,
@@ -97,9 +106,17 @@ impl Default for ExportPanelState {
             maxilla_mesh: None,
             bite_mesh: None,
             audit: CamAudit::default(),
-            isolated_crown: true,
+            isolated_crown: false,
+            show_mandible: true,
+            op_mandible: 1.0,
+            show_maxilla: true,
+            op_maxilla: 1.0,
+            show_restorations: true,
+            op_restorations: 1.0,
             show_wireframe: false,
             show_scan_colors: true,
+            model_color_mandible: [0.94, 0.89, 0.81],
+            model_color_maxilla: [0.85, 0.80, 0.89],
             format: ExportFormat::StlBinary,
             export_waxup_mockup: true,
             export_waxup_units_only: true,
@@ -113,6 +130,17 @@ impl Default for ExportPanelState {
 }
 
 impl ExportPanelState {
+    pub fn apply_settings(&mut self, settings: &crate::core::settings::AppSettings) {
+        self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
+        self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
+        self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
+        self.model_color_mandible = settings.model_color_mandible;
+        self.model_color_maxilla = settings.model_color_maxilla;
+        self.export_scene = settings.save_scene_enabled;
+    }
+
     fn bump(&mut self) -> u64 {
         self.next_rev += 1;
         self.next_rev
@@ -133,11 +161,65 @@ impl ExportPanelState {
         self.audit = p.audit.clone();
     }
 
+    pub fn frame_current_view(&mut self) {
+        if self.isolated_crown {
+            if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
+                let (pmn, pmx) = piece.mesh.bounds();
+                self.camera.frame_bounds(pmn, pmx);
+                return;
+            }
+        }
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        let has_arch = self.mandible_mesh.is_some() || self.maxilla_mesh.is_some();
+        if self.show_mandible {
+            if let Some((m, _)) = &self.mandible_mesh {
+                let (bmn, bmx) = m.bounds();
+                mn = mn.min(bmn);
+                mx = mx.max(bmx);
+            }
+        }
+        if self.show_maxilla {
+            if let Some((m, _)) = &self.maxilla_mesh {
+                let (bmn, bmx) = m.bounds();
+                mn = mn.min(bmn);
+                mx = mx.max(bmx);
+            }
+        }
+        if !has_arch {
+            if let Some((prep, _)) = &self.prep_mesh {
+                let (bmn, bmx) = prep.bounds();
+                mn = mn.min(bmn);
+                mx = mx.max(bmx);
+            }
+        }
+        if self.show_restorations {
+            for piece in &self.export_pieces {
+                let (bmn, bmx) = piece.mesh.bounds();
+                mn = mn.min(bmn);
+                mx = mx.max(bmx);
+            }
+        }
+        if mn.x.is_finite() {
+            self.camera.frame_bounds(mn, mx);
+        } else if let Some((prep, _)) = &self.prep_mesh {
+            let (pmn, pmx) = prep.bounds();
+            self.camera.frame_bounds(pmn, pmx);
+        }
+    }
+
     pub fn load_case(&mut self, case: &DentalCase, case_manager: &CaseManager) {
         self.export_pieces.clear();
         self.selected_piece_idx = 0;
         self.crown_mesh = None;
         self.audit = CamAudit::default();
+        self.isolated_crown = false;
+        self.show_mandible = true;
+        self.op_mandible = 1.0;
+        self.show_maxilla = true;
+        self.op_maxilla = 1.0;
+        self.show_restorations = true;
+        self.op_restorations = 1.0;
         self.last_export_dir = None;
         self.last_export_msg.clear();
 
@@ -329,17 +411,49 @@ impl ExportPanelState {
                     TriMeshData::default()
                 };
                 if fused.is_empty() {
+                    let prep_col = self
+                        .prep_mesh
+                        .as_ref()
+                        .and_then(|(pm, _)| crate::geometry::mesh::MeshCollider::from_mesh(pm));
                     for (fdi, m, is_p) in &mut members {
                         if !*is_p && m.is_external.iter().all(|&b| b) {
                             if let Some(u) = case.restorations.get(fdi) {
                                 if u.margin_points.len() >= 4 {
                                     let mpts: Vec<Vec3> = u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
-                                    BridgeSculptPanelState::classify_bridge_external_vertices(
+                                    BridgeSculptPanelState::classify_bridge_external_vertices_with_col(
                                         m,
-                                        self.prep_mesh.as_ref().map(|(pm, _)| pm),
+                                        prep_col.as_ref(),
                                         &[mpts],
                                     );
                                 }
+                            }
+                        }
+                        if let Some(u) = case.restorations.get(fdi) {
+                            if u.is_cutback() || u.is_anatomical_core() {
+                                let mpts: Vec<Vec3> =
+                                    u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
+                                let u_ax = Vec3::from_array(u.insertion_axis);
+                                let mode = if u.is_anatomical_core() {
+                                    ReductionMode::AnatomicalCore {
+                                        depth_mm: u.core_reduction_mm,
+                                        smooth_strength: u.core_smooth_strength,
+                                    }
+                                } else {
+                                    ReductionMode::AnteriorCutback {
+                                        depth_mm: u.cutback_depth_mm,
+                                        lingual_collar_mm: u.cutback_lingual_collar_mm,
+                                        is_upper: matches!(*fdi / 10, 1 | 2),
+                                        fdi: *fdi,
+                                    }
+                                };
+                                *m = CrownDesigner::apply_anatomical_reduction(
+                                    m,
+                                    prep_col.as_ref(),
+                                    &mpts,
+                                    u_ax,
+                                    u.design_params.min_thickness_mm,
+                                    mode,
+                                );
                             }
                         }
                     }
@@ -400,6 +514,73 @@ impl ExportPanelState {
                 let mut label = format!("{} #{}", tr("Corona", "Crown", "Coroa"), fdi);
                 let mut file_tag = format!("FDI{}_Corona", fdi);
                 if let Some(u) = case.restorations.get(&fdi) {
+                    if u.is_cutback() || u.is_anatomical_core() {
+                        let free_path = design_dir.join(format!("freedesign_{}_final.stl", fdi));
+                        if is_final_bridge_up_to_date(&free_path, &member_paths) {
+                            if let Ok(refined) = TriMeshData::load_from_path(&free_path) {
+                                if !refined.is_empty() {
+                                    mesh = refined;
+                                }
+                            }
+                        } else {
+                            let prep_col = self
+                                .prep_mesh
+                                .as_ref()
+                                .and_then(|(pm, _)| crate::geometry::mesh::MeshCollider::from_mesh(pm));
+                            let mpts: Vec<Vec3> =
+                                u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
+                            let u_ax = Vec3::from_array(u.insertion_axis);
+                            if mpts.len() >= 4 {
+                                BridgeSculptPanelState::classify_bridge_external_vertices_with_col_and_axes(
+                                    &mut mesh,
+                                    prep_col.as_ref(),
+                                    &[(mpts.clone(), Some(u_ax))],
+                                );
+                            }
+                            let mode = if u.is_anatomical_core() {
+                                ReductionMode::AnatomicalCore {
+                                    depth_mm: u.core_reduction_mm,
+                                    smooth_strength: u.core_smooth_strength,
+                                }
+                            } else {
+                                ReductionMode::AnteriorCutback {
+                                    depth_mm: u.cutback_depth_mm,
+                                    lingual_collar_mm: u.cutback_lingual_collar_mm,
+                                    is_upper: matches!(fdi / 10, 1 | 2),
+                                    fdi,
+                                }
+                            };
+                            mesh = CrownDesigner::apply_anatomical_reduction(
+                                &mesh,
+                                prep_col.as_ref(),
+                                &mpts,
+                                u_ax,
+                                u.design_params.min_thickness_mm,
+                                mode,
+                            );
+                        }
+                        if u.is_anatomical_core() {
+                            label = format!(
+                                "{} #{}",
+                                tr("Núcleo Anatómico", "Anatomical Core", "Núcleo Anatômico"),
+                                fdi
+                            );
+                            file_tag = format!("FDI{}_Nucleo_Anatomico", fdi);
+                            implant_summary.push(format!(
+                                "#{} • 🧬 {}: -{:.2} mm",
+                                fdi,
+                                tr("Núcleo Anatómico", "Anatomical Core", "Núcleo Anatômico"),
+                                u.core_reduction_mm
+                            ));
+                        } else {
+                            label = format!("{} #{}", tr("Corona Cutback", "Cutback Crown", "Coroa Cutback"), fdi);
+                            file_tag = format!("FDI{}_Corona_Cutback", fdi);
+                            implant_summary.push(format!(
+                                "#{} • ✂ Cutback: -{:.2} mm",
+                                fdi, u.cutback_depth_mm
+                            ));
+                        }
+                    }
                     if u.is_implant_crown() {
                         let (orig, dir, rad) =
                             u.compute_chimney_origin_and_axis(Some(mesh.center().to_array()));
@@ -444,20 +625,7 @@ impl ExportPanelState {
         }
 
         self.sync_selected_piece();
-
-        let mut mn = Vec3::splat(f32::INFINITY);
-        let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for piece in &self.export_pieces {
-            let (pmn, pmx) = piece.mesh.bounds();
-            mn = mn.min(pmn);
-            mx = mx.max(pmx);
-        }
-        if mn.x.is_finite() {
-            self.camera.frame_bounds(mn, mx);
-        } else if let Some((prep, _)) = &self.prep_mesh {
-            let (pmn, pmx) = prep.bounds();
-            self.camera.frame_bounds(pmn, pmx);
-        }
+        self.frame_current_view();
     }
 
     fn save_mesh_in_format(&self, mesh: &TriMeshData, path: &Path) -> Result<(), String> {
@@ -851,42 +1019,54 @@ impl ExportPanelState {
                 let mut layers = Vec::new();
                 if let Ok(mut guard) = renderer.lock() {
                     if !self.isolated_crown {
+                        let selected_is_mockup = self
+                            .export_pieces
+                            .get(self.selected_piece_idx)
+                            .map(|p| p.kind == ExportPieceKind::WaxUpMockUpModel)
+                            .unwrap_or(false);
                         let mut rendered_any_arch = false;
-                        if let Some((mand, rev)) = &self.mandible_mesh {
-                            let op = if case.prep_arch == "mandible" { 1.0 } else { 0.50 };
-                            let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
-                                "e5_mand",
-                                *rev,
-                                mand,
-                                [0.90, 0.84, 0.75],
-                                op,
-                                self.show_scan_colors,
-                            );
-                            guard.ensure_mesh_uploaded(&gk, *rev, mand, cmap);
-                            layers.push(sp);
-                            rendered_any_arch = true;
+                        if self.show_mandible && !(selected_is_mockup && case.prep_arch == "mandible") {
+                            if let Some((mand, rev)) = &self.mandible_mesh {
+                                let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                    "e5_mand",
+                                    *rev,
+                                    mand,
+                                    self.model_color_mandible,
+                                    self.op_mandible,
+                                    self.show_scan_colors,
+                                );
+                                guard.ensure_mesh_uploaded(&gk, *rev, mand, cmap);
+                                layers.push(sp);
+                                rendered_any_arch = true;
+                            }
                         }
-                        if let Some((max, rev)) = &self.maxilla_mesh {
-                            let op = if case.prep_arch == "maxilla" { 1.0 } else { 0.50 };
-                            let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
-                                "e5_max",
-                                *rev,
-                                max,
-                                [0.90, 0.84, 0.75],
-                                op,
-                                self.show_scan_colors,
-                            );
-                            guard.ensure_mesh_uploaded(&gk, *rev, max, cmap);
-                            layers.push(sp);
-                            rendered_any_arch = true;
+                        if self.show_maxilla && !(selected_is_mockup && case.prep_arch == "maxilla") {
+                            if let Some((max, rev)) = &self.maxilla_mesh {
+                                let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
+                                    "e5_max",
+                                    *rev,
+                                    max,
+                                    self.model_color_maxilla,
+                                    self.op_maxilla,
+                                    self.show_scan_colors,
+                                );
+                                guard.ensure_mesh_uploaded(&gk, *rev, max, cmap);
+                                layers.push(sp);
+                                rendered_any_arch = true;
+                            }
                         }
-                        if !rendered_any_arch {
+                        if !rendered_any_arch && !selected_is_mockup {
                             if let Some((prep, rev)) = &self.prep_mesh {
+                                let prep_tint = if case.prep_arch == "maxilla" {
+                                    self.model_color_maxilla
+                                } else {
+                                    self.model_color_mandible
+                                };
                                 let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
                                     "e5_prep",
                                     *rev,
                                     prep,
-                                    [0.90, 0.84, 0.75],
+                                    prep_tint,
                                     1.0,
                                     self.show_scan_colors,
                                 );
@@ -895,19 +1075,27 @@ impl ExportPanelState {
                             }
                         }
 
-                        for (idx, piece) in self.export_pieces.iter().enumerate() {
-                            let id = format!("e5_piece_{}", idx);
-                            guard.ensure_mesh_uploaded(&id, piece.rev, &piece.mesh, ColorMapKind::Solid);
-                            let col = if idx == self.selected_piece_idx {
-                                [0.97, 0.93, 0.82]
-                            } else {
-                                [0.91, 0.88, 0.81]
-                            };
-                            let mut sp = RenderLayerSpec::solid(&id, piece.rev, col, 1.0);
-                            sp.specular = 0.62;
-                            sp.shininess = 42.0;
-                            sp.wireframe = self.show_wireframe && idx == self.selected_piece_idx;
-                            layers.push(sp);
+                        if self.show_restorations {
+                            for (idx, piece) in self.export_pieces.iter().enumerate() {
+                                if selected_is_mockup && piece.kind == ExportPieceKind::WaxUpUnitsOnly {
+                                    continue;
+                                }
+                                if !selected_is_mockup && piece.kind == ExportPieceKind::WaxUpMockUpModel {
+                                    continue;
+                                }
+                                let id = format!("e5_piece_{}", idx);
+                                guard.ensure_mesh_uploaded(&id, piece.rev, &piece.mesh, ColorMapKind::Solid);
+                                let col = if idx == self.selected_piece_idx {
+                                    [0.97, 0.93, 0.82]
+                                } else {
+                                    [0.91, 0.88, 0.81]
+                                };
+                                let mut sp = RenderLayerSpec::solid(&id, piece.rev, col, self.op_restorations);
+                                sp.specular = 0.62;
+                                sp.shininess = 42.0;
+                                sp.wireframe = self.show_wireframe && idx == self.selected_piece_idx;
+                                layers.push(sp);
+                            }
                         }
                     } else if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
                         let id = format!("e5_iso_{}", self.selected_piece_idx);
@@ -947,13 +1135,7 @@ impl ExportPanelState {
                             if ui.button("Lingual").clicked() { self.camera.set_view_lingual(); }
                             if ui.button(tr("Isométrica", "Isometric", "Isométrica")).clicked() { self.camera.set_view_isometric(); }
                             if ui.button(tr("Centrar", "Center", "Centralizar")).clicked() {
-                                if let Some(piece) = self.export_pieces.get(self.selected_piece_idx) {
-                                    let (mn, mx) = piece.mesh.bounds();
-                                    self.camera.frame_bounds(mn, mx);
-                                } else if let Some((prep, _)) = &self.prep_mesh {
-                                    let (mn, mx) = prep.bounds();
-                                    self.camera.frame_bounds(mn, mx);
-                                }
+                                self.frame_current_view();
                             }
                         });
                     });
@@ -1128,7 +1310,61 @@ impl ExportPanelState {
             1,
             true,
             |ui| {
-                ui.checkbox(&mut self.isolated_crown, tr("Aislar Pieza / Puente (Intaglio)", "Isolate Selected Unit / Bridge", "Isolar Peça / Ponte (Intaglio)"));
+                if ui
+                    .checkbox(
+                        &mut self.isolated_crown,
+                        tr(
+                            "Aislar Pieza / Puente (Intaglio)",
+                            "Isolate Selected Unit / Bridge",
+                            "Isolar Peça / Ponte (Intaglio)",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.frame_current_view();
+                }
+                if !self.isolated_crown {
+                    let row_layer = |ui: &mut egui::Ui, lbl: &str, vis: &mut bool, op: &mut f32| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(vis, RichText::new(lbl).size(10.2));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", *op * 100.0))
+                                        .size(9.5)
+                                        .color(theme::text_muted()),
+                                );
+                                ui.add_enabled_ui(*vis, |ui| {
+                                    ui.add_sized([62.0, 15.0], egui::Slider::new(op, 0.05..=1.0).show_value(false));
+                                });
+                            });
+                        });
+                    };
+                    if !self.export_pieces.is_empty() {
+                        row_layer(
+                            ui,
+                            tr("Restauraciones", "Restorations", "Restaurações"),
+                            &mut self.show_restorations,
+                            &mut self.op_restorations,
+                        );
+                    }
+                    if self.mandible_mesh.is_some() {
+                        row_layer(
+                            ui,
+                            tr("Mandíbula", "Mandible", "Mandíbula"),
+                            &mut self.show_mandible,
+                            &mut self.op_mandible,
+                        );
+                    }
+                    if self.maxilla_mesh.is_some() {
+                        row_layer(
+                            ui,
+                            tr("Maxilar", "Maxilla", "Maxila"),
+                            &mut self.show_maxilla,
+                            &mut self.op_maxilla,
+                        );
+                    }
+                    ui.separator();
+                }
                 ui.checkbox(&mut self.show_wireframe, tr("Mostrar Malla Triangular STL", "Show STL Triangle Wireframe", "Mostrar Malha Triangular STL"));
                 let has_scan_rgb = self
                     .mandible_mesh

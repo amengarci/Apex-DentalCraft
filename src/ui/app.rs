@@ -37,6 +37,18 @@ pub enum WorkflowStep {
     StlViewer = 6,
 }
 
+/// Pestaña de caso o escena abierta simultáneamente en la barra superior de Apex DentalCraft.
+#[derive(Debug, Clone)]
+pub struct WorkspaceTab {
+    pub id: u64,
+    pub title: String,
+    pub case_id: Option<String>,
+    pub step: WorkflowStep,
+    pub active_tooth: Option<i32>,
+    pub scene_path: Option<PathBuf>,
+    pub stl_files: Vec<PathBuf>,
+}
+
 pub struct ApexDentalCraftApp {
     pub case_manager: CaseManager,
     pub library_manager: ToothLibraryManager,
@@ -46,6 +58,10 @@ pub struct ApexDentalCraftApp {
     pub show_updater_modal: bool,
     pub renderer: Arc<Mutex<GlViewportRenderer>>,
     pub app_icon_tex: Option<egui::TextureHandle>,
+
+    pub workspace_tabs: Vec<WorkspaceTab>,
+    pub active_tab_id: u64,
+    pub next_tab_id: u64,
 
     pub step: WorkflowStep,
     pub active_case: Option<DentalCase>,
@@ -58,6 +74,8 @@ pub struct ApexDentalCraftApp {
     pub bridge_sculpt_panel: BridgeSculptPanelState,
     pub export_panel: ExportPanelState,
     pub stl_viewer_panel: StlViewerPanelState,
+    pub tablet_manager: crate::core::tablet::TabletInputManager,
+    pub tablet_snapshot: crate::core::tablet::TabletFrameSnapshot,
 }
 
 impl ApexDentalCraftApp {
@@ -113,6 +131,21 @@ impl ApexDentalCraftApp {
         let updater = UpdaterController::default();
         updater.check_in_background(true);
 
+        let initial_tab_title = active_case
+            .as_ref()
+            .map(|c| c.patient_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tr("Sin título", "Untitled", "Sem título").to_string());
+        let initial_tab = WorkspaceTab {
+            id: 1,
+            title: initial_tab_title,
+            case_id: active_case.as_ref().map(|c| c.case_id.clone()),
+            step: WorkflowStep::Cases,
+            active_tooth: active_case.as_ref().map(|c| c.tooth_number),
+            scene_path: None,
+            stl_files: Vec::new(),
+        };
+
         let mut app = Self {
             case_manager,
             library_manager,
@@ -122,6 +155,9 @@ impl ApexDentalCraftApp {
             show_updater_modal: false,
             renderer,
             app_icon_tex,
+            workspace_tabs: vec![initial_tab],
+            active_tab_id: 1,
+            next_tab_id: 2,
             step: WorkflowStep::Cases,
             active_case,
             status_message: String::new(),
@@ -132,6 +168,8 @@ impl ApexDentalCraftApp {
             bridge_sculpt_panel: BridgeSculptPanelState::default(),
             export_panel: ExportPanelState::default(),
             stl_viewer_panel: StlViewerPanelState::default(),
+            tablet_manager: crate::core::tablet::TabletInputManager::default(),
+            tablet_snapshot: crate::core::tablet::TabletFrameSnapshot::default(),
         };
         app.apply_settings_everywhere();
 
@@ -158,10 +196,202 @@ impl ApexDentalCraftApp {
                 .collect();
             if !cli_meshes.is_empty() {
                 app.status_message = app.stl_viewer_panel.open_files(&cli_meshes);
+                if let Some(tab) = app.active_tab_mut() {
+                    tab.stl_files = cli_meshes;
+                }
                 app.step = WorkflowStep::StlViewer;
             }
         }
+        app.sync_active_tab_metadata();
         app
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut WorkspaceTab> {
+        let aid = self.active_tab_id;
+        self.workspace_tabs.iter_mut().find(|t| t.id == aid)
+    }
+
+    pub fn sync_active_tab_metadata(&mut self) {
+        let untitled = tr("Sin título", "Untitled", "Sem título").to_string();
+        let step = self.step;
+        let case_info = self
+            .active_case
+            .as_ref()
+            .map(|c| (c.case_id.clone(), c.patient_name.clone(), c.tooth_number));
+        if let Some(tab) = self.active_tab_mut() {
+            tab.step = step;
+            if let Some((cid, name, tooth)) = case_info {
+                tab.case_id = Some(cid);
+                tab.active_tooth = Some(tooth);
+                let trimmed = name.trim();
+                tab.title = if trimmed.is_empty() {
+                    untitled
+                } else {
+                    trimmed.to_string()
+                };
+            } else if step == WorkflowStep::StlViewer && !tab.stl_files.is_empty() {
+                let first_stem = tab.stl_files[0]
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("3D");
+                tab.title = if tab.stl_files.len() > 1 {
+                    format!("{} (+{})", first_stem, tab.stl_files.len() - 1)
+                } else {
+                    first_stem.to_string()
+                };
+            } else {
+                tab.case_id = None;
+                tab.active_tooth = None;
+                tab.title = untitled;
+            }
+        }
+    }
+
+    pub fn title_bar_tabs(&self) -> Vec<theme::TitleBarTab> {
+        let closable = self.workspace_tabs.len() > 1;
+        self.workspace_tabs
+            .iter()
+            .map(|t| theme::TitleBarTab {
+                id: t.id,
+                title: t.title.clone(),
+                active: t.id == self.active_tab_id,
+                closable,
+            })
+            .collect()
+    }
+
+    pub fn open_new_workspace_tab(&mut self) {
+        self.flush_active_step_to_disk();
+        self.sync_active_tab_metadata();
+
+        let new_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let new_tab = WorkspaceTab {
+            id: new_id,
+            title: tr("Sin título", "Untitled", "Sem título").to_string(),
+            case_id: None,
+            step: WorkflowStep::Cases,
+            active_tooth: None,
+            scene_path: None,
+            stl_files: Vec::new(),
+        };
+        self.workspace_tabs.push(new_tab);
+        self.active_tab_id = new_id;
+        self.active_case = None;
+        self.case_panel.current_case = None;
+        self.case_panel.patient_name.clear();
+        self.case_panel.doctor_name.clear();
+        self.case_panel.notes.clear();
+        self.case_panel.draft_restorations.clear();
+        self.case_panel.refresh_cases(&self.case_manager);
+        self.design_panel.loaded_case_id = None;
+        self.bridge_sculpt_panel.loaded_case_id = None;
+        self.step = WorkflowStep::Cases;
+        self.status_message = tr(
+            "Nueva pestaña lista: elige un caso en el Paso 1, crea uno nuevo o arrastra una escena 3D.",
+            "New tab ready: select or create a case in Step 1, or drop a 3D scene here.",
+            "Nova aba pronta: selecione ou crie um caso na Etapa 1, ou arraste uma cena 3D.",
+        )
+        .to_string();
+    }
+
+    pub fn activate_workspace_tab(&mut self, target_id: u64) {
+        if target_id == self.active_tab_id {
+            return;
+        }
+        let Some(target_tab) = self.workspace_tabs.iter().find(|t| t.id == target_id).cloned() else {
+            return;
+        };
+
+        self.flush_active_step_to_disk();
+        self.sync_active_tab_metadata();
+
+        self.active_tab_id = target_id;
+        self.design_panel.loaded_case_id = None;
+        self.bridge_sculpt_panel.loaded_case_id = None;
+
+        if let Some(cid) = &target_tab.case_id {
+            if let Ok(mut loaded) = self.case_manager.load_case(cid) {
+                if let Some(tooth) = target_tab.active_tooth {
+                    if loaded.restorations.contains_key(&tooth) {
+                        loaded.set_active_tooth(tooth);
+                    }
+                }
+                self.case_panel.refresh_cases(&self.case_manager);
+                self.case_panel.set_active_case(loaded.clone());
+                self.active_case = Some(loaded);
+            } else {
+                self.active_case = None;
+                self.case_panel.current_case = None;
+            }
+        } else {
+            self.active_case = None;
+            self.case_panel.current_case = None;
+            self.case_panel.patient_name.clear();
+            self.case_panel.doctor_name.clear();
+            self.case_panel.notes.clear();
+            self.case_panel.draft_restorations.clear();
+        }
+
+        match target_tab.step {
+            WorkflowStep::Cases => {
+                self.case_panel.refresh_cases(&self.case_manager);
+                self.step = WorkflowStep::Cases;
+            }
+            WorkflowStep::StlViewer => {
+                if let Some(sp) = &target_tab.scene_path {
+                    if sp.exists() {
+                        if cad_interop::is_portable_dental_case_path(sp) {
+                            let _ = self.stl_viewer_panel.open_external_scene(sp);
+                        } else {
+                            let _ = self.stl_viewer_panel.open_apex_scene(sp);
+                        }
+                    }
+                } else if !target_tab.stl_files.is_empty() {
+                    let _ = self.stl_viewer_panel.open_files(&target_tab.stl_files);
+                } else if let Some(c) = &self.active_case {
+                    let _ = self
+                        .stl_viewer_panel
+                        .load_active_case_scene(c, &self.case_manager);
+                }
+                self.step = WorkflowStep::StlViewer;
+            }
+            other_step => {
+                if self.active_case.is_some() {
+                    self.step = WorkflowStep::Cases;
+                    self.switch_step(other_step);
+                } else {
+                    self.step = WorkflowStep::Cases;
+                }
+            }
+        }
+        self.sync_active_tab_metadata();
+        self.status_message = format!(
+            "{}: {}",
+            tr("Pestaña activa", "Active tab", "Aba ativa"),
+            target_tab.title
+        );
+    }
+
+    pub fn close_workspace_tab(&mut self, close_id: u64) {
+        if self.workspace_tabs.len() <= 1 {
+            return;
+        }
+        let Some(idx) = self.workspace_tabs.iter().position(|t| t.id == close_id) else {
+            return;
+        };
+        let was_active = close_id == self.active_tab_id;
+        if was_active {
+            self.flush_active_step_to_disk();
+        }
+        self.workspace_tabs.remove(idx);
+        if was_active {
+            let next_idx = idx.saturating_sub(1).min(self.workspace_tabs.len() - 1);
+            let next_id = self.workspace_tabs[next_idx].id;
+            // Forzar recarga aunque el ID anterior ya no esté en el vec
+            self.active_tab_id = 0;
+            self.activate_workspace_tab(next_id);
+        }
     }
 
     fn find_dropped_portable_case(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -210,6 +440,11 @@ impl ApexDentalCraftApp {
                 } else {
                     self.step = WorkflowStep::Cases;
                 }
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.scene_path = Some(entry_path.to_path_buf());
+                    tab.stl_files.clear();
+                }
+                self.sync_active_tab_metadata();
                 self.status_message = format!(
                     "✔ {}: '{}' ({} {} | {})",
                     tr("Caso/Escena CAD importado", "CAD Case/Scene imported", "Caso/Cena CAD importado"),
@@ -264,6 +499,11 @@ impl ApexDentalCraftApp {
                 self.active_case = Some(loaded);
                 let _ = self.stl_viewer_panel.open_apex_scene(scene_path);
                 self.step = WorkflowStep::StlViewer;
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.scene_path = Some(scene_path.to_path_buf());
+                    tab.stl_files.clear();
+                }
+                self.sync_active_tab_metadata();
                 self.status_message = format!(
                     "✔ {}: '{}' ({})",
                     tr("Escena reabierta", "Scene reopened", "Cena reaberta"),
@@ -294,17 +534,37 @@ impl ApexDentalCraftApp {
         theme::set_theme(self.settings.theme);
         theme::set_show_viewport_grid(self.settings.show_viewport_grid);
         theme::set_viewport_grid_opacity(self.settings.viewport_grid_opacity);
-        self.viewer_panel.camera.rotate_sensitivity = self.settings.camera_rotate_sensitivity;
-        self.viewer_panel.camera.zoom_sensitivity = self.settings.camera_zoom_sensitivity;
-        self.viewer_panel.camera.invert_zoom = self.settings.camera_invert_zoom;
-        self.export_panel.camera.rotate_sensitivity = self.settings.camera_rotate_sensitivity;
-        self.export_panel.camera.zoom_sensitivity = self.settings.camera_zoom_sensitivity;
-        self.export_panel.camera.invert_zoom = self.settings.camera_invert_zoom;
+        self.viewer_panel.apply_settings(&self.settings);
         self.margin_panel.apply_settings(&self.settings);
         self.design_panel.apply_settings(&self.settings);
         self.bridge_sculpt_panel.apply_settings(&self.settings);
-        self.export_panel.export_scene = self.settings.save_scene_enabled;
+        self.export_panel.apply_settings(&self.settings);
         self.stl_viewer_panel.apply_settings(&self.settings);
+    }
+
+    fn sync_tablet_quick_toggles(&mut self) {
+        let dirty = if self.viewer_panel.tablet_settings_dirty {
+            self.viewer_panel.tablet_settings_dirty = false;
+            self.settings.tablet_pressure_strength = self.viewer_panel.tablet_pressure_strength;
+            self.settings.tablet_pressure_radius = self.viewer_panel.tablet_pressure_radius;
+            true
+        } else if self.design_panel.tablet_settings_dirty {
+            self.design_panel.tablet_settings_dirty = false;
+            self.settings.tablet_pressure_strength = self.design_panel.tablet_pressure_strength;
+            self.settings.tablet_pressure_radius = self.design_panel.tablet_pressure_radius;
+            true
+        } else if self.bridge_sculpt_panel.tablet_settings_dirty {
+            self.bridge_sculpt_panel.tablet_settings_dirty = false;
+            self.settings.tablet_pressure_strength = self.bridge_sculpt_panel.tablet_pressure_strength;
+            self.settings.tablet_pressure_radius = self.bridge_sculpt_panel.tablet_pressure_radius;
+            true
+        } else {
+            false
+        };
+        if dirty {
+            self.apply_settings_everywhere();
+            let _ = self.settings.save_to_root(&self.case_manager.root_dir);
+        }
     }
 
     pub fn flush_active_step_to_disk(&mut self) {
@@ -597,6 +857,30 @@ impl ApexDentalCraftApp {
 
                     ui.separator();
                     ui.label(RichText::new(tr("4. Cámara 3D Libre 360° y Visor STL", "4. 360° 3D Camera & STL Viewer", "4. Câmera 3D Livre 360° e Visor STL")).strong().color(theme::text_primary()));
+                    ui.label(
+                        RichText::new(tr(
+                            "Modo de navegación de cámara:",
+                            "Camera navigation preset:",
+                            "Modo de navegação da câmera:",
+                        ))
+                        .size(10.5)
+                        .color(theme::text_muted()),
+                    );
+                    ui.horizontal(|ui| {
+                        for preset in crate::render::camera::CameraNavPreset::ALL {
+                            let mut is_sel = self.settings.camera_nav_preset == preset;
+                            if ui.checkbox(&mut is_sel, preset.label()).changed() {
+                                self.settings.camera_nav_preset = preset;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(self.settings.camera_nav_preset.controls_summary())
+                            .size(10.0)
+                            .color(theme::accent_cyan()),
+                    );
+                    ui.add_space(4.0);
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.settings.camera_rotate_sensitivity, 0.40..=2.20)
@@ -622,9 +906,104 @@ impl ApexDentalCraftApp {
                     ui.separator();
                     ui.label(
                         RichText::new(tr(
-                            "5. Aceleración por Hardware y Rendimiento",
-                            "5. Hardware Acceleration & Performance",
-                            "5. Aceleração por Hardware e Desempenho",
+                            "5. Tableta Gráfica y Sensibilidad de Presión",
+                            "5. Graphics Tablet & Pen Pressure",
+                            "5. Mesa Digitalizadora e Sensibilidade de Pressão",
+                        ))
+                        .strong()
+                        .color(theme::accent_cyan()),
+                    );
+                    changed |= ui
+                        .checkbox(
+                            &mut self.settings.tablet_enabled,
+                            tr(
+                                "🖊 Activar tableta gráfica y sensibilidad de presión (Windows Ink / WinTab)",
+                                "🖊 Enable graphics tablet & pen pressure sensitivity (Windows Ink / WinTab)",
+                                "🖊 Ativar mesa digitalizadora e sensibilidade de pressão (Windows Ink / WinTab)",
+                            ),
+                        )
+                        .changed();
+                    ui.add_enabled_ui(self.settings.tablet_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.tablet_pressure_strength,
+                                    tr(
+                                        "Presión controla Fuerza del pincel",
+                                        "Pressure controls brush Strength",
+                                        "Pressão controla Força do pincel",
+                                    ),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.tablet_pressure_radius,
+                                    tr(
+                                        "Presión controla Radio del pincel",
+                                        "Pressure controls brush Radius",
+                                        "Pressão controla Raio do pincel",
+                                    ),
+                                )
+                                .changed();
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.settings.tablet_pressure_curve, 0.40..=2.20)
+                                    .custom_formatter(|v, _| {
+                                        if v < 0.85 {
+                                            format!("{:.2} ({})", v, tr("Suave", "Soft", "Suave"))
+                                        } else if v > 1.15 {
+                                            format!("{:.2} ({})", v, tr("Firme", "Firm", "Firme"))
+                                        } else {
+                                            format!("{:.2} ({})", v, tr("Lineal", "Linear", "Linear"))
+                                        }
+                                    })
+                                    .text(tr(
+                                        "Curva de respuesta de presión",
+                                        "Pressure response curve",
+                                        "Curva de resposta da pressão",
+                                    )),
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.settings.tablet_pen_alt_navigation,
+                                tr(
+                                    "Navegación 3D con lápiz (Alt+Lápiz: Orbitar · Espacio+Lápiz: Paneo · Ctrl+Alt+Lápiz: Zoom)",
+                                    "Stylus 3D nav (Alt+Pen: Orbit · Space+Pen: Pan · Ctrl+Alt+Pen: Zoom)",
+                                    "Navegação 3D com caneta (Alt+Caneta: Orbitar · Espaço+Caneta: Pan · Ctrl+Alt: Zoom)",
+                                ),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            let test_p = if self.tablet_snapshot.pen_active {
+                                self.tablet_snapshot.effective_pressure.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({}):",
+                                    tr("Prueba en vivo", "Live test", "Teste ao vivo"),
+                                    self.tablet_snapshot.backend_name
+                                ))
+                                .size(10.0)
+                                .color(theme::text_muted()),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(test_p)
+                                    .desired_width(150.0)
+                                    .text(format!("{:.0}%", test_p * 100.0)),
+                            );
+                        });
+                    });
+
+                    ui.separator();
+                    ui.label(
+                        RichText::new(tr(
+                            "6. Aceleración por Hardware y Rendimiento",
+                            "6. Hardware Acceleration & Performance",
+                            "6. Aceleração por Hardware e Desempenho",
                         ))
                         .strong()
                         .color(theme::accent_cyan()),
@@ -854,11 +1233,14 @@ impl ApexDentalCraftApp {
             return;
         }
 
-        // Antes de salir de Etapa 4 (Diseño), persistir cualquier ajuste en disco
-        // para que Puente Final / Etapa 5 vea siempre todas las coronas, pónticos y conectores al día.
+        // Al salir del Módulo 2 (Modelo 3D), invalidar la sesión de Diseño únicamente si hubo cambios
+        // geométricos o de alineación oclusal (cambiar solo color/opacidad conserva intacto Diseño).
         if self.step == WorkflowStep::Viewer {
-            self.design_panel.loaded_case_id = None;
-            self.bridge_sculpt_panel.loaded_case_id = None;
+            if self.viewer_panel.geometry_dirty_for_design {
+                self.design_panel.loaded_case_id = None;
+                self.bridge_sculpt_panel.loaded_case_id = None;
+                self.viewer_panel.geometry_dirty_for_design = false;
+            }
         }
         if self.step == WorkflowStep::Design {
             if let Some(case) = &mut self.active_case {
@@ -928,12 +1310,13 @@ impl ApexDentalCraftApp {
         if target != WorkflowStep::Cases {
             // Sincronizar desde Etapa 1 únicamente al venir de Casos o si no hay caso activo
             if self.step == WorkflowStep::Cases || self.active_case.is_none() {
-                if let Some(c) = &self.case_panel.current_case {
-                    if let Ok(reloaded) = self.case_manager.load_case(&c.case_id) {
-                        self.active_case = Some(reloaded);
-                    } else {
-                        self.active_case = Some(c.clone());
-                    }
+                if let Some(c) = self
+                    .case_panel
+                    .ensure_draft_materialized_for_navigation(&self.case_manager)
+                {
+                    self.active_case = Some(c);
+                    self.design_panel.loaded_case_id = None;
+                    self.bridge_sculpt_panel.loaded_case_id = None;
                 }
             }
             let Some(case_clone) = self.active_case.clone() else {
@@ -978,9 +1361,9 @@ impl ApexDentalCraftApp {
                 WorkflowStep::BridgeSculpt => {
                     self.bridge_sculpt_panel.load_case(&case_clone, &self.case_manager, false);
                     self.status_message = tr(
-                        "Paso 5 (Puente Final): Esculpido libre y Morphing 3D sobre el puente unido con conectores antes de exportar.",
-                        "Step 5 (Final Bridge): Free sculpting, 3D Morphing & Smart Tools on the single united bridge prior to CAM export.",
-                        "Etapa 5 (Ponte Final): Escultura livre, Morphing 3D e ferramentas inteligentes na ponte unida antes da exportação.",
+                        "Paso 5 (Diseño Libre): Ajusta Cutback, Núcleo Anatómico y Puentes Unidos con Morphing y Esculpido libre antes de exportar.",
+                        "Step 5 (Free Design): Refine Cutback, Anatomical Cores & United Bridges with free Morphing and Sculpting prior to CAM export.",
+                        "Etapa 5 (Desenho Livre): Ajuste Cutback, Núcleo Anatômico e Pontes Unidas com Morphing e Escultura livre antes de exportar.",
                     ).to_string();
                 }
                 WorkflowStep::Export => {
@@ -994,8 +1377,12 @@ impl ApexDentalCraftApp {
                 WorkflowStep::Cases | WorkflowStep::StlViewer => {}
             }
         } else {
+            self.flush_active_step_to_disk();
             self.case_panel.refresh_cases(&self.case_manager);
             self.library_manager.refresh_libraries();
+            if let Some(cur) = self.active_case.clone() {
+                self.case_panel.set_active_case(cur);
+            }
         }
         self.step = target;
     }
@@ -1041,7 +1428,7 @@ impl ApexDentalCraftApp {
         };
 
         if did_undo {
-            self.status_message = format!("↶ {} {} (Ctrl + Z).", tr("Deshacer ejecutado en Módulo", "Undo applied in Module", "Desfazer executado no Módulo"), self.step as usize + 1);
+            self.status_message = format!("↺ {} {} (Ctrl + Z).", tr("Deshacer ejecutado en Módulo", "Undo applied in Module", "Desfazer executado no Módulo"), self.step as usize + 1);
         } else {
             self.status_message = tr(
                 "No hay más operaciones recientes para deshacer en este módulo.",
@@ -1050,10 +1437,67 @@ impl ApexDentalCraftApp {
             ).to_string();
         }
     }
+
+    pub fn trigger_global_redo(&mut self) {
+        let did_redo = match self.step {
+            WorkflowStep::Viewer => {
+                if let Some(case) = &mut self.active_case {
+                    self.viewer_panel.redo(case, &self.case_manager)
+                } else {
+                    false
+                }
+            }
+            WorkflowStep::Margin => {
+                if let Some(case) = &mut self.active_case {
+                    self.margin_panel.redo(case, &self.case_manager)
+                } else {
+                    false
+                }
+            }
+            WorkflowStep::Design => {
+                if let Some(case) = &mut self.active_case {
+                    self.design_panel.redo(case, &self.case_manager)
+                } else {
+                    false
+                }
+            }
+            WorkflowStep::BridgeSculpt => {
+                if let Some(case) = &self.active_case {
+                    self.bridge_sculpt_panel.redo(case, &self.case_manager)
+                } else {
+                    false
+                }
+            }
+            WorkflowStep::Cases | WorkflowStep::Export | WorkflowStep::StlViewer => false,
+        };
+
+        if did_redo {
+            self.status_message = format!(
+                "↻ {} {} (Ctrl + Y).",
+                tr("Rehacer ejecutado en Módulo", "Redo applied in Module", "Refazer executado no Módulo"),
+                self.step as usize + 1
+            );
+        } else {
+            self.status_message = tr(
+                "No hay operaciones para rehacer en este módulo.",
+                "No actions to redo in this module.",
+                "Não há ações para refazer neste módulo.",
+            ).to_string();
+        }
+    }
 }
 
 impl eframe::App for ApexDentalCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tablet_snapshot = self.tablet_manager.begin_frame(
+            ctx,
+            self.settings.tablet_enabled,
+            self.settings.tablet_pressure_curve,
+        );
+        self.viewer_panel.tablet_state = self.tablet_snapshot.clone();
+        self.design_panel.tablet_state = self.tablet_snapshot.clone();
+        self.bridge_sculpt_panel.tablet_state = self.tablet_snapshot.clone();
+
         // Arrastrar y soltar archivos de escena, proyectos dentales o mallas 3D (.apexscene/.dentalProject/.dentalCAD/.stl/.obj/.ply/.eoff/.off)
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1075,25 +1519,51 @@ impl eframe::App for ApexDentalCraftApp {
                 self.open_portable_dental_case_path(&ext_p);
             } else {
                 self.status_message = self.stl_viewer_panel.open_files(&dropped_paths);
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.stl_files = dropped_paths.clone();
+                    tab.scene_path = None;
+                }
                 self.step = WorkflowStep::StlViewer;
             }
         }
 
-        // Atajo global Ctrl + Z (cuando ningún campo de texto tiene el foco de teclado)
-        let ctrl_z = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
-        if ctrl_z && !ctx.wants_keyboard_input() {
-            self.trigger_global_undo();
+        // Atajos globales Ctrl + Z (Deshacer) y Ctrl + Y / Ctrl + Shift + Z (Rehacer)
+        let (ctrl_z, ctrl_redo) = ctx.input(|i| {
+            let z = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+            let redo = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
+                || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z));
+            (z, redo)
+        });
+        if !ctx.wants_keyboard_input() {
+            if ctrl_z {
+                self.trigger_global_undo();
+            } else if ctrl_redo {
+                self.trigger_global_redo();
+            }
         }
 
+        // Sincronizar título y estado de la pestaña activa antes de dibujar la barra superior
+        self.sync_active_tab_metadata();
+        let tb_tabs = self.title_bar_tabs();
+
         // ==================================================================
-        // BARRA DE TÍTULO DE VENTANA: Actualizaciones + Discord + Donar (Ko-fi) + Minimizar / Expandir / Cerrar
+        // BARRA DE TÍTULO DE VENTANA: Pestañas de casos/escenas + Actualizaciones + Discord + Donar (Ko-fi) + Controles
         // ==================================================================
-        if theme::show_custom_window_title_bar_with_updater(
+        let tb_events = theme::show_custom_window_title_bar_full(
             ctx,
             self.app_icon_tex.as_ref(),
             "APEX DENTALCRAFT",
+            &tb_tabs,
             Some(&self.updater),
-        ) {
+        );
+        if tb_events.new_tab_clicked {
+            self.open_new_workspace_tab();
+        } else if let Some(close_id) = tb_events.close_tab {
+            self.close_workspace_tab(close_id);
+        } else if let Some(switch_id) = tb_events.switch_tab {
+            self.activate_workspace_tab(switch_id);
+        }
+        if tb_events.update_clicked {
             self.show_updater_modal = true;
             if matches!(
                 self.updater.snapshot().phase,
@@ -1148,10 +1618,10 @@ impl eframe::App for ApexDentalCraftApp {
 
                     ui.add_space(8.0);
 
-                    let has_bridge = self
+                    let has_free_design = self
                         .active_case
                         .as_ref()
-                        .map(|c| c.has_bridge())
+                        .map(|c| c.needs_free_design_stage())
                         .unwrap_or(false);
                     let waxup_only = self
                         .active_case
@@ -1164,8 +1634,8 @@ impl eframe::App for ApexDentalCraftApp {
                         (WorkflowStep::Margin, tr("3. Margen", "3. Margin", "3. Término")),
                         (WorkflowStep::Design, tr("4. Diseño", "4. Design", "4. Desenho")),
                     ];
-                    if has_bridge {
-                        steps.push((WorkflowStep::BridgeSculpt, tr("5. Puente Final", "5. Final Bridge", "5. Ponte Final")));
+                    if has_free_design {
+                        steps.push((WorkflowStep::BridgeSculpt, tr("5. Diseño Libre", "5. Free Design", "5. Desenho Livre")));
                         steps.push((WorkflowStep::Export, tr("6. Exportar", "6. Export", "6. Exportar")));
                     } else {
                         steps.push((WorkflowStep::Export, tr("5. Exportar", "5. Export", "5. Exportar")));
@@ -1239,7 +1709,7 @@ impl eframe::App for ApexDentalCraftApp {
                         ui.add_space(4.0);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("↶ Ctrl+Z").strong().size(11.0).color(theme::text_primary()))
+                                egui::Button::new(RichText::new("↺ Ctrl+Z").strong().size(11.0).color(theme::text_primary()))
                                     .fill(theme::bg_card())
                                     .stroke(Stroke::new(1.0_f32, theme::accent_purple()))
                                     .corner_radius(CornerRadius::same(6)),
@@ -1312,6 +1782,22 @@ impl eframe::App for ApexDentalCraftApp {
                         self.design_panel.loaded_case_id = None;
                         self.bridge_sculpt_panel.loaded_case_id = None;
                     }
+                    CasePanelAction::OrderReset {
+                        updated_case,
+                        message,
+                    } => {
+                        self.active_case = updated_case;
+                        self.design_panel.loaded_case_id = None;
+                        self.bridge_sculpt_panel.loaded_case_id = None;
+                        if self.active_case.is_none() {
+                            if let Some(tab) = self.active_tab_mut() {
+                                tab.case_id = None;
+                                tab.active_tooth = None;
+                                tab.title = tr("Sin título", "Untitled", "Sem título").to_string();
+                            }
+                        }
+                        self.status_message = message;
+                    }
                     CasePanelAction::OpenInViewer(c) => {
                         self.active_case = Some(c);
                         self.switch_step(WorkflowStep::Viewer);
@@ -1329,6 +1815,10 @@ impl eframe::App for ApexDentalCraftApp {
                             let _ = self.stl_viewer_panel.open_external_scene(&scene_path);
                         } else {
                             let _ = self.stl_viewer_panel.open_apex_scene(&scene_path);
+                        }
+                        if let Some(tab) = self.active_tab_mut() {
+                            tab.scene_path = Some(scene_path.clone());
+                            tab.stl_files.clear();
                         }
                         self.step = WorkflowStep::StlViewer;
                         self.status_message = format!(
@@ -1353,6 +1843,17 @@ impl eframe::App for ApexDentalCraftApp {
                         .viewer_panel
                         .ui(ctx, &mut case, &self.case_manager, &self.renderer);
                     self.active_case = Some(case);
+                    if self.viewer_panel.model_colors_dirty {
+                        self.viewer_panel.model_colors_dirty = false;
+                        self.settings.model_color_mandible =
+                            self.viewer_panel.color_for_arch("mandible");
+                        self.settings.model_color_maxilla =
+                            self.viewer_panel.color_for_arch("maxilla");
+                        self.settings.model_color_bite = self.viewer_panel.color_for_arch("bite");
+                        self.apply_settings_everywhere();
+                        let _ = self.settings.save_to_root(&self.case_manager.root_dir);
+                    }
+                    self.sync_tablet_quick_toggles();
                     match act {
                         ViewerAction::None => {}
                         ViewerAction::ProceedToMargin => self.switch_step(WorkflowStep::Margin),
@@ -1384,15 +1885,24 @@ impl eframe::App for ApexDentalCraftApp {
                         &self.renderer,
                     );
                     self.active_case = Some(case);
+                    if self.design_panel.custom_restoration_color_all_applied
+                        && self.design_panel.custom_restoration_color_all
+                            != self.settings.custom_restoration_color
+                    {
+                        self.settings.custom_restoration_color =
+                            self.design_panel.custom_restoration_color_all;
+                        let _ = self.settings.save_to_root(&self.case_manager.root_dir);
+                    }
+                    self.sync_tablet_quick_toggles();
                     match act {
                         DesignAction::None => {}
                         DesignAction::ProceedToExport => {
-                            let has_bridge = self
+                            let needs_free = self
                                 .active_case
                                 .as_ref()
-                                .map(|c| c.has_bridge())
+                                .map(|c| c.needs_free_design_stage())
                                 .unwrap_or(false);
-                            if has_bridge {
+                            if needs_free {
                                 self.switch_step(WorkflowStep::BridgeSculpt);
                             } else {
                                 self.switch_step(WorkflowStep::Export);
@@ -1409,6 +1919,7 @@ impl eframe::App for ApexDentalCraftApp {
                         .bridge_sculpt_panel
                         .ui(ctx, &mut case, &self.case_manager, &self.renderer);
                     self.active_case = Some(case);
+                    self.sync_tablet_quick_toggles();
                     match act {
                         BridgeSculptAction::None => {}
                         BridgeSculptAction::ReturnToDesign => self.switch_step(WorkflowStep::Design),

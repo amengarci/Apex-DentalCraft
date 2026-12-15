@@ -3,8 +3,8 @@
   "project": {
     "name": "Apex DentalCraft",
     "tagline": "Native Rust / OpenGL Dental CAD/CAM Suite & 3D Mesh Viewer",
-    "version": "0.6.6",
-    "updated_at": "2026-12-06",
+    "version": "0.6.7",
+    "updated_at": "2026-12-15",
     "edition": "Rust 2021 + OpenGL 3.3 Core (glow) + parry3d BVH",
     "license": "GPL-3.0",
     "offline_first": true,
@@ -24,8 +24,8 @@
       "arch": "x86_64",
       "package_format": "zip",
       "supported_update_archives": [".zip", ".7z"],
-      "release_asset": "0.6.6_ApexDentalCraft_Portable_USB.zip",
-      "size_mb": 26.29,
+      "release_asset": "0.6.7_ApexDentalCraft_Portable_USB.zip",
+      "size_mb": 26.56,
       "binaries": [
         "ApexDentalCraft.exe",
         "Apex3DViewer.exe",
@@ -38,8 +38,8 @@
       "arch": "x86_64",
       "package_format": "AppImage",
       "supported_update_archives": [".AppImage"],
-      "release_asset": "ApexDentalCraft-0.6.6-x86_64.AppImage",
-      "size_mb": 30.65,
+      "release_asset": "ApexDentalCraft-0.6.7-x86_64.AppImage",
+      "size_mb": 30.9,
       "binaries": [
         "apex-dentalcraft",
         "apex-3d-viewer",
@@ -52,8 +52,8 @@
       "arch": "aarch64",
       "package_format": "zip (.app bundle)",
       "supported_update_archives": [".zip", ".tar.gz", ".dmg"],
-      "release_asset": "ApexDentalCraft-0.6.6-macOS-arm64.zip",
-      "size_mb": 25.16,
+      "release_asset": "ApexDentalCraft-0.6.7-macOS-arm64.zip",
+      "size_mb": 25.39,
       "bundle": "ApexDentalCraft.app",
       "binaries": [
         "Contents/MacOS/apex-dentalcraft",
@@ -101,19 +101,20 @@
       "id": 1,
       "name": "Cases & FDI Odontogram",
       "highlights": [
-        "Multi-unit restorations (Crowns, Bridges, Pontics, Veneers, Inlays, Onlays, Copings, Diagnostic Wax-Up)",
-        "Implant crown screw-channel toggle per unit",
+        "Multi-unit restorations (Crowns, Anatomical Cores, Bridges, Pontics, Veneers, Inlays, Onlays, Copings, Diagnostic Wax-Up)",
+        "Anterior crown Cutback toggle (for porcelain layering over zirconia/frameworks) alongside Implant screw-channel toggle per unit",
         "7 clinical CAD/CAM material presets & VITA shades",
-        "Portable USB mode (portable.flag) & project/scene import"
+        "Portable USB mode (portable.flag), project/scene import, multi-case title-bar tabs & Reset Complete Order button with safety confirmation dialog"
       ]
     },
     {
       "id": 2,
       "name": "3D Model Prep, Trimming & Occlusion Alignment",
       "highlights": [
-        "Interactive free-plane trimming and solid/hollow 1-3 mm printable base builder",
-        "3D Occlusion Alignment Gizmo with micro-steps, auto-optimization, undo & persistence",
-        "Real scan color toggle for PLY, OBJ and textured EOFF"
+        "Interactive 3D Clip Plane Gizmo (vertical move arrow + Tilt X/Y knobs) with live millimeter displacement readout for upper & lower arches",
+        "Auto-advance trimming workflow: switches automatically to the opposing arch, auto-inverts the plane, and auto-closes once both arches are trimmed",
+        "Unified Printable Base + Hollow (1-3 mm) builder & Reset Model button with safety confirmation dialog",
+        "3D Occlusion Alignment Gizmo, Floating Model Color Menu, 100% default mesh opacity & subtle bottom-center Undo/Redo circular vector arrows"
       ]
     },
     {
@@ -122,64 +123,90 @@
       "highlights": [
         "Magnetic cervical margin tracing with live undercut & collar validation",
         "Free manual 3D insertion axis dragging with real-time undercut map",
-        "Auto-axis optimization & set-axis-from-view"
+        "Auto-axis optimization, set-axis-from-view & subtle bottom-center Undo/Redo arrows"
       ]
     },
     {
       "id": 4,
       "name": "Crown / Restoration CAD Design & Sculpting",
       "highlights": [
-        "Isotropic watertight crown generation, cement gap, ramp, bur drill compensation & marginal bevel",
-        "3D placement gizmo, local morphing, smooth/add/remove/pinch brushes & 5 Smart Tools",
-        "Diagnostic Wax-Up chain placement & bilateral symmetry",
-        "Implant chimney perforation & editable bridge connectors",
-        "True scan color toggle in transparency menu"
+        "High-resolution conforming coronal subdivision preserving library occlusal grooves & fissures alongside exact watertight intaglio & cervical bevel",
+        "Continuous triangle intaglio collider sculpting (Agregar builds cervical emergence without pinches; unstoppable Suavizar smooths marginal overhangs & cervical ridges with fine dab spacing, silhouette-tolerant picking, topological reload separation & exterior 3-ring halo fold repairer)",
+        "3D placement gizmo, local morphing, smooth/add/remove/pinch brushes with graphics tablet pressure sensitivity, 5 Smart Tools & subtle bottom-center Undo/Redo arrows",
+        "Diagnostic Wax-Up chain placement, bilateral symmetry, implant chimney perforation & editable bridge connectors",
+        "Custom finish color menu popup (apply to all units or selected tooth only) & true scan color toggle"
       ]
     },
     {
       "id": 5,
-      "name": "Final Bridge Sculpting",
+      "name": "Free Design (Cutback, Anatomical Cores & Bridges)",
       "highlights": [
-        "Topological bridge union preserving crown anatomy without voxel blur",
-        "Dedicated post-union sculpting, morphing & smoothing"
+        "Unified post-design refinement module automatically activated for Anterior Cutback crowns, Anatomical Cores, Bridges, or multi-process combinations",
+        "Watertight anterior vestibular/incisal Cutback with protected lingual collar & smooth Anatomical Core reduction with live depth and Suavizado (0%-100%) sliders",
+        "Crisp topological bridge union preserving crown anatomy, full free sculpting/morphing/Smart Tools, custom Color Menu & Undo/Redo arrows"
       ]
     },
     {
       "id": 6,
       "name": "CAM Export & Self-Contained Scene",
       "highlights": [
+        "Full 3D scene visualization by default showing both upper and lower models alongside all active restorations with per-layer visibility and opacity controls",
         "Watertightness, volume, manifold & fold audit",
-        "Exports .apexscene, STL/OBJ restorations, working die, antagonist, bite & lab sheet"
+        "Exports .apexscene, STL/OBJ restorations (including Cutback, Anatomical Core & fused bridges), working die, antagonist, bite & lab sheet"
       ]
     },
     {
       "id": 7,
       "name": "Apex 3D Viewer (Integrated & Standalone)",
       "highlights": [
-        "Multi-mesh & multi-scene viewer for STL/OBJ/PLY/EOFF/OFF and dental scenes/projects",
+        "Multi-mesh & multi-scene viewer for STL/OBJ/PLY/EOFF/OFF and dental scenes/projects with 100% default mesh opacity",
         "Wall-thickness, occlusal distance, die clearance, undercut & curvature color maps",
-        "GPU cross-section plane, 3D ruler, angle goniometer & PNG snapshots"
+        "GPU cross-section plane, 3D ruler, angle goniometer, PNG snapshots & selectable camera presets"
       ]
     },
     {
       "id": 8,
-      "name": "Auto-Updater & System Integration",
+      "name": "Workspace UX, Camera Presets, Auto-Updater & System Integration",
       "highlights": [
-        "Title bar buttons for Auto-Update, Discord & Ko-fi Donate",
-        "Automatic OS/architecture package detection (Windows Portable .zip/.7z, Linux AppImage, macOS ARM64)",
-        "Auto-save active work, download with progress, extract preserving Casos/Librerias/settings.json, cleanup temp files & auto-restart",
-        "Transparent 3D file thumbnails on Windows (Apex3DThumb.dll) & Linux (apex-3d-thumb)"
+        "Multi-case / multi-scene tabs directly in custom window title bar alongside Auto-Update, Discord & Ko-fi Donate",
+        "Vertically resizable floating CAD module windows with uniform width lock & double-click auto-height reset",
+        "Selectable 3D camera navigation presets in Settings: Apexcraft (default), Exocraft & Shapecraft",
+        "Plug-and-play graphics tablet & pen pressure compatibility (Windows Ink WM_POINTER/PT_PEN HID subclass without extra drivers, GetPointerPenInfoHistory, Linux/macOS pen touch events, dynamic wintab32.dll WinTab) with whisper-touch progressive curve (0.40-2.20), Strength/Radius modulation & in-place pressure ramp, quick brush toggles, Settings live meter & stylus 3D navigation (Alt+Pen / Space+Pen / Ctrl+Alt+Pen)",
+        "Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z and subtle bottom-center Undo/Redo controls across Modules 2-5",
+        "Automatic OS/architecture package detection (Windows Portable .zip/.7z, Linux AppImage, macOS ARM64) & transparent 3D file thumbnails"
       ]
     }
   ],
   "verification": {
-    "apex_dentalcraft_tests_passed": 58,
+    "apex_dentalcraft_tests_passed": 63,
     "apex_dentalcraft_tests_failed": 0,
     "thumb_shell_ext_tests_passed": 2,
     "thumb_shell_ext_tests_failed": 0,
     "compiler_warnings": 0
   },
   "changelog": [
+    {
+      "version": "0.6.7",
+      "date": "2026-12-15",
+      "summary": "Veneer placement/intaglio/min-thickness/HD overhaul with roller-coaster margin containment, unstoppable continuous-surface margin sculpting (Agregar & Suavizar with fine dab spacing, silhouette picking & exterior 3-ring halo fold repairer), plug-and-play Windows Ink (WM_POINTER without extra drivers) + WinTab graphics tablet pressure & whisper-touch curve, Anterior Cutback, smooth Anatomical Cores, unified Module 5 (Free Design), HD library groove preservation, pure-mesh preservation across Module 2 color edits, full 2-model+restorations Export view, subtle Undo/Redo buttons in Modules 2-5, 3D Clip Plane Gizmo with auto-advance/invert/close, unified Base+Hollow, Reset dialogs, 100% default viewer opacity, title-bar tabs, custom Color Menus, vertical window resize, and camera presets.",
+      "changes": [
+        "Unified aesthetic Veneers (Carillas) onto the 3D spherical Crown adaptation engine with ultra-fine veneer defaults (0.01 mm bevel, 25 deg emergence, 0.35 mm min thickness, 0.030 mm cement gap, 0.50 mm margin band, exact 100% Minimum Thickness enclosure, zero palatal wrap, HD 1-to-4 detail) plus structured out_grid s-graded 2D margin containment, bottom-up monotone Z envelope and exact +Z Min Thickness floor eliminating lateral mushroom overhangs on undulating roller-coaster margins; also removed the bulky horizontal protection bevel on Crowns (ultra-fine 0.02 mm / 28 deg flush S-curve cervical emergence).",
+        "Upgraded cervical margin sculpting in Modules 2, 4 & 5: Agregar queries the continuous intaglio triangle collider (full MeshCollider) to build cervical emergence directly above the locked margin without pinching or overhanging steps; Suavizar never freezes near marginal overhangs and uses interior_intaglio_collider, whisper-touch micro-smoothing, fine Smooth dab spacing (0.02-0.09 mm), silhouette-tolerant picking, topological 2-component reload classification and exterior 3-ring halo fold repairer (unfold_local_creases).",
+        "Added plug-and-play graphics tablet & pen pressure compatibility across Wacom tablets (including driverless One by Wacom HID Pen) and compatible styluses: supports native Windows Ink WM_POINTER/PT_PEN subclass with GetPointerPenInfoHistory, cross-platform pen touch events (macOS/Linux), and dynamic runtime wintab32.dll (WinTab), whisper-touch progressive pressure response (starting softly near 1.8% at light touch with in-place pressure ramp), adjustable response curve (0.40-2.20), quick P->Strength/P->Radius toggles in Modules 2/4/5, dynamic cursor feedback, a live pressure meter in Settings, and ergonomic stylus 3D viewport navigation (Alt+Pen Orbit, Space+Pen Pan, Ctrl+Alt+Pen Zoom).",
+        "Added anterior crown Cutback option beside Implant screw-channel in Module 1 (for ceramic layering on #13-#23 / #43-#33 with protected palatal/lingual collar), Anatomical Core ('Núcleo Anatómico') process selection, and a Reset Complete Order button with a safety confirmation dialog (keep raw scans or reset completely blank).",
+        "Upgraded Module 5 into unified '5. Diseño Libre' (Free Design) between Design and Export: automatically activates for bridges, anterior Cutback crowns, Anatomical Cores, or combined multi-process cases, with live depth/collar controls, full sculpting/morphing/Smart Tools, and watertight CAM export.",
+        "Added multi-pass organic smoothing and an interactive Suavizado (0%-100%) slider for Anatomical Core reductions in Module 5 (Diseño Libre), eliminating sharp corners while preserving watertight manifold integrity.",
+        "Preserved the pure/trimmed design mesh (_trimmed) across Modules 3, 4, and 5 after visiting Module 2 (2. Modelo 3D) to change model colors or visuals, with automatic _trimmed disk recovery and zero stale overwrite from Module 1.",
+        "Set the Export module (Exportar) to display the complete 3D scene by default — both mandible and maxilla models alongside all active restorations — with per-layer visibility and opacity sliders.",
+        "Implemented conforming 1-to-4 coronal subdivision with direct HD library re-projection during margin adaptation so developmental grooves and occlusal fissures remain crisp (~32K-36K watertight triangles) while preserving exact intaglio fit and cervical bevel.",
+        "Added subtle bottom-center Undo and Redo circular vector arrow buttons across Modules 2, 3, 4, and 5 alongside global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z shortcuts.",
+        "Upgraded Module 2 with an interactive 3D Clip Plane Gizmo (vertical arrow + Tilt X/Y knobs) showing live millimeter displacement for upper and lower arches, automatic arch switching with plane inversion and auto-close after trimming both arches, unified Solid/Hollow (1-3 mm) base creation, and a Reset Model button with a safety confirmation dialog.",
+        "Set default 3D mesh opacity to 100% across Module 2 and standalone Apex 3D Viewer.",
+        "Fixed Anatomical Core workflow: process, material and shade changes in Module 1 now apply live to the selected units, and navigating after a Reset Order materializes the selected unit with the chosen process (activating 5. Free Design).",
+        "Fixed off-die stretched crowns: a tooth preview positioned away from the margin (e.g. placed before tracing the margin line) is automatically recentered onto the die before adaptation, and previously corrupted stretched designs are discarded on load.",
+        "Added multi-case / multi-scene workspace tabs in the top title bar, Custom Color Menu popups in Modules 2, 4 & 5, vertical bottom-grip resizing for all floating CAD windows, and selectable 3D camera presets (Apexcraft, Exocraft, Shapecraft)."
+      ]
+    },
     {
       "version": "0.6.6",
       "date": "2026-12-06",
