@@ -1,5 +1,5 @@
-//! Módulo 5 (Flujo de Puentes estilo 3Shape): Esculpido Libre, Morphing 3D
-//! y Herramientas Inteligentes sobre el Puente Unido con Conectores antes de Exportar.
+//! Módulo 5 (**Diseño Libre**): Esculpido Libre, Morphing 3D, Herramientas Inteligentes,
+//! Cutback en coronas anteriores, Reducción a Núcleo Anatómico y Puentes Unidos antes de Exportar.
 
 use crate::core::case_manager::{BridgeConnectorConfig, CaseManager, DentalCase};
 use crate::core::i18n::tr;
@@ -7,7 +7,8 @@ use crate::core::settings::AppSettings;
 use crate::geometry::connector::{
     compute_cross_section_area_mm2, compute_profile_dimensions_mm, fuse_bridge_watertight,
 };
-use crate::geometry::margin::{build_tube_mesh, build_uv_sphere};
+use crate::geometry::crown::{CrownDesigner, ReductionMode};
+use crate::geometry::margin::build_tube_mesh;
 use crate::geometry::mesh::{build_orthonormal_basis, CamAudit, MeshCollider, TriMeshData};
 use crate::geometry::sculpt::{CrownSculptor, MorphSession, SculptMode, SculptStrokeCache};
 use crate::geometry::smart_tools::SmartToolsEngine;
@@ -43,6 +44,7 @@ pub enum BridgeToolMode {
 pub struct BridgeGroupRuntime {
     pub fdis: Vec<i32>,
     pub pontic_zones: Vec<(Vec3, f32)>,
+    pub is_bridge: bool,
     pub label: String,
     pub file_tag: String,
     pub connector_summary: Vec<String>,
@@ -67,9 +69,20 @@ pub struct BridgeSculptPanelState {
     pub brush_strength_mm: f32,
     pub morph_radius_mm: f32,
     pub morph_normal_only: bool,
+    pub tablet_state: crate::core::tablet::TabletFrameSnapshot,
+    pub tablet_enabled: bool,
+    pub tablet_pressure_strength: bool,
+    pub tablet_pressure_radius: bool,
+    pub tablet_settings_dirty: bool,
     pub smart_occ_clearance_mm: f32,
     pub smart_gingival_offset_mm: f32,
     pub color_mode: CrownColorMode,
+    pub custom_color_popup_open: bool,
+    pub custom_color_scope_all: bool,
+    pub custom_bridge_color_all: [f32; 3],
+    pub custom_bridge_colors: std::collections::BTreeMap<usize, [f32; 3]>,
+    pub model_color_mandible: [f32; 3],
+    pub model_color_maxilla: [f32; 3],
     pub clinical_analysis: ClinicalAnalysisMode,
     pub analysis_scope: AnalysisScope,
     pub proximity_range_mm: f32,
@@ -92,6 +105,7 @@ pub struct BridgeSculptPanelState {
     pub drag_start_pos: Pos2,
     pub is_sculpting: bool,
     pub last_sculpt_pt: Option<Vec3>,
+    pub last_sculpt_pressure: f32,
     pub stroke_adjacency: Option<Vec<Vec<usize>>>,
     pub sculpt_cache: Option<SculptStrokeCache>,
     pub sculpt_dab_count: usize,
@@ -99,6 +113,7 @@ pub struct BridgeSculptPanelState {
     pub cursor_rev: u64,
 
     pub undo_stack: Vec<(usize, TriMeshData)>,
+    pub redo_stack: Vec<(usize, TriMeshData)>,
     pub loaded_case_id: Option<String>,
     pub loaded_sig: u64,
 }
@@ -118,9 +133,20 @@ impl Default for BridgeSculptPanelState {
             brush_strength_mm: 0.14,
             morph_radius_mm: 2.60,
             morph_normal_only: false,
+            tablet_state: crate::core::tablet::TabletFrameSnapshot::default(),
+            tablet_enabled: true,
+            tablet_pressure_strength: true,
+            tablet_pressure_radius: false,
+            tablet_settings_dirty: false,
             smart_occ_clearance_mm: 0.00,
             smart_gingival_offset_mm: 0.00,
             color_mode: CrownColorMode::Ceramic,
+            custom_color_popup_open: false,
+            custom_color_scope_all: true,
+            custom_bridge_color_all: [0.96, 0.94, 0.87],
+            custom_bridge_colors: std::collections::BTreeMap::new(),
+            model_color_mandible: [0.94, 0.89, 0.81],
+            model_color_maxilla: [0.85, 0.80, 0.89],
             clinical_analysis: ClinicalAnalysisMode::None,
             analysis_scope: AnalysisScope::AllRestorations,
             proximity_range_mm: 1.20,
@@ -141,12 +167,14 @@ impl Default for BridgeSculptPanelState {
             drag_start_pos: Pos2::ZERO,
             is_sculpting: false,
             last_sculpt_pt: None,
+            last_sculpt_pressure: 0.0,
             stroke_adjacency: None,
             sculpt_cache: None,
             sculpt_dab_count: 0,
             hover_cursor_3d: None,
             cursor_rev: 1,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             loaded_case_id: None,
             loaded_sig: 0,
         }
@@ -258,6 +286,16 @@ impl BridgeSculptPanelState {
         self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
         self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
         self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
+        self.tablet_enabled = settings.tablet_enabled;
+        self.tablet_pressure_strength = settings.tablet_pressure_strength;
+        self.tablet_pressure_radius = settings.tablet_pressure_radius;
+        self.model_color_mandible = settings.model_color_mandible;
+        self.model_color_maxilla = settings.model_color_maxilla;
+        if self.color_mode != CrownColorMode::Custom {
+            self.custom_bridge_color_all = settings.custom_restoration_color;
+        }
         self.op_bridge = settings.stage4_restoration_opacity;
         self.op_model = settings.stage4_model_opacity;
         self.vis_antagonist = settings.stage4_show_antagonist;
@@ -275,6 +313,19 @@ impl BridgeSculptPanelState {
             h ^= (c.tooth_a as u64) | ((c.tooth_b as u64) << 16);
             h = h.wrapping_mul(1099511628211);
             h ^= c.thickness_scale.to_bits() as u64;
+        }
+        for (&fdi, u) in &case.restorations {
+            h ^= (fdi as u64)
+                ^ ((u.is_cutback() as u64) << 8)
+                ^ ((u.is_anatomical_core() as u64) << 9);
+            h = h.wrapping_mul(1099511628211);
+            h ^= u.cutback_depth_mm.to_bits() as u64;
+            h = h.wrapping_mul(1099511628211);
+            h ^= u.cutback_lingual_collar_mm.to_bits() as u64;
+            h = h.wrapping_mul(1099511628211);
+            h ^= u.core_reduction_mm.to_bits() as u64;
+            h = h.wrapping_mul(1099511628211);
+            h ^= u.core_smooth_strength.to_bits() as u64;
         }
         h
     }
@@ -457,7 +508,7 @@ impl BridgeSculptPanelState {
         let mut is_ext = vec![true; n];
         let mut is_margin_rim = vec![false; n];
         let mut thick = vec![1.5_f32; n];
-        let margin_seg_r2 = 0.038_f32 * 0.038_f32;
+        let margin_seg_r2 = 0.018_f32 * 0.018_f32;
 
         for (i, &p) in bridge.positions.iter().enumerate() {
             let mut near_margin = false;
@@ -473,9 +524,9 @@ impl BridgeSculptPanelState {
                 }
                 let rel = p - z.center;
                 let h = rel.dot(z.axis);
-                // Exclude the outer 0.055 mm margin rim band from `inside_abutment_die` so gingival
+                // Exclude the outer 0.025 mm margin rim band from `inside_abutment_die` so gingival
                 // connector undersides and cervical bevels right next to the margin are never locked.
-                if d2_seg > 0.055 * 0.055 && h >= z.min_h - 0.12 {
+                if d2_seg > 0.025 * 0.025 && h >= z.min_h - 0.12 {
                     let p2 = Vec2::new(rel.dot(z.u), rel.dot(z.v));
                     let p2_len = p2.length();
                     if p2_len * p2_len <= z.max_r_xy_sq {
@@ -554,6 +605,7 @@ impl BridgeSculptPanelState {
         self.loaded_sig = Self::compute_case_sig(case);
         self.smart_occ_clearance_mm = case.design_params.occlusal_contact_offset_mm;
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.morph_session = None;
         self.morph_cursor_3d = None;
         self.is_sculpting = false;
@@ -598,6 +650,128 @@ impl BridgeSculptPanelState {
 
         for group in case.connected_bridge_groups() {
             if group.len() < 2 {
+                // Piezas individuales que requieren Diseño Libre: Cutback anterior o Núcleo Anatómico
+                let Some(&fdi) = group.first() else {
+                    continue;
+                };
+                let Some(unit) = case.restorations.get(&fdi) else {
+                    continue;
+                };
+                if !unit.is_cutback() && !unit.is_anatomical_core() {
+                    continue;
+                }
+                let Some(src_path) = resolve_unit_design_path(case, case_manager, fdi) else {
+                    continue;
+                };
+                let Ok(mut src_mesh) = TriMeshData::load_from_path(&src_path) else {
+                    continue;
+                };
+                if src_mesh.is_empty() {
+                    continue;
+                }
+                let fdi_tag = fdi.to_string();
+                let final_path = design_dir.join(format!("freedesign_{}_final.stl", fdi_tag));
+                let mpts: Vec<Vec3> = unit
+                    .margin_points
+                    .iter()
+                    .map(|p| Vec3::from_array(*p))
+                    .collect();
+                let u_ax = Vec3::from_array(unit.insertion_axis);
+
+                let mut free_mesh = if !force_refuse
+                    && is_final_bridge_up_to_date(&final_path, std::slice::from_ref(&src_path))
+                {
+                    TriMeshData::load_from_path(&final_path).unwrap_or_default()
+                } else {
+                    TriMeshData::default()
+                };
+
+                if free_mesh.is_empty() {
+                    if mpts.len() >= 4 {
+                        Self::classify_bridge_external_vertices_with_col_and_axes(
+                            &mut src_mesh,
+                            prep_col.as_ref(),
+                            &[(mpts.clone(), Some(u_ax))],
+                        );
+                    }
+                    let mode = if unit.is_anatomical_core() {
+                        ReductionMode::AnatomicalCore {
+                            depth_mm: unit.core_reduction_mm,
+                            smooth_strength: unit.core_smooth_strength,
+                        }
+                    } else {
+                        ReductionMode::AnteriorCutback {
+                            depth_mm: unit.cutback_depth_mm,
+                            lingual_collar_mm: unit.cutback_lingual_collar_mm,
+                            is_upper: matches!(fdi / 10, 1 | 2),
+                            fdi,
+                        }
+                    };
+                    free_mesh = CrownDesigner::apply_anatomical_reduction(
+                        &src_mesh,
+                        prep_col.as_ref(),
+                        &mpts,
+                        u_ax,
+                        unit.design_params.min_thickness_mm,
+                        mode,
+                    );
+                    if !free_mesh.is_empty() {
+                        let _ = std::fs::create_dir_all(&design_dir);
+                        let _ = free_mesh.save_stl_binary(&final_path);
+                    }
+                }
+                if free_mesh.is_empty() {
+                    continue;
+                }
+                if mpts.len() >= 4 {
+                    Self::classify_bridge_external_vertices_with_col_and_axes(
+                        &mut free_mesh,
+                        prep_col.as_ref(),
+                        &[(mpts, Some(u_ax))],
+                    );
+                }
+                let col = CrownSculptor::build_exterior_collider(&free_mesh);
+                let audit = free_mesh.inspect_cam();
+                let rev = self.bump();
+                let (label, summary_line) = if unit.is_anatomical_core() {
+                    (
+                        format!(
+                            "🧬 {} #{}",
+                            tr("Núcleo Anatómico", "Anatomical Core", "Núcleo Anatômico"),
+                            fdi
+                        ),
+                        format!(
+                            "{}: -{:.2} mm (mín. {:.2} mm)",
+                            tr("Reducción anatómica uniforme", "Uniform anatomical reduction", "Redução anatômica uniforme"),
+                            unit.core_reduction_mm,
+                            unit.design_params.min_thickness_mm
+                        ),
+                    )
+                } else {
+                    (
+                        format!("✂ Cutback #{}", fdi),
+                        format!(
+                            "{}: -{:.2} mm | {}: {:.1} mm",
+                            tr("Cutback vestibular/incisal", "Vestibular/incisal cutback", "Cutback vestibular/incisal"),
+                            unit.cutback_depth_mm,
+                            tr("Collar palatino/lingual", "Lingual/palatal collar", "Colar palatino/lingual"),
+                            unit.cutback_lingual_collar_mm
+                        ),
+                    )
+                };
+
+                self.bridges.push(BridgeGroupRuntime {
+                    fdis: vec![fdi],
+                    pontic_zones: Vec::new(),
+                    is_bridge: false,
+                    label,
+                    file_tag: fdi_tag,
+                    connector_summary: vec![summary_line],
+                    mesh: free_mesh,
+                    collider: col,
+                    rev,
+                    audit,
+                });
                 continue;
             }
             let mut members: Vec<(i32, TriMeshData, bool)> = Vec::new();
@@ -622,10 +796,12 @@ impl BridgeSculptPanelState {
             }
 
             let loaded_set: BTreeSet<i32> = members.iter().map(|(f, _, _)| *f).collect();
-            let (group_cfgs, connector_summary) = collect_group_connectors(case, &loaded_set);
+            let (group_cfgs, mut connector_summary) = collect_group_connectors(case, &loaded_set);
 
             let (pu, pv, _pa) = build_orthonormal_basis(arch_axis);
             let mut pontic_zones: Vec<(Vec3, f32)> = Vec::new();
+            let mut bridge_has_cutback = false;
+            let mut bridge_has_core = false;
             for (fdi, m, is_p) in &mut members {
                 if *is_p {
                     let c = m.center();
@@ -651,6 +827,20 @@ impl BridgeSculptPanelState {
                         }
                     }
                 }
+                if let Some(u) = case.restorations.get(fdi) {
+                    if u.is_cutback() {
+                        bridge_has_cutback = true;
+                        connector_summary.push(format!("#{} • ✂ Cutback -{:.2} mm", fdi, u.cutback_depth_mm));
+                    } else if u.is_anatomical_core() {
+                        bridge_has_core = true;
+                        connector_summary.push(format!(
+                            "#{} • 🧬 {} -{:.2} mm",
+                            fdi,
+                            tr("Núcleo", "Core", "Núcleo"),
+                            u.core_reduction_mm
+                        ));
+                    }
+                }
             }
 
             let fdis: Vec<i32> = members.iter().map(|(f, _, _)| *f).collect();
@@ -667,6 +857,38 @@ impl BridgeSculptPanelState {
             };
 
             if bridge_mesh.is_empty() {
+                // Si algún pilar/pieza del puente tiene Cutback o Núcleo Anatómico, aplicar la reducción
+                // antes de la unión con conectores para mantener el área estructural completa del conector.
+                for (fdi, m, _is_p) in &mut members {
+                    if let Some(u) = case.restorations.get(fdi) {
+                        if u.is_cutback() || u.is_anatomical_core() {
+                            let mpts: Vec<Vec3> =
+                                u.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
+                            let u_ax = Vec3::from_array(u.insertion_axis);
+                            let mode = if u.is_anatomical_core() {
+                                ReductionMode::AnatomicalCore {
+                                    depth_mm: u.core_reduction_mm,
+                                    smooth_strength: u.core_smooth_strength,
+                                }
+                            } else {
+                                ReductionMode::AnteriorCutback {
+                                    depth_mm: u.cutback_depth_mm,
+                                    lingual_collar_mm: u.cutback_lingual_collar_mm,
+                                    is_upper: matches!(*fdi / 10, 1 | 2),
+                                    fdi: *fdi,
+                                }
+                            };
+                            *m = CrownDesigner::apply_anatomical_reduction(
+                                m,
+                                prep_col.as_ref(),
+                                &mpts,
+                                u_ax,
+                                u.design_params.min_thickness_mm,
+                                mode,
+                            );
+                        }
+                    }
+                }
                 let conn_refs: Vec<(&BridgeConnectorConfig, Vec3)> =
                     group_cfgs.iter().map(|c| (c, arch_axis)).collect();
                 bridge_mesh = fuse_bridge_watertight(&members, &conn_refs);
@@ -700,14 +922,21 @@ impl BridgeSculptPanelState {
                 prep_col.as_ref(),
                 &abutment_margins,
             );
-            let col = MeshCollider::from_mesh(&bridge_mesh);
+            let col = CrownSculptor::build_exterior_collider(&bridge_mesh);
             let audit = bridge_mesh.inspect_cam();
             let rev = self.bump();
+            let suffix = match (bridge_has_cutback, bridge_has_core) {
+                (true, true) => " (Cutback + Núcleo)",
+                (true, false) => " (Cutback)",
+                (false, true) => " (Núcleo)",
+                (false, false) => "",
+            };
 
             self.bridges.push(BridgeGroupRuntime {
                 fdis,
                 pontic_zones,
-                label: format!("{} {}", tr("Puente", "Bridge", "Ponte"), fdi_label),
+                is_bridge: true,
+                label: format!("{} {}{}", tr("Puente", "Bridge", "Ponte"), fdi_label, suffix),
                 file_tag: fdi_tag,
                 connector_summary,
                 mesh: bridge_mesh,
@@ -730,10 +959,15 @@ impl BridgeSculptPanelState {
         let design_dir = case_manager.get_case_dir(&case.case_id).join("design");
         let _ = std::fs::create_dir_all(&design_dir);
         for br in &self.bridges {
-            let final_path = design_dir.join(format!("bridge_{}_final.stl", br.file_tag));
-            let base_path = design_dir.join(format!("bridge_{}.stl", br.file_tag));
-            let _ = br.mesh.save_stl_binary(&final_path);
-            let _ = br.mesh.save_stl_binary(&base_path);
+            if br.is_bridge {
+                let final_path = design_dir.join(format!("bridge_{}_final.stl", br.file_tag));
+                let base_path = design_dir.join(format!("bridge_{}.stl", br.file_tag));
+                let _ = br.mesh.save_stl_binary(&final_path);
+                let _ = br.mesh.save_stl_binary(&base_path);
+            } else {
+                let final_path = design_dir.join(format!("freedesign_{}_final.stl", br.file_tag));
+                let _ = br.mesh.save_stl_binary(&final_path);
+            }
         }
     }
 
@@ -743,6 +977,7 @@ impl BridgeSculptPanelState {
             if self.undo_stack.len() > 25 {
                 self.undo_stack.remove(0);
             }
+            self.redo_stack.clear();
         }
     }
 
@@ -807,8 +1042,41 @@ impl BridgeSculptPanelState {
         self.thickness_map_dirty = true;
         let rev = self.bump();
         if let Some(br) = self.bridges.get_mut(idx) {
+            let cur_snap = br.mesh.clone();
+            self.redo_stack.push((idx, cur_snap));
+            if self.redo_stack.len() > 25 {
+                self.redo_stack.remove(0);
+            }
             br.mesh = prev;
-            br.collider = MeshCollider::from_mesh(&br.mesh);
+            br.collider = CrownSculptor::build_exterior_collider(&br.mesh);
+            br.audit = br.mesh.inspect_cam();
+            br.rev = rev;
+            self.save_all_bridges(case, case_manager);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self, case: &DentalCase, case_manager: &CaseManager) -> bool {
+        let Some((idx, next_mesh)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.morph_session = None;
+        self.is_sculpting = false;
+        self.sculpt_cache = None;
+        self.sculpt_dab_count = 0;
+        self.occlusal_map_dirty = true;
+        self.thickness_map_dirty = true;
+        let rev = self.bump();
+        if let Some(br) = self.bridges.get_mut(idx) {
+            let cur_snap = br.mesh.clone();
+            self.undo_stack.push((idx, cur_snap));
+            if self.undo_stack.len() > 25 {
+                self.undo_stack.remove(0);
+            }
+            br.mesh = next_mesh;
+            br.collider = CrownSculptor::build_exterior_collider(&br.mesh);
             br.audit = br.mesh.inspect_cam();
             br.rev = rev;
             self.save_all_bridges(case, case_manager);
@@ -823,7 +1091,7 @@ impl BridgeSculptPanelState {
         self.thickness_map_dirty = true;
         let rev = self.bump();
         if let Some(br) = self.bridges.get_mut(idx) {
-            br.collider = MeshCollider::from_mesh(&mesh);
+            br.collider = CrownSculptor::build_exterior_collider(&mesh);
             br.audit = mesh.inspect_cam();
             br.rev = rev;
             br.mesh = mesh;
@@ -842,7 +1110,7 @@ impl BridgeSculptPanelState {
 
     fn refresh_active_bridge_collider_and_audit(&mut self, idx: usize, recompute_audit: bool) {
         if let Some(br) = self.bridges.get_mut(idx) {
-            br.collider = MeshCollider::from_mesh(&br.mesh);
+            br.collider = CrownSculptor::build_exterior_collider(&br.mesh);
             if recompute_audit {
                 br.audit = br.mesh.inspect_cam();
             }
@@ -856,10 +1124,53 @@ impl BridgeSculptPanelState {
         let br = self.bridges.get(self.active_bridge_idx)?;
         let col = br.collider.as_ref()?;
         let (ro, rd) = self.camera.screen_ray(pos, rect);
-        col.cast_ray(ro, rd, 500.0).map(|(_, hit)| hit)
+        CrownSculptor::pick_exterior_brush_hit(col, None, ro, rd, self.brush_radius_mm, None)
+            .map(|(hit, _)| hit)
+    }
+
+    fn pick_on_active_bridge_sculpt(
+        &self,
+        pos: Pos2,
+        rect: egui::Rect,
+        anchor_hint: Option<Vec3>,
+    ) -> Option<Vec3> {
+        if !self.vis_bridge {
+            return None;
+        }
+        let br = self.bridges.get(self.active_bridge_idx)?;
+        let col = br.collider.as_ref()?;
+        let (ro, rd) = self.camera.screen_ray(pos, rect);
+        CrownSculptor::pick_exterior_brush_hit(col, None, ro, rd, self.brush_radius_mm, anchor_hint)
+            .map(|(hit, _)| hit)
+    }
+
+    #[inline]
+    pub fn effective_brush_params(&self, pen_active: bool, pressure: f32) -> (f32, f32) {
+        crate::core::tablet::modulate_brush_params(
+            self.brush_radius_mm,
+            self.brush_strength_mm,
+            pen_active,
+            pressure,
+            self.tablet_pressure_strength,
+            self.tablet_pressure_radius,
+        )
     }
 
     fn apply_brush_dab(&mut self, center: Vec3, case: &DentalCase) {
+        let (r, s) = self.effective_brush_params(
+            self.tablet_enabled && self.tablet_state.pen_active,
+            self.tablet_state.effective_pressure,
+        );
+        self.apply_brush_dab_with_params(center, r, s, case);
+    }
+
+    fn apply_brush_dab_with_params(
+        &mut self,
+        center: Vec3,
+        brush_radius_mm: f32,
+        brush_strength_mm: f32,
+        case: &DentalCase,
+    ) {
         let mode = match self.tool_mode {
             BridgeToolMode::Add => SculptMode::Add,
             BridgeToolMode::Remove => SculptMode::Remove,
@@ -877,8 +1188,8 @@ impl BridgeSculptPanelState {
                 &mut br.mesh,
                 center,
                 mode,
-                self.brush_radius_mm,
-                self.brush_strength_mm,
+                brush_radius_mm,
+                brush_strength_mm,
                 case.design_params.min_thickness_mm,
                 sc,
             );
@@ -887,8 +1198,8 @@ impl BridgeSculptPanelState {
                 &mut br.mesh,
                 center,
                 mode,
-                self.brush_radius_mm,
-                self.brush_strength_mm,
+                brush_radius_mm,
+                brush_strength_mm,
                 case.design_params.min_thickness_mm,
                 self.stroke_adjacency.as_deref(),
             );
@@ -934,11 +1245,22 @@ impl BridgeSculptPanelState {
                     }
                 }
 
-                // Clic Izquierdo = Esculpido / Morphing libre sobre el puente unido
+                // Clic Izquierdo = Esculpido / Morphing libre sobre el puente unido (suprimido si Der está pulsado para paneo o Alt/Espacio para lápiz)
                 let bi = self.active_bridge_idx;
-                if ui.input(|i| i.pointer.primary_pressed()) && resp.hovered() {
+                let stylus_nav = self.camera.is_stylus_nav_override(ui);
+                let sec_down_bs = ui.input(|i| i.pointer.secondary_down());
+                if ui.input(|i| i.pointer.primary_pressed()) && !sec_down_bs && !stylus_nav && resp.hovered() {
                     if let Some(p_pos) = ui.input(|i| i.pointer.interact_pos()) {
-                        if let Some(picked) = self.pick_on_active_bridge(p_pos, rect) {
+                        let is_brush_mode = matches!(
+                            self.tool_mode,
+                            BridgeToolMode::Add | BridgeToolMode::Remove | BridgeToolMode::Smooth
+                        );
+                        let picked_opt = if is_brush_mode {
+                            self.pick_on_active_bridge_sculpt(p_pos, rect, self.hover_cursor_3d)
+                        } else {
+                            self.pick_on_active_bridge(p_pos, rect)
+                        };
+                        if let Some(picked) = picked_opt {
                             match self.tool_mode {
                                 BridgeToolMode::Morph => {
                                     if let Some(sess) = self.bridges.get(bi).map(|b| {
@@ -963,16 +1285,26 @@ impl BridgeSculptPanelState {
                                     self.push_undo(bi);
                                     self.is_sculpting = true;
                                     self.last_sculpt_pt = Some(picked);
+                                    let pen_active_here =
+                                        self.tablet_enabled && self.tablet_state.pen_active;
+                                    let eff_p = self.tablet_state.effective_pressure;
+                                    let (_, init_s) =
+                                        self.effective_brush_params(pen_active_here, eff_p);
+                                    self.last_sculpt_pressure =
+                                        if pen_active_here { eff_p } else { 0.0 };
                                     self.sculpt_dab_count = 0;
                                     self.sculpt_cache = sc;
-                                    self.apply_brush_dab(picked, case);
+                                    if init_s > 0.0005 {
+                                        self.apply_brush_dab(picked, case);
+                                        self.sculpt_dab_count = 1;
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if ui.input(|i| i.pointer.primary_down()) {
+                if ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down()) && !stylus_nav {
                     if let Some(curr_pos) = ui.input(|i| i.pointer.interact_pos()) {
                         if self.morph_session.is_some() {
                             let morph_res = self.morph_session.as_ref().map(|sess| {
@@ -1002,20 +1334,83 @@ impl BridgeSculptPanelState {
                                 self.set_active_bridge_mesh_fast(bi, deformed);
                             }
                         } else if self.is_sculpting {
-                            if let Some(picked) = self.pick_on_active_bridge(curr_pos, rect) {
+                            if self.tablet_enabled && self.tablet_state.stroke_samples.len() > 1 {
+                                let samples = self.tablet_state.stroke_samples.clone();
+                                for sample in samples {
+                                    if !rect.contains(sample.pos) {
+                                        continue;
+                                    }
+                                    if let Some(picked) = self.pick_on_active_bridge_sculpt(
+                                        sample.pos,
+                                        rect,
+                                        self.last_sculpt_pt,
+                                    ) {
+                                        let (eff_r, eff_s) = self.effective_brush_params(true, sample.pressure);
+                                        self.hover_cursor_3d = Some(picked);
+                                        self.cursor_rev = self.bump();
+                                        if eff_s <= 0.0005 {
+                                            continue;
+                                        }
+                                        let min_step = if self.tool_mode == BridgeToolMode::Smooth {
+                                            (eff_r * 0.05).clamp(0.02, 0.09)
+                                        } else {
+                                            (eff_r * 0.09).clamp(0.03, 0.16)
+                                        };
+                                        let dist_ok = self
+                                            .last_sculpt_pt
+                                            .map(|lp| lp.distance(picked) >= min_step)
+                                            .unwrap_or(true);
+                                        let press_bump = sample.pressure >= self.last_sculpt_pressure + 0.07;
+                                        if dist_ok || press_bump {
+                                            self.last_sculpt_pt = Some(picked);
+                                            self.last_sculpt_pressure = sample.pressure;
+                                            self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
+                                            self.sculpt_dab_count += 1;
+                                            if self.sculpt_dab_count % 3 == 0 {
+                                                self.refresh_active_bridge_collider_and_audit(bi, false);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(picked) = self.pick_on_active_bridge_sculpt(
+                                curr_pos,
+                                rect,
+                                self.last_sculpt_pt,
+                            ) {
+                                let pen_active_here = self.tablet_enabled && self.tablet_state.pen_active;
+                                let eff_p = if pen_active_here {
+                                    self.tablet_state.effective_pressure
+                                } else {
+                                    0.0
+                                };
+                                let (eff_r, eff_s) = self.effective_brush_params(
+                                    pen_active_here,
+                                    self.tablet_state.effective_pressure,
+                                );
                                 self.hover_cursor_3d = Some(picked);
                                 self.cursor_rev = self.bump();
-                                let min_step = (self.brush_radius_mm * 0.16).max(0.07);
-                                let should_apply = self
-                                    .last_sculpt_pt
-                                    .map(|lp| lp.distance(picked) >= min_step)
-                                    .unwrap_or(true);
-                                if should_apply {
-                                    self.last_sculpt_pt = Some(picked);
-                                    self.apply_brush_dab(picked, case);
-                                    self.sculpt_dab_count += 1;
-                                    if self.sculpt_dab_count % 6 == 0 {
-                                        self.refresh_active_bridge_collider_and_audit(bi, false);
+                                if eff_s > 0.0005 {
+                                    let min_step = if self.tool_mode == BridgeToolMode::Smooth {
+                                        (eff_r * 0.05).clamp(0.02, 0.09)
+                                    } else {
+                                        (eff_r * 0.09).clamp(0.03, 0.16)
+                                    };
+                                    let dist_ok = self
+                                        .last_sculpt_pt
+                                        .map(|lp| lp.distance(picked) >= min_step)
+                                        .unwrap_or(true);
+                                    let press_bump =
+                                        pen_active_here && eff_p >= self.last_sculpt_pressure + 0.07;
+                                    if dist_ok || press_bump {
+                                        self.last_sculpt_pt = Some(picked);
+                                        if pen_active_here {
+                                            self.last_sculpt_pressure = eff_p;
+                                        }
+                                        self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
+                                        self.sculpt_dab_count += 1;
+                                        if self.sculpt_dab_count % 3 == 0 {
+                                            self.refresh_active_bridge_collider_and_audit(bi, false);
+                                        }
                                     }
                                 }
                             }
@@ -1045,6 +1440,7 @@ impl BridgeSculptPanelState {
                     if self.is_sculpting {
                         self.is_sculpting = false;
                         self.last_sculpt_pt = None;
+                        self.last_sculpt_pressure = 0.0;
                         self.stroke_adjacency = None;
                         self.sculpt_cache = None;
                         self.sculpt_dab_count = 0;
@@ -1057,11 +1453,16 @@ impl BridgeSculptPanelState {
                 if let Ok(mut guard) = renderer.lock() {
                     if self.vis_model {
                         if let Some((prep, rev)) = &self.prep_mesh {
+                            let prep_tint = if case.prep_arch == "maxilla" {
+                                self.model_color_maxilla
+                            } else {
+                                self.model_color_mandible
+                            };
                             let (gk, cmap, mut sp) = RenderLayerSpec::solid_or_mesh_color(
                                 "bs_prep",
                                 *rev,
                                 prep,
-                                [0.90, 0.84, 0.75],
+                                prep_tint,
                                 self.op_model,
                                 self.show_scan_colors,
                             );
@@ -1072,11 +1473,16 @@ impl BridgeSculptPanelState {
                     }
                     if self.vis_antagonist {
                         if let Some((ant, rev)) = &self.ant_mesh {
+                            let ant_tint = if case.prep_arch == "maxilla" {
+                                self.model_color_mandible
+                            } else {
+                                self.model_color_maxilla
+                            };
                             let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
                                 "bs_ant",
                                 *rev,
                                 ant,
-                                [0.85, 0.80, 0.89],
+                                ant_tint,
                                 self.op_antagonist,
                                 self.show_scan_colors,
                             );
@@ -1141,7 +1547,12 @@ impl BridgeSculptPanelState {
                                 )
                             };
                             guard.ensure_mesh_uploaded(&key, br.rev, &br.mesh, cmap);
-                            let tint = if self.color_mode == CrownColorMode::DiagnosticWax && !use_vc {
+                            let tint = if self.color_mode == CrownColorMode::Custom && !use_vc {
+                                self.custom_bridge_colors
+                                    .get(&idx)
+                                    .copied()
+                                    .unwrap_or(self.custom_bridge_color_all)
+                            } else if self.color_mode == CrownColorMode::DiagnosticWax && !use_vc {
                                 [0.94, 0.86, 0.65]
                             } else if is_act {
                                 [0.99, 0.97, 0.93]
@@ -1159,17 +1570,44 @@ impl BridgeSculptPanelState {
 
                     if self.vis_bridge {
                         if let Some(cp) = self.morph_cursor_3d.or(self.hover_cursor_3d) {
-                            let (rad, col) = match self.tool_mode {
-                                BridgeToolMode::Morph => (self.morph_radius_mm * 0.36, [0.78, 0.49, 1.0]),
-                                BridgeToolMode::Add => (self.brush_radius_mm * 0.36, [0.20, 0.83, 0.60]),
-                                BridgeToolMode::Remove => (self.brush_radius_mm * 0.36, [0.96, 0.25, 0.37]),
-                                BridgeToolMode::Smooth => (self.brush_radius_mm * 0.36, [0.22, 0.74, 0.97]),
+                            let disp_r = if self.tablet_enabled && self.tablet_state.pen_active && self.is_sculpting {
+                                self.effective_brush_params(true, self.tablet_state.effective_pressure).0
+                            } else {
+                                self.brush_radius_mm
+                            };
+                            let (ring_r, col) = match self.tool_mode {
+                                BridgeToolMode::Morph => (self.morph_radius_mm, [0.78, 0.49, 1.0]),
+                                BridgeToolMode::Add => (disp_r, [0.14, 0.82, 0.98]),
+                                BridgeToolMode::Remove => (disp_r, [0.98, 0.30, 0.38]),
+                                BridgeToolMode::Smooth => (disp_r, [0.22, 0.90, 0.56]),
                             };
                             if !guard.is_mesh_current("bs_cursor", self.cursor_rev) {
-                                let sph = build_uv_sphere(cp, rad, 12, 16);
-                                guard.ensure_mesh_uploaded("bs_cursor", self.cursor_rev, &sph, ColorMapKind::Solid);
+                                let ext_col = self
+                                    .bridges
+                                    .get(self.active_bridge_idx)
+                                    .and_then(|b| b.collider.as_ref());
+                                let cam_f = self.camera.forward();
+                                let hit_n = ext_col
+                                    .map(|ec| {
+                                        let (_, _, tn) = ec.closest_point_dist_and_tri_normal(cp);
+                                        if tn.dot(cam_f) > 0.0 { -tn } else { tn }
+                                    })
+                                    .unwrap_or(-cam_f);
+                                let ring_mesh = CrownSculptor::build_projected_brush_ring(
+                                    cp,
+                                    hit_n,
+                                    ring_r,
+                                    ext_col,
+                                );
+                                guard.ensure_mesh_uploaded(
+                                    "bs_cursor",
+                                    self.cursor_rev,
+                                    &ring_mesh,
+                                    ColorMapKind::Solid,
+                                );
                             }
-                            let mut sp = RenderLayerSpec::solid("bs_cursor", self.cursor_rev, col, 0.38);
+                            let mut sp = RenderLayerSpec::solid("bs_cursor", self.cursor_rev, col, 0.92);
+                            sp.unlit = true;
                             sp.clip_affected = false;
                             layers.push(sp);
                         }
@@ -1224,13 +1662,13 @@ impl BridgeSculptPanelState {
             });
 
         // ==================================================================
-        // TARJETA IZQ 1: Puente Unido y Auditoría
+        // TARJETA IZQ 1: Diseño Libre (Puentes, Cutback y Núcleos Anatómicos)
         // ==================================================================
         theme::show_cad_window(
             ctx,
             "bridge",
             "bs_card_info",
-            tr("1. Puente Unido (Pieza Única)", "1. United Bridge (Single Piece)", "1. Ponte Unida (Peça Única)"),
+            tr("1. Diseño Libre (Pieza Activa)", "1. Free Design (Active Unit)", "1. Desenho Livre (Peça Ativa)"),
             theme::DockSide::Left,
             0,
             true,
@@ -1249,6 +1687,12 @@ impl BridgeSculptPanelState {
                     });
                     ui.separator();
                 }
+
+                let active_fdis: Vec<i32> = self
+                    .bridges
+                    .get(self.active_bridge_idx)
+                    .map(|b| b.fdis.clone())
+                    .unwrap_or_default();
 
                 if let Some(br) = self.bridges.get(self.active_bridge_idx) {
                     ui.add(egui::Label::new(RichText::new(&br.label).strong().size(11.5).color(theme::accent_cyan())).wrap());
@@ -1275,18 +1719,157 @@ impl BridgeSculptPanelState {
                         }
                     }
                 } else {
-                    ui.label(RichText::new(tr("⚠ No hay puentes fusionados activos.", "⚠ No active fused bridges.", "⚠ Nenhuma ponte fusionada ativa.")).color(theme::accent_amber()));
+                    ui.label(RichText::new(tr("⚠ No hay restauraciones activas en Diseño Libre.", "⚠ No active Free Design restorations.", "⚠ Nenhuma restauração ativa no Desenho Livre.")).color(theme::accent_amber()));
+                }
+
+                // Controles interactivos de Cutback y Núcleo Anatómico cuando la pieza/grupo los usa
+                let cb_fdis: Vec<i32> = active_fdis
+                    .iter()
+                    .copied()
+                    .filter(|f| case.restorations.get(f).map(|u| u.is_cutback()).unwrap_or(false))
+                    .collect();
+                let core_fdis: Vec<i32> = active_fdis
+                    .iter()
+                    .copied()
+                    .filter(|f| case.restorations.get(f).map(|u| u.is_anatomical_core()).unwrap_or(false))
+                    .collect();
+
+                let mut params_changed = false;
+                let mut slider_released = false;
+                let active_is_bridge = self
+                    .bridges
+                    .get(self.active_bridge_idx)
+                    .map(|b| b.is_bridge)
+                    .unwrap_or(false);
+                if !cb_fdis.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(tr("✂ Reducción Cutback (Anterior)", "✂ Anterior Cutback Reduction", "✂ Redução Cutback (Anterior)"))
+                            .strong()
+                            .size(10.5)
+                            .color(theme::accent_amber()),
+                    );
+                    let mut depth = case
+                        .restorations
+                        .get(&cb_fdis[0])
+                        .map(|u| u.cutback_depth_mm)
+                        .unwrap_or(0.80);
+                    let mut collar = case
+                        .restorations
+                        .get(&cb_fdis[0])
+                        .map(|u| u.cutback_lingual_collar_mm)
+                        .unwrap_or(2.00);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 86.0;
+                        ui.label(RichText::new(tr("Recorte:", "Depth:", "Corte:")).size(10.0));
+                        let r = ui.add(egui::Slider::new(&mut depth, 0.30..=1.80).step_by(0.05).show_value(false));
+                        if r.changed() {
+                            for &f in &cb_fdis {
+                                if let Some(u) = case.restorations.get_mut(&f) {
+                                    u.cutback_depth_mm = depth;
+                                }
+                            }
+                            params_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            slider_released = true;
+                        }
+                        ui.label(RichText::new(format!("{:.2} mm", depth)).strong().size(10.0).color(theme::accent_amber()));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 86.0;
+                        ui.label(RichText::new(tr("Collar L/P:", "L/P Collar:", "Colar L/P:")).size(10.0));
+                        let r = ui.add(egui::Slider::new(&mut collar, 0.80..=4.50).step_by(0.10).show_value(false));
+                        if r.changed() {
+                            for &f in &cb_fdis {
+                                if let Some(u) = case.restorations.get_mut(&f) {
+                                    u.cutback_lingual_collar_mm = collar;
+                                }
+                            }
+                            params_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            slider_released = true;
+                        }
+                        ui.label(RichText::new(format!("{:.1} mm", collar)).strong().size(10.0).color(theme::accent_cyan()));
+                    });
+                }
+
+                if !core_fdis.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(tr("🧬 Reducción a Núcleo Anatómico", "🧬 Anatomical Core Reduction", "🧬 Redução a Núcleo Anatômico"))
+                            .strong()
+                            .size(10.5)
+                            .color(theme::accent_purple_bright()),
+                    );
+                    let mut core_d = case
+                        .restorations
+                        .get(&core_fdis[0])
+                        .map(|u| u.core_reduction_mm)
+                        .unwrap_or(0.75);
+                    let mut core_smooth = case
+                        .restorations
+                        .get(&core_fdis[0])
+                        .map(|u| u.core_smooth_strength)
+                        .unwrap_or(0.75);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 86.0;
+                        ui.label(RichText::new(tr("Reducción:", "Reduction:", "Redução:")).size(10.0));
+                        let r = ui.add(egui::Slider::new(&mut core_d, 0.30..=1.80).step_by(0.05).show_value(false));
+                        if r.changed() {
+                            for &f in &core_fdis {
+                                if let Some(u) = case.restorations.get_mut(&f) {
+                                    u.core_reduction_mm = core_d;
+                                }
+                            }
+                            params_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            slider_released = true;
+                        }
+                        ui.label(RichText::new(format!("{:.2} mm", core_d)).strong().size(10.0).color(theme::accent_purple_bright()));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 86.0;
+                        ui.label(RichText::new(tr("Suavizado:", "Smoothing:", "Suavização:")).size(10.0));
+                        let r = ui.add(egui::Slider::new(&mut core_smooth, 0.0..=1.0).step_by(0.05).show_value(false));
+                        if r.changed() {
+                            for &f in &core_fdis {
+                                if let Some(u) = case.restorations.get_mut(&f) {
+                                    u.core_smooth_strength = core_smooth;
+                                }
+                            }
+                            params_changed = true;
+                        }
+                        if r.drag_stopped() {
+                            slider_released = true;
+                        }
+                        ui.label(RichText::new(format!("{:.0}%", core_smooth * 100.0)).strong().size(10.0).color(theme::accent_cyan()));
+                    });
+                }
+
+                if params_changed {
+                    let _ = case_manager.save_case(case);
+                }
+                if slider_released && !active_is_bridge {
+                    self.load_case(case, case_manager, true);
                 }
 
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr("↻ Re-fusionar", "↻ Re-fuse", "↻ Re-fusionar")).clicked() {
+                    let recalc_lbl = if !cb_fdis.is_empty() || !core_fdis.is_empty() {
+                        tr("↻ Re-aplicar Recorte / Unión", "↻ Re-apply Reduction / Fuse", "↻ Reaplicar Redução / União")
+                    } else {
+                        tr("↻ Re-fusionar", "↻ Re-fuse", "↻ Re-fusionar")
+                    };
+                    if ui.button(recalc_lbl).clicked() {
                         self.load_case(case, case_manager, true);
                         action = BridgeSculptAction::StatusMessage(
                             tr(
-                                "Puente re-fusionado en una sola pieza (conectores + contactos interproximales).",
-                                "Bridge cleanly re-fused into one piece (connectors + interproximal contacts).",
-                                "Ponte re-fusionada em uma única peça (conectores + contatos interproximais).",
+                                "Diseño Libre recalculado (reducción Cutback / Núcleo y unión de puente actualizadas).",
+                                "Free Design recalculated (Cutback / Core reduction and bridge union updated).",
+                                "Desenho Livre recalculado (redução Cutback / Núcleo e união de ponte atualizadas).",
                             ).to_string(),
                         );
                     }
@@ -1361,12 +1944,21 @@ impl BridgeSculptPanelState {
                             ui.add(egui::Slider::new(&mut self.brush_strength_mm, 0.03..=0.45).show_value(false));
                             ui.label(RichText::new(format!("{:.2} mm", self.brush_strength_mm)).strong().size(10.5).color(theme::text_primary()));
                         });
+                        if crate::core::tablet::draw_brush_tablet_controls(
+                            ui,
+                            &self.tablet_state,
+                            self.tablet_enabled,
+                            &mut self.tablet_pressure_strength,
+                            &mut self.tablet_pressure_radius,
+                        ) {
+                            self.tablet_settings_dirty = true;
+                        }
                     }
                 }
 
                 ui.add_space(3.0);
                 let can_undo = !self.undo_stack.is_empty();
-                if ui.add_enabled(can_undo, egui::Button::new(tr("↶ Deshacer (Ctrl+Z)", "↶ Undo (Ctrl+Z)", "↶ Desfazer (Ctrl+Z)"))).clicked() {
+                if ui.add_enabled(can_undo, egui::Button::new(tr("↺ Deshacer (Ctrl+Z)", "↺ Undo (Ctrl+Z)", "↺ Desfazer (Ctrl+Z)"))).clicked() {
                     self.undo(case, case_manager);
                 }
             },
@@ -1565,22 +2157,126 @@ impl BridgeSculptPanelState {
                             .strong()
                             .color(theme::text_muted()),
                     );
+                    let prev_mode = self.color_mode;
+                    let combo_w = if self.color_mode == CrownColorMode::Custom {
+                        (ui.available_width() - 32.0).max(96.0)
+                    } else {
+                        (ui.available_width() - 4.0).max(120.0)
+                    };
                     egui::ComboBox::from_id_salt("bs_color_mode")
-                        .width((ui.available_width() - 4.0).max(120.0))
+                        .width(combo_w)
                         .selected_text(self.color_mode.label())
                         .show_ui(ui, |ui| {
                             for m in [
                                 CrownColorMode::Ceramic,
                                 CrownColorMode::DiagnosticWax,
+                                CrownColorMode::Custom,
                             ] {
                                 ui.selectable_value(&mut self.color_mode, m, m.label());
                             }
                         });
+                    if self.color_mode == CrownColorMode::Custom {
+                        let sw_rgb = self
+                            .custom_bridge_colors
+                            .get(&self.active_bridge_idx)
+                            .copied()
+                            .unwrap_or(self.custom_bridge_color_all);
+                        let sw_c = Color32::from_rgb(
+                            (sw_rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+                            (sw_rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+                            (sw_rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+                        );
+                        let (sw_rect, sw_resp) =
+                            ui.allocate_exact_size(egui::vec2(20.0, 18.0), Sense::click());
+                        ui.painter().rect_filled(sw_rect, 4.0, sw_c);
+                        ui.painter().rect_stroke(
+                            sw_rect,
+                            4.0,
+                            Stroke::new(1.2_f32, theme::accent_cyan()),
+                            egui::StrokeKind::Inside,
+                        );
+                        if sw_resp
+                            .on_hover_text(tr(
+                                "Abrir/ocultar Menú Color personalizado",
+                                "Toggle custom Color Menu",
+                                "Abrir/ocultar Menu Cor personalizado",
+                            ))
+                            .clicked()
+                        {
+                            self.custom_color_popup_open = !self.custom_color_popup_open;
+                        }
+                    }
+                    if self.color_mode != prev_mode {
+                        if self.color_mode == CrownColorMode::Custom {
+                            self.custom_color_popup_open = true;
+                        } else {
+                            self.custom_color_popup_open = false;
+                        }
+                    }
                 });
 
                 ui.checkbox(&mut self.cross_section, tr("Corte Transversal 50%", "50% Cross-Section", "Corte Transversal 50%"));
             },
         );
+
+        if self.color_mode == CrownColorMode::Custom && self.custom_color_popup_open {
+            let mut open = self.custom_color_popup_open;
+            let active_bi = self.active_bridge_idx;
+            egui::Window::new(tr(
+                "🎨 Menú Color — Puentes",
+                "🎨 Color Menu — Bridges",
+                "🎨 Menu Cor — Pontes",
+            ))
+            .id(egui::Id::new("bs_custom_color_menu_popup"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(260.0)
+            .default_pos(Pos2::new(
+                (ctx.screen_rect().right() - 565.0).max(40.0),
+                115.0,
+            ))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.custom_color_scope_all,
+                        true,
+                        tr("Todos los puentes", "All bridges", "Todas as pontes"),
+                    );
+                    ui.selectable_value(
+                        &mut self.custom_color_scope_all,
+                        false,
+                        tr("Solo selección", "Selection only", "Só seleção"),
+                    );
+                });
+                ui.separator();
+                let mut rgb = if self.custom_color_scope_all {
+                    self.custom_bridge_color_all
+                } else {
+                    self.custom_bridge_colors
+                        .get(&active_bi)
+                        .copied()
+                        .unwrap_or(self.custom_bridge_color_all)
+                };
+                if theme::draw_dental_color_palette_controls(ui, &mut rgb) {
+                    if self.custom_color_scope_all {
+                        self.custom_bridge_color_all = rgb;
+                        self.custom_bridge_colors.clear();
+                    } else {
+                        self.custom_bridge_colors.insert(active_bi, rgb);
+                    }
+                }
+                ui.add_space(4.0);
+                if ui
+                    .small_button(tr("↺ Restaurar colores", "↺ Reset colors", "↺ Restaurar cores"))
+                    .clicked()
+                {
+                    self.custom_bridge_color_all = [0.96, 0.94, 0.87];
+                    self.custom_bridge_colors.clear();
+                }
+            });
+            self.custom_color_popup_open = open;
+        }
 
         // ==================================================================
         // TARJETA DER 1: Análisis Clínico Desacoplado (Proximidad / Grosores / Alcance)
@@ -1611,8 +2307,27 @@ impl BridgeSculptPanelState {
             },
         );
 
+        // Botones sutiles Undo / Redo en el centro inferior
+        let (bs_undo, bs_redo) = theme::show_subtle_undo_redo_pill(
+            ctx,
+            "bs_undo_redo_pill",
+            !self.undo_stack.is_empty(),
+            !self.redo_stack.is_empty(),
+            self.undo_stack.len(),
+            self.redo_stack.len(),
+        );
+        if bs_undo && self.undo(case, case_manager) {
+            action = BridgeSculptAction::StatusMessage(
+                tr("↺ Deshacer aplicado en Diseño Libre.", "↺ Undo applied in Free Design.", "↺ Desfazer aplicado no Desenho Livre.").to_string(),
+            );
+        } else if bs_redo && self.redo(case, case_manager) {
+            action = BridgeSculptAction::StatusMessage(
+                tr("↻ Rehacer aplicado en Diseño Libre.", "↻ Redo applied in Free Design.", "↻ Refazer aplicado no Desenho Livre.").to_string(),
+            );
+        }
+
         // ==================================================================
-        // BOTÓN PRINCIPAL FLOTANTE INF. DERECHA: Exportar Puente Final
+        // BOTÓN PRINCIPAL FLOTANTE INF. DERECHA: Exportar STL Final
         // ==================================================================
         let has_br = !self.bridges.is_empty();
         Area::new(egui::Id::new("bs_next_cta"))

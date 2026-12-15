@@ -4,7 +4,6 @@
 use crate::core::case_manager::{CaseManager, DentalCase, MovableArchRole};
 use crate::core::i18n::tr;
 use crate::geometry::gizmo::{PlacementOverlay, TransformSubmode};
-use crate::geometry::margin::build_uv_sphere;
 use crate::geometry::mesh::{build_orthonormal_basis, MeshCollider, TriMeshData};
 use crate::geometry::mesh_ops::{
     build_clip_box_wireframe, build_clip_plane_visuals, clean_mesh, clip_by_box, clip_by_plane,
@@ -24,7 +23,7 @@ use crate::render::gl_renderer::{
 use crate::theme::{self};
 use egui::{Align2, Area, Color32, CornerRadius, Frame, Margin, Order, Pos2, RichText, Sense, Stroke};
 use glam::{Mat4, Quat, Vec3, Vec4};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,18 +70,36 @@ pub struct ViewerPanelState {
 
     pub base_height_mm: f32,
     pub base_down: bool,
+    pub base_make_hollow: bool,
     pub hollow_wall_mm: f32,
+    pub clipped_arches_session: BTreeSet<String>,
+    pub clip_gizmo_hovered: Option<&'static str>,
+    pub clip_gizmo_active: Option<&'static str>,
+    pub clip_gizmo_drag_start_pos: Pos2,
+    pub clip_gizmo_start_offset: f32,
+    pub clip_gizmo_start_tilt_x: f32,
+    pub clip_gizmo_start_tilt_y: f32,
+    pub confirm_reset_model_open: bool,
 
     pub show_undercuts: bool,
     pub show_scan_colors: bool,
     pub wireframe: bool,
     pub visible: BTreeMap<String, bool>,
     pub opacity: BTreeMap<String, f32>,
+    /// Colores personalizados de visualización por modelo (`mandible`, `maxilla`, `bite`) — ideal para contraste en Tema Claro.
+    pub model_colors: BTreeMap<String, [f32; 3]>,
+    pub model_colors_dirty: bool,
+    pub color_popup_open: bool,
+    pub color_popup_target: String,
     pub mesh_watertight: BTreeMap<String, bool>,
     /// Modelos recortados abiertos (sin zócalo sólido ni hollow) preservados para Módulos 3 y 4.
     pub trimmed_meshes: BTreeMap<String, TriMeshData>,
+    /// `true` únicamente cuando el usuario modificó la geometría o alineación en el Módulo 2
+    /// (recorte, zócalo/hollow, esculpido o oclusión); cambiar solo colores/opacidades no recarga el Módulo 4.
+    pub geometry_dirty_for_design: bool,
 
     pub undo_stack: Vec<(Vec<(String, TriMeshData, Option<TriMeshData>)>, DentalCase)>,
+    pub redo_stack: Vec<(Vec<(String, TriMeshData, Option<TriMeshData>)>, DentalCase)>,
 
     // Transformación Libre de Modelo (Aumentar, Quitar, Suavizar, Rellenar Cavidad)
     pub model_sculpt_enabled: bool,
@@ -91,10 +108,17 @@ pub struct ViewerPanelState {
     pub model_sculpt_strength_mm: f32,
     pub is_model_sculpting: bool,
     pub last_model_sculpt_pt: Option<Vec3>,
+    pub last_model_sculpt_pressure: f32,
     pub model_sculpt_hover_3d: Option<Vec3>,
+    pub model_sculpt_hover_normal: Vec3,
     pub model_sculpt_cursor_rev: u64,
     pub model_sculpt_cache: Option<(String, SculptStrokeCache)>,
     pub model_sculpt_dabs: Vec<(Vec3, SculptMode, f32, f32)>,
+    pub tablet_state: crate::core::tablet::TabletFrameSnapshot,
+    pub tablet_enabled: bool,
+    pub tablet_pressure_strength: bool,
+    pub tablet_pressure_radius: bool,
+    pub tablet_settings_dirty: bool,
 
     // Ajuste y Optimización de Oclusión + Gizmo 3D de Arcada
     pub occlusion_gizmo_enabled: bool,
@@ -113,6 +137,7 @@ pub struct ViewerPanelState {
     pub occ_active_move_label: Option<String>,
     pub occ_metrics: OcclusionMetrics,
     pub occ_collider_cache: BTreeMap<String, (u64, MeshCollider)>,
+    pub ext_sculpt_collider_cache: BTreeMap<String, (u64, MeshCollider)>,
 
     // Procesamiento asíncrono sin bloqueo para Zócalo Sólido y Modelo Hollow
     pub pending_base_job: Option<PendingBaseJob>,
@@ -122,9 +147,15 @@ impl Default for ViewerPanelState {
     fn default() -> Self {
         let mut visible = BTreeMap::new();
         let mut opacity = BTreeMap::new();
-        for (k, op) in [("mandible", 1.0), ("maxilla", 0.75), ("bite", 0.65)] {
+        let mut model_colors = BTreeMap::new();
+        for (k, op, col) in [
+            ("mandible", 1.0, [0.94, 0.89, 0.81]),
+            ("maxilla", 1.0, [0.85, 0.80, 0.89]),
+            ("bite", 1.0, [0.78, 0.49, 1.0]),
+        ] {
             visible.insert(k.to_string(), true);
             opacity.insert(k.to_string(), op);
+            model_colors.insert(k.to_string(), col);
         }
         Self {
             camera: OrbitCamera::default(),
@@ -144,25 +175,47 @@ impl Default for ViewerPanelState {
             box_max: Vec3::splat(20.0),
             base_height_mm: 4.5,
             base_down: true,
+            base_make_hollow: true,
             hollow_wall_mm: 2.0,
+            clipped_arches_session: BTreeSet::new(),
+            clip_gizmo_hovered: None,
+            clip_gizmo_active: None,
+            clip_gizmo_drag_start_pos: Pos2::ZERO,
+            clip_gizmo_start_offset: 0.0,
+            clip_gizmo_start_tilt_x: 0.0,
+            clip_gizmo_start_tilt_y: 0.0,
+            confirm_reset_model_open: false,
             show_undercuts: false,
             show_scan_colors: true,
             wireframe: false,
             visible,
             opacity,
+            model_colors,
+            model_colors_dirty: false,
+            color_popup_open: false,
+            color_popup_target: "mandible".to_string(),
             mesh_watertight: BTreeMap::new(),
             trimmed_meshes: BTreeMap::new(),
+            geometry_dirty_for_design: false,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             model_sculpt_enabled: false,
             model_sculpt_mode: SculptMode::Remove,
             model_sculpt_radius_mm: 1.80,
             model_sculpt_strength_mm: 0.18,
             is_model_sculpting: false,
             last_model_sculpt_pt: None,
+            last_model_sculpt_pressure: 0.0,
             model_sculpt_hover_3d: None,
+            model_sculpt_hover_normal: Vec3::Z,
             model_sculpt_cursor_rev: 1,
             model_sculpt_cache: None,
             model_sculpt_dabs: Vec::new(),
+            tablet_state: crate::core::tablet::TabletFrameSnapshot::default(),
+            tablet_enabled: true,
+            tablet_pressure_strength: true,
+            tablet_pressure_radius: false,
+            tablet_settings_dirty: false,
             occlusion_gizmo_enabled: false,
             occ_hovered_handle: None,
             occ_active_handle: None,
@@ -179,12 +232,41 @@ impl Default for ViewerPanelState {
             occ_active_move_label: None,
             occ_metrics: OcclusionMetrics::default(),
             occ_collider_cache: BTreeMap::new(),
+            ext_sculpt_collider_cache: BTreeMap::new(),
             pending_base_job: None,
         }
     }
 }
 
 impl ViewerPanelState {
+    pub fn apply_settings(&mut self, settings: &crate::core::settings::AppSettings) {
+        self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
+        self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
+        self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
+        self.tablet_enabled = settings.tablet_enabled;
+        self.tablet_pressure_strength = settings.tablet_pressure_strength;
+        self.tablet_pressure_radius = settings.tablet_pressure_radius;
+        self.model_colors
+            .insert("mandible".to_string(), settings.model_color_mandible);
+        self.model_colors
+            .insert("maxilla".to_string(), settings.model_color_maxilla);
+        self.model_colors
+            .insert("bite".to_string(), settings.model_color_bite);
+    }
+
+    pub fn color_for_arch(&self, key: &str) -> [f32; 3] {
+        self.model_colors
+            .get(key)
+            .copied()
+            .unwrap_or(match key {
+                "maxilla" => [0.85, 0.80, 0.89],
+                "bite" => [0.78, 0.49, 1.0],
+                _ => [0.94, 0.89, 0.81],
+            })
+    }
+
     fn bump_rev(&mut self) -> u64 {
         self.next_rev += 1;
         self.next_rev
@@ -203,6 +285,11 @@ impl ViewerPanelState {
         self.trimmed_meshes.clear();
         self.occ_collider_cache.clear();
         self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.clipped_arches_session.clear();
+        self.clip_gizmo_active = None;
+        self.clip_gizmo_hovered = None;
+        self.confirm_reset_model_open = false;
         self.clip_plane_enabled = false;
         self.clip_box_enabled = false;
         self.is_model_sculpting = false;
@@ -216,6 +303,7 @@ impl ViewerPanelState {
         self.occ_active_rot_deg = None;
         self.occ_active_move_label = None;
         self.pending_base_job = None;
+        self.geometry_dirty_for_design = false;
 
         let mut overall_min = Vec3::splat(f32::INFINITY);
         let mut overall_max = Vec3::splat(f32::NEG_INFINITY);
@@ -239,6 +327,12 @@ impl ViewerPanelState {
                         .and_then(|o| o.as_ref())
                         .map(|rel| case_dir.join(rel))
                         .filter(|p| p.exists())
+                        .or_else(|| {
+                            ["ply", "stl", "obj"]
+                                .iter()
+                                .map(|ext| case_dir.join(format!("working/{}_trimmed.{}", scan_key, ext)))
+                                .find(|p| p.exists())
+                        })
                         .and_then(|p| TriMeshData::load_from_path(&p).ok());
                     self.insert_mesh(scan_key, mesh.clone());
                     if let Some(tm) = loaded_trimmed {
@@ -278,6 +372,34 @@ impl ViewerPanelState {
                 self.occ_collider_cache.insert(key.to_string(), (*rev, col));
             }
         }
+        let needs_ext = self
+            .ext_sculpt_collider_cache
+            .get(key)
+            .map(|(cached_rev, _)| *cached_rev != *rev)
+            .unwrap_or(true);
+        if needs_ext {
+            if let Some(ecol) = CrownSculptor::build_exterior_collider(mesh) {
+                self.ext_sculpt_collider_cache
+                    .insert(key.to_string(), (*rev, ecol));
+            }
+        }
+    }
+
+    fn pick_exterior_sculpt_hit(
+        &self,
+        key: &str,
+        ro: Vec3,
+        rd: Vec3,
+        brush_radius: f32,
+        anchor_hint: Option<Vec3>,
+    ) -> Option<(Vec3, Vec3)> {
+        let ext_col = self
+            .ext_sculpt_collider_cache
+            .get(key)
+            .or_else(|| self.occ_collider_cache.get(key))
+            .map(|(_, c)| c)?;
+        let fb_col = self.occ_collider_cache.get(key).map(|(_, c)| c);
+        CrownSculptor::pick_exterior_brush_hit(ext_col, fb_col, ro, rd, brush_radius, anchor_hint)
     }
 
     pub fn refresh_occlusion_analysis(&mut self, case: &DentalCase) {
@@ -350,6 +472,7 @@ impl ViewerPanelState {
             if self.undo_stack.len() > 25 {
                 self.undo_stack.remove(0);
             }
+            self.redo_stack.clear();
         }
     }
 
@@ -507,10 +630,13 @@ impl ViewerPanelState {
         self.push_undo_arches(&[key], case);
     }
 
-    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
-        let Some((prev_meshes, prev_case)) = self.undo_stack.pop() else {
-            return false;
-        };
+    fn restore_history_entry(
+        &mut self,
+        prev_meshes: Vec<(String, TriMeshData, Option<TriMeshData>)>,
+        prev_case: DentalCase,
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+    ) {
         let keys: Vec<String> = prev_meshes.iter().map(|(k, _, _)| k.clone()).collect();
         *case = prev_case;
         self.model_sculpt_cache = None;
@@ -545,10 +671,208 @@ impl ViewerPanelState {
         let _ = case_manager.save_case(case);
         self.reset_clip_offset_only();
         self.refresh_occlusion_analysis(case);
+    }
+
+    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some((prev_meshes, prev_case)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let mut cur_saved = Vec::new();
+        for (k, _, _) in &prev_meshes {
+            if let Some((m, _)) = self.meshes.get(k) {
+                cur_saved.push((k.clone(), m.clone(), self.trimmed_meshes.get(k).cloned()));
+            }
+        }
+        if !cur_saved.is_empty() {
+            self.redo_stack.push((cur_saved, case.clone()));
+            if self.redo_stack.len() > 25 {
+                self.redo_stack.remove(0);
+            }
+        }
+        self.restore_history_entry(prev_meshes, prev_case, case, case_manager);
         true
     }
 
-    fn save_working_mesh(&self, key: &str, case: &mut DentalCase, case_manager: &CaseManager) {
+    pub fn redo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some((next_meshes, next_case)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let mut cur_saved = Vec::new();
+        for (k, _, _) in &next_meshes {
+            if let Some((m, _)) = self.meshes.get(k) {
+                cur_saved.push((k.clone(), m.clone(), self.trimmed_meshes.get(k).cloned()));
+            }
+        }
+        if !cur_saved.is_empty() {
+            self.undo_stack.push((cur_saved, case.clone()));
+            if self.undo_stack.len() > 25 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.restore_history_entry(next_meshes, next_case, case, case_manager);
+        true
+    }
+
+    /// Aplica el recorte 3D (plano o caja) sobre la arcada activa, avanzando automáticamente
+    /// hacia la arcada antagonista con el plano invertido si aún no ha sido recortada, y cerrando
+    /// el plano automáticamente una vez que ambas arcadas (o la única existente) quedan recortadas.
+    pub fn apply_active_clip(
+        &mut self,
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+    ) -> Result<String, String> {
+        let key = self.active_arch.clone();
+        let Some((m, _)) = self.meshes.get(&key).cloned() else {
+            return Err(tr(
+                "No hay malla activa para recortar.",
+                "No active mesh to trim.",
+                "Nenhuma malha ativa para recortar.",
+            )
+            .to_string());
+        };
+        let (orig, norm, _) = self.active_plane_origin_and_normal();
+        let mut clipped = if self.clip_plane_enabled {
+            clip_by_plane(&m, orig, norm, self.clip_invert)
+        } else {
+            clip_by_box(&m, self.box_min, self.box_max, self.clip_invert)
+        };
+        if clipped.is_empty() {
+            return Err(tr(
+                "El recorte eliminó toda la malla; prueba invertir o centrar el plano.",
+                "Trim removed the entire mesh; try inverting or centering the plane.",
+                "O recorte removeu toda a malha; tente inverter ou centralizar o plano.",
+            )
+            .to_string());
+        }
+        self.push_undo(&key, case);
+        if key == case.prep_arch {
+            clipped.custom_scalars =
+                compute_undercut_angles_deg(&clipped, Vec3::from_array(case.insertion_axis));
+        }
+        self.insert_mesh(&key, clipped.clone());
+        self.trimmed_meshes.insert(key.clone(), clipped);
+        self.model_sculpt_cache = None;
+        self.occ_collider_cache.remove(&key);
+        self.save_working_mesh(&key, case, case_manager);
+        self.save_trimmed_mesh(&key, case, case_manager);
+        self.clipped_arches_session.insert(key.clone());
+        self.refresh_occlusion_analysis(case);
+
+        let opposing = match key.as_str() {
+            "mandible" => Some("maxilla"),
+            "maxilla" => Some("mandible"),
+            _ => None,
+        };
+        if let Some(other) = opposing {
+            if self.meshes.contains_key(other) && !self.clipped_arches_session.contains(other) {
+                self.switch_active_arch(other);
+                self.clip_invert = !self.clip_invert;
+                self.plane_tilt_x = 0.0;
+                self.plane_tilt_y = 0.0;
+                self.plane_offset = 0.0;
+                self.clip_vis_rev = self.bump_rev();
+                let next_lbl = if other == "maxilla" {
+                    tr("Maxilar", "Maxilla", "Maxila")
+                } else {
+                    tr("Mandíbula", "Mandible", "Mandíbula")
+                };
+                return Ok(format!(
+                    "✔ {} → {}: {}",
+                    tr(
+                        "Recorte aplicado y plano invertido automáticamente",
+                        "Trim applied and plane auto-inverted",
+                        "Recorte aplicado e plano invertido automaticamente",
+                    ),
+                    tr("ahora recortando", "now trimming", "agora recortando"),
+                    next_lbl
+                ));
+            }
+        }
+
+        // Ambos modelos recortados (o solo había uno): cerrar plano de recorte automáticamente
+        self.clip_plane_enabled = false;
+        self.clip_box_enabled = false;
+        self.clip_gizmo_active = None;
+        self.clip_gizmo_hovered = None;
+        self.clipped_arches_session.clear();
+        self.reset_clip_offset_only();
+        Ok(tr(
+            "✔ Recorte aplicado y herramienta cerrada automáticamente. Listo para Zócalo / Ahuecado.",
+            "✔ Trim applied and tool auto-closed. Ready for Solid / Hollow Base.",
+            "✔ Recorte aplicado e ferramenta fechada automaticamente. Pronto para Base / Hollow.",
+        )
+        .to_string())
+    }
+
+    /// Reinicia el modelo activo (o ambos modelos) al escaneo original (`raw`), eliminando
+    /// recortes, esculpidos, zócalos/hollow y alineación oclusal previa.
+    pub fn reset_models_to_raw(
+        &mut self,
+        all_arches: bool,
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+    ) -> bool {
+        let targets: Vec<String> = if all_arches {
+            ["mandible", "maxilla", "bite"]
+                .iter()
+                .filter(|k| case.scans_raw.get(**k).and_then(|o| o.as_ref()).is_some())
+                .map(|k| k.to_string())
+                .collect()
+        } else {
+            vec![self.active_arch.clone()]
+        };
+        if targets.is_empty() {
+            return false;
+        }
+        let target_refs: Vec<&str> = targets.iter().map(|s| s.as_str()).collect();
+        self.push_undo_arches(&target_refs, case);
+
+        let case_dir = case_manager.get_case_dir(&case.case_id);
+        let mut any = false;
+        for key in &targets {
+            if let Some(raw_copy) = case_manager.reset_working_scan_to_raw(case, key) {
+                case.scans_trimmed.insert(key.clone(), None);
+                for old_ext in ["stl", "ply", "obj"] {
+                    let stale = case_dir.join(format!("working/{}_trimmed.{}", key, old_ext));
+                    if stale.exists() {
+                        let _ = std::fs::remove_file(&stale);
+                    }
+                }
+                if key == "maxilla" || key == "mandible" {
+                    case.occlusion_config.set_arch_mat4(key, Mat4::IDENTITY);
+                }
+                if let Ok(mut m) = TriMeshData::load_from_path(&raw_copy) {
+                    if key == &case.prep_arch {
+                        m.custom_scalars = compute_undercut_angles_deg(
+                            &m,
+                            Vec3::from_array(case.insertion_axis),
+                        );
+                    }
+                    self.insert_mesh(key, m.clone());
+                    self.trimmed_meshes.insert(key.clone(), m);
+                    self.occ_collider_cache.remove(key);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.model_sculpt_cache = None;
+            self.clip_plane_enabled = false;
+            self.clip_box_enabled = false;
+            self.clip_gizmo_active = None;
+            self.clip_gizmo_hovered = None;
+            self.clipped_arches_session.clear();
+            self.occlusion_gizmo_enabled = false;
+            self.model_sculpt_enabled = false;
+            let _ = case_manager.save_case(case);
+            self.reset_clip_bounds();
+            self.refresh_occlusion_analysis(case);
+        }
+        any
+    }
+
+    fn save_working_mesh(&mut self, key: &str, case: &mut DentalCase, case_manager: &CaseManager) {
+        self.geometry_dirty_for_design = true;
         if let Some((mesh, _)) = self.meshes.get(key) {
             let case_dir = case_manager.get_case_dir(&case.case_id);
             let use_ply = mesh.has_vertex_colors();
@@ -939,9 +1263,10 @@ impl ViewerPanelState {
                     None
                 };
 
+                let stylus_nav = self.camera.is_stylus_nav_override(ui);
                 if gizmo_active {
                     let shift_down = ui.input(|i| i.modifiers.shift);
-                    if ui.input(|i| i.pointer.primary_pressed()) && resp.hovered() {
+                    if ui.input(|i| i.pointer.primary_pressed()) && !stylus_nav && resp.hovered() {
                         if let Some(p_pos) = ui.input(|i| i.pointer.interact_pos()) {
                             let hit_handle = occ_overlay
                                 .as_ref()
@@ -981,7 +1306,7 @@ impl ViewerPanelState {
                         }
                     }
 
-                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    let primary_down = ui.input(|i| i.pointer.primary_down()) && !stylus_nav;
                     if primary_down && self.occ_active_handle.is_some() {
                         if let Some(curr_pos) = ui.input(|i| i.pointer.interact_pos()) {
                             let hid = self.occ_active_handle.clone().unwrap_or_default();
@@ -1136,21 +1461,29 @@ impl ViewerPanelState {
                     && self.meshes.contains_key(&sculpt_arch_key);
 
                 if sculpt_active {
-                    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
-                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    let sec_down_sc = ui.input(|i| i.pointer.secondary_down());
+                    let primary_pressed = ui.input(|i| i.pointer.primary_pressed()) && !sec_down_sc && !stylus_nav;
+                    let primary_down = ui.input(|i| i.pointer.primary_down()) && !sec_down_sc && !stylus_nav;
 
                     if !self.is_model_sculpting {
                         self.ensure_cached_collider(&sculpt_arch_key);
                     }
 
-                    // Actualizar cursor 3D bajo el puntero
+                    // Actualizar cursor 3D bajo el puntero (solo superficie exterior + snap cervical)
                     if resp.hovered() {
                         if let Some(hpos) = ui.input(|i| i.pointer.hover_pos()) {
                             let (ro, rd) = self.camera.screen_ray(hpos, rect);
-                            let hit_opt = self
-                                .occ_collider_cache
-                                .get(&sculpt_arch_key)
-                                .and_then(|(_, col)| col.cast_ray(ro, rd, 280.0).map(|(_, p)| p));
+                            let hit_pair = self.pick_exterior_sculpt_hit(
+                                &sculpt_arch_key,
+                                ro,
+                                rd,
+                                self.model_sculpt_radius_mm,
+                                self.last_model_sculpt_pt,
+                            );
+                            let hit_opt = hit_pair.map(|(p, _)| p);
+                            if let Some((_, hn)) = hit_pair {
+                                self.model_sculpt_hover_normal = hn;
+                            }
                             if hit_opt != self.model_sculpt_hover_3d {
                                 self.model_sculpt_hover_3d = hit_opt;
                                 self.model_sculpt_cursor_rev = self.bump_rev();
@@ -1180,48 +1513,133 @@ impl ViewerPanelState {
                             }
                             self.is_model_sculpting = true;
                             self.last_model_sculpt_pt = None;
+                            self.last_model_sculpt_pressure = 0.0;
                             self.model_sculpt_dabs.clear();
                             let _ = hit_pt;
                         }
                     }
 
                     if primary_down && self.is_model_sculpting {
-                        if let Some(curr_pos) = ui.input(|i| i.pointer.interact_pos()) {
-                            let (ro, rd) = self.camera.screen_ray(curr_pos, rect);
-                            if let Some(hit_pt) = self
-                                .occ_collider_cache
-                                .get(&sculpt_arch_key)
-                                .and_then(|(_, col)| col.cast_ray(ro, rd, 280.0).map(|(_, p)| p))
-                            {
-                                self.model_sculpt_hover_3d = Some(hit_pt);
-                                self.model_sculpt_cursor_rev = self.bump_rev();
-                                let min_spacing = (self.model_sculpt_radius_mm * 0.16).max(0.06);
-                                let should_dab = self
-                                    .last_model_sculpt_pt
-                                    .map(|lp| hit_pt.distance(lp) >= min_spacing)
-                                    .unwrap_or(true);
-                                if should_dab {
-                                    let mode = self.model_sculpt_mode;
-                                    let rad = self.model_sculpt_radius_mm;
-                                    let str_mm = self.model_sculpt_strength_mm;
-                                    let rev_new = self.bump_rev();
-                                    if let (Some((_, ref scache)), Some((mesh, rev))) = (
-                                        self.model_sculpt_cache.as_ref(),
-                                        self.meshes.get_mut(&sculpt_arch_key),
-                                    ) {
-                                        CrownSculptor::apply_brush_stroke_cached(
-                                            mesh, hit_pt, mode, rad, str_mm, 0.0, scache,
-                                        );
-                                        *rev = rev_new;
+                        if self.tablet_enabled && self.tablet_state.stroke_samples.len() > 1 {
+                            let samples = self.tablet_state.stroke_samples.clone();
+                            for sample in samples {
+                                if !rect.contains(sample.pos) {
+                                    continue;
+                                }
+                                let (ro, rd) = self.camera.screen_ray(sample.pos, rect);
+                                let (rad, str_mm) = crate::core::tablet::modulate_brush_params(
+                                    self.model_sculpt_radius_mm,
+                                    self.model_sculpt_strength_mm,
+                                    true,
+                                    sample.pressure,
+                                    self.tablet_pressure_strength,
+                                    self.tablet_pressure_radius,
+                                );
+                                if let Some((hit_pt, hit_n)) = self.pick_exterior_sculpt_hit(
+                                    &sculpt_arch_key,
+                                    ro,
+                                    rd,
+                                    rad,
+                                    self.last_model_sculpt_pt.or(self.model_sculpt_hover_3d),
+                                ) {
+                                    self.model_sculpt_hover_3d = Some(hit_pt);
+                                    self.model_sculpt_hover_normal = hit_n;
+                                    self.model_sculpt_cursor_rev = self.bump_rev();
+                                    if str_mm <= 0.0005 {
+                                        continue;
                                     }
-                                    self.last_model_sculpt_pt = Some(hit_pt);
-                                    self.model_sculpt_dabs.push((hit_pt, mode, rad, str_mm));
+                                    let min_spacing = if self.model_sculpt_mode == SculptMode::Smooth {
+                                        (rad * 0.05).clamp(0.02, 0.09)
+                                    } else {
+                                        (rad * 0.09).clamp(0.03, 0.16)
+                                    };
+                                    let dist_ok = self
+                                        .last_model_sculpt_pt
+                                        .map(|lp| hit_pt.distance(lp) >= min_spacing)
+                                        .unwrap_or(true);
+                                    let press_bump =
+                                        sample.pressure >= self.last_model_sculpt_pressure + 0.07;
+                                    if dist_ok || press_bump {
+                                        let mode = self.model_sculpt_mode;
+                                        let rev_new = self.bump_rev();
+                                        if let (Some((_, ref scache)), Some((mesh, rev))) = (
+                                            self.model_sculpt_cache.as_ref(),
+                                            self.meshes.get_mut(&sculpt_arch_key),
+                                        ) {
+                                            CrownSculptor::apply_brush_stroke_cached(
+                                                mesh, hit_pt, mode, rad, str_mm, 0.0, scache,
+                                            );
+                                            *rev = rev_new;
+                                        }
+                                        self.last_model_sculpt_pt = Some(hit_pt);
+                                        self.last_model_sculpt_pressure = sample.pressure;
+                                        self.model_sculpt_dabs.push((hit_pt, mode, rad, str_mm));
+                                    }
+                                }
+                            }
+                        } else if let Some(curr_pos) = ui.input(|i| i.pointer.interact_pos()) {
+                            let (ro, rd) = self.camera.screen_ray(curr_pos, rect);
+                            let pen_active = self.tablet_enabled && self.tablet_state.pen_active;
+                            let eff_p = if pen_active {
+                                self.tablet_state.effective_pressure
+                            } else {
+                                0.0
+                            };
+                            let (rad, str_mm) = crate::core::tablet::modulate_brush_params(
+                                self.model_sculpt_radius_mm,
+                                self.model_sculpt_strength_mm,
+                                pen_active,
+                                self.tablet_state.effective_pressure,
+                                self.tablet_pressure_strength,
+                                self.tablet_pressure_radius,
+                            );
+                            if let Some((hit_pt, hit_n)) = self.pick_exterior_sculpt_hit(
+                                &sculpt_arch_key,
+                                ro,
+                                rd,
+                                rad,
+                                self.last_model_sculpt_pt.or(self.model_sculpt_hover_3d),
+                            ) {
+                                self.model_sculpt_hover_3d = Some(hit_pt);
+                                self.model_sculpt_hover_normal = hit_n;
+                                self.model_sculpt_cursor_rev = self.bump_rev();
+                                if str_mm > 0.0005 {
+                                    let min_spacing = if self.model_sculpt_mode == SculptMode::Smooth {
+                                        (rad * 0.05).clamp(0.02, 0.09)
+                                    } else {
+                                        (rad * 0.09).clamp(0.03, 0.16)
+                                    };
+                                    let dist_ok = self
+                                        .last_model_sculpt_pt
+                                        .map(|lp| hit_pt.distance(lp) >= min_spacing)
+                                        .unwrap_or(true);
+                                    let press_bump =
+                                        pen_active && eff_p >= self.last_model_sculpt_pressure + 0.07;
+                                    if dist_ok || press_bump {
+                                        let mode = self.model_sculpt_mode;
+                                        let rev_new = self.bump_rev();
+                                        if let (Some((_, ref scache)), Some((mesh, rev))) = (
+                                            self.model_sculpt_cache.as_ref(),
+                                            self.meshes.get_mut(&sculpt_arch_key),
+                                        ) {
+                                            CrownSculptor::apply_brush_stroke_cached(
+                                                mesh, hit_pt, mode, rad, str_mm, 0.0, scache,
+                                            );
+                                            *rev = rev_new;
+                                        }
+                                        self.last_model_sculpt_pt = Some(hit_pt);
+                                        if pen_active {
+                                            self.last_model_sculpt_pressure = eff_p;
+                                        }
+                                        self.model_sculpt_dabs.push((hit_pt, mode, rad, str_mm));
+                                    }
                                 }
                             }
                         }
                     } else if !primary_down && self.is_model_sculpting {
                         self.is_model_sculpting = false;
                         self.last_model_sculpt_pt = None;
+                        self.last_model_sculpt_pressure = 0.0;
                         let is_wt = self
                             .mesh_watertight
                             .get(&sculpt_arch_key)
@@ -1254,6 +1672,7 @@ impl ViewerPanelState {
                         }
                         self.model_sculpt_dabs.clear();
                         self.occ_collider_cache.remove(&sculpt_arch_key);
+                        self.ext_sculpt_collider_cache.remove(&sculpt_arch_key);
                         self.save_working_mesh(&sculpt_arch_key, case, case_manager);
                         if case
                             .scans_trimmed
@@ -1275,9 +1694,9 @@ impl ViewerPanelState {
                 // Preparar capas para GPU
                 let mut layers = Vec::new();
                 let colors: [(&str, [f32; 3]); 3] = [
-                    ("mandible", [0.94, 0.89, 0.81]),
-                    ("maxilla", [0.85, 0.80, 0.89]),
-                    ("bite", [0.78, 0.49, 1.0]),
+                    ("mandible", self.color_for_arch("mandible")),
+                    ("maxilla", self.color_for_arch("maxilla")),
+                    ("bite", self.color_for_arch("bite")),
                 ];
                 let both_jaws = self.meshes.contains_key(mov_key_view)
                     && self.meshes.contains_key(fix_key_view);
@@ -1398,19 +1817,44 @@ impl ViewerPanelState {
 
                     if sculpt_active {
                         if let Some(cp) = self.model_sculpt_hover_3d {
-                            let sph_rad = (self.model_sculpt_radius_mm * 0.34).clamp(0.14, 1.80);
+                            let disp_r = if self.tablet_enabled
+                                && self.tablet_state.pen_active
+                                && self.is_model_sculpting
+                            {
+                                crate::core::tablet::modulate_brush_params(
+                                    self.model_sculpt_radius_mm,
+                                    self.model_sculpt_strength_mm,
+                                    true,
+                                    self.tablet_state.effective_pressure,
+                                    self.tablet_pressure_strength,
+                                    self.tablet_pressure_radius,
+                                )
+                                .0
+                            } else {
+                                self.model_sculpt_radius_mm
+                            };
                             let col = match self.model_sculpt_mode {
-                                SculptMode::Add => [0.20, 0.83, 0.60],
-                                SculptMode::Remove => [0.96, 0.25, 0.37],
-                                SculptMode::Smooth => [0.22, 0.74, 0.97],
+                                SculptMode::Add => [0.14, 0.82, 0.98],
+                                SculptMode::Remove => [0.98, 0.30, 0.38],
+                                SculptMode::Smooth => [0.22, 0.90, 0.56],
                                 SculptMode::FillCavity => [0.96, 0.68, 0.18],
                             };
                             if !guard.is_mesh_current("v2_sculpt_cursor", self.model_sculpt_cursor_rev) {
-                                let sph = build_uv_sphere(cp, sph_rad, 12, 16);
+                                let ext_col = self
+                                    .ext_sculpt_collider_cache
+                                    .get(&sculpt_arch_key)
+                                    .or_else(|| self.occ_collider_cache.get(&sculpt_arch_key))
+                                    .map(|(_, c)| c);
+                                let ring_mesh = CrownSculptor::build_projected_brush_ring(
+                                    cp,
+                                    self.model_sculpt_hover_normal,
+                                    disp_r,
+                                    ext_col,
+                                );
                                 guard.ensure_mesh_uploaded(
                                     "v2_sculpt_cursor",
                                     self.model_sculpt_cursor_rev,
-                                    &sph,
+                                    &ring_mesh,
                                     ColorMapKind::Solid,
                                 );
                             }
@@ -1418,8 +1862,9 @@ impl ViewerPanelState {
                                 "v2_sculpt_cursor",
                                 self.model_sculpt_cursor_rev,
                                 col,
-                                0.36,
+                                0.92,
                             );
+                            sp_sc.unlit = true;
                             sp_sc.clip_affected = false;
                             layers.push(sp_sc);
                         }
@@ -1453,30 +1898,237 @@ impl ViewerPanelState {
                     );
                 }
 
-                // Aro guía 2D del radio real del pincel en pantalla durante Esculpido Libre de Modelo
-                if sculpt_active {
-                    if let Some(cp) = self.model_sculpt_hover_3d {
-                        if let Some(sp2d) = self.camera.world_to_screen(cp, rect) {
-                            let (cam_r, _) = self.camera.right_and_up();
-                            let edge_px = self
-                                .camera
-                                .world_to_screen(cp + cam_r * self.model_sculpt_radius_mm, rect)
-                                .map(|ep| ep.distance(sp2d))
-                                .unwrap_or(18.0)
-                                .clamp(6.0, 220.0);
-                            let ring_col = match self.model_sculpt_mode {
-                                SculptMode::Add => Color32::from_rgb(0x22, 0xC5, 0x5E),
-                                SculptMode::Remove => Color32::from_rgb(0xF4, 0x3F, 0x5E),
-                                SculptMode::Smooth => Color32::from_rgb(0x38, 0xBD, 0xF8),
-                                SculptMode::FillCavity => Color32::from_rgb(0xF5, 0x9E, 0x0B),
-                            };
-                            ui.painter().circle_stroke(
-                                sp2d,
-                                edge_px,
-                                Stroke::new(1.6_f32, ring_col),
-                            );
+                // ==================================================================
+                // GIZMO 3D INTERACTIVO DEL PLANO DE RECORTE (Subir/Bajar + Girar X/Y + Medida mm)
+                // ==================================================================
+                let clip_gizmo_on = self.clip_plane_enabled
+                    && !gizmo_active
+                    && !sculpt_active
+                    && self.meshes.contains_key(&self.active_arch);
+                if clip_gizmo_on {
+                    let (orig, n, half_diag) = self.active_plane_origin_and_normal();
+                    let (tu, tv, _) = build_orthonormal_basis(n);
+                    let arrow_len = (half_diag * 0.42).clamp(6.0, 18.0);
+                    let rot_rad = (half_diag * 0.92).clamp(11.0, 34.0);
+                    let p_up = orig + n * arrow_len;
+                    let p_dn = orig - n * arrow_len;
+                    let p_tx = orig + tv * rot_rad;
+                    let p_ty = orig + tu * rot_rad;
+
+                    let s_orig = self.camera.world_to_screen(orig, rect);
+                    let s_up = self.camera.world_to_screen(p_up, rect);
+                    let s_dn = self.camera.world_to_screen(p_dn, rect);
+                    let s_tx = self.camera.world_to_screen(p_tx, rect);
+                    let s_ty = self.camera.world_to_screen(p_ty, rect);
+
+                    let sec_down_cg = ui.input(|i| i.pointer.secondary_down());
+                    let pri_pressed_cg = ui.input(|i| i.pointer.primary_pressed()) && !sec_down_cg && !stylus_nav;
+                    let pri_down_cg = ui.input(|i| i.pointer.primary_down()) && !sec_down_cg && !stylus_nav;
+                    let hov_pos_cg = ui.input(|i| i.pointer.hover_pos());
+                    let int_pos_cg = ui.input(|i| i.pointer.interact_pos());
+
+                    if self.clip_gizmo_active.is_none() {
+                        self.clip_gizmo_hovered = None;
+                        if resp.hovered() {
+                            if let Some(hp) = hov_pos_cg {
+                                let hit_r = 16.0_f32;
+                                let mut best: Option<(&'static str, f32)> = None;
+                                for (tag, opt_p) in [
+                                    ("move", s_up),
+                                    ("move", s_dn),
+                                    ("move", s_orig),
+                                    ("tilt_x", s_tx),
+                                    ("tilt_y", s_ty),
+                                ] {
+                                    if let Some(sp) = opt_p {
+                                        let d = hp.distance(sp);
+                                        if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+                                            best = Some((tag, d));
+                                        }
+                                    }
+                                }
+                                self.clip_gizmo_hovered = best.map(|(t, _)| t);
+                                if pri_pressed_cg {
+                                    if let Some(hit_tag) = self.clip_gizmo_hovered {
+                                        self.clip_gizmo_active = Some(hit_tag);
+                                        self.clip_gizmo_drag_start_pos = int_pos_cg.unwrap_or(hp);
+                                        self.clip_gizmo_start_offset = self.plane_offset;
+                                        self.clip_gizmo_start_tilt_x = self.plane_tilt_x;
+                                        self.clip_gizmo_start_tilt_y = self.plane_tilt_y;
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    if let Some(act_tag) = self.clip_gizmo_active {
+                        if pri_down_cg {
+                            if let Some(cur_p) = int_pos_cg.or(hov_pos_cg) {
+                                let d2d = cur_p - self.clip_gizmo_drag_start_pos;
+                                match act_tag {
+                                    "move" => {
+                                        let (axis_2d, mm_per_px) =
+                                            self.camera.screen_axis_dir_and_scale(orig, n, rect);
+                                        let delta_mm = d2d.dot(axis_2d) * mm_per_px;
+                                        self.plane_offset = (self.clip_gizmo_start_offset + delta_mm)
+                                            .clamp(-half_diag, half_diag);
+                                    }
+                                    "tilt_x" => {
+                                        self.plane_tilt_x = (self.clip_gizmo_start_tilt_x - d2d.y * 0.45)
+                                            .clamp(-90.0, 90.0);
+                                    }
+                                    "tilt_y" => {
+                                        self.plane_tilt_y = (self.clip_gizmo_start_tilt_y + d2d.x * 0.45)
+                                            .clamp(-90.0, 90.0);
+                                    }
+                                    _ => {}
+                                }
+                                self.clip_vis_rev = self.bump_rev();
+                            }
+                        } else {
+                            self.clip_gizmo_active = None;
+                        }
+                    }
+
+                    if self.clip_gizmo_hovered.is_some() || self.clip_gizmo_active.is_some() {
+                        ctx.set_cursor_icon(if self.clip_gizmo_active.is_some() {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
+
+                    // Dibujar ejes, flechas de subida/bajada, nodos de giro X/Y y etiqueta de medida en mm
+                    let pnt = ui.painter();
+                    let move_hi = self.clip_gizmo_active == Some("move")
+                        || self.clip_gizmo_hovered == Some("move");
+                    let tx_hi = self.clip_gizmo_active == Some("tilt_x")
+                        || self.clip_gizmo_hovered == Some("tilt_x");
+                    let ty_hi = self.clip_gizmo_active == Some("tilt_y")
+                        || self.clip_gizmo_hovered == Some("tilt_y");
+
+                    let move_col = if move_hi {
+                        Color32::from_rgb(0x34, 0xD3, 0x99)
+                    } else {
+                        Color32::from_rgb(0x22, 0xD3, 0xEE)
+                    };
+                    if let (Some(a), Some(b)) = (s_dn, s_up) {
+                        pnt.line_segment([a, b], Stroke::new(if move_hi { 3.6_f32 } else { 2.6_f32 }, move_col));
+                        let dir = (b - a).normalized();
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        for &(tip, sgn) in &[(b, -1.0_f32), (a, 1.0_f32)] {
+                            let base_p = tip + dir * (sgn * 11.0);
+                            pnt.add(egui::Shape::convex_polygon(
+                                vec![tip, base_p + perp * 6.0, base_p - perp * 6.0],
+                                move_col,
+                                Stroke::new(1.0_f32, Color32::WHITE),
+                            ));
+                        }
+                    }
+                    if let Some(c0) = s_orig {
+                        pnt.circle_filled(c0, if move_hi { 7.5 } else { 6.0 }, move_col);
+                        pnt.circle_stroke(c0, if move_hi { 7.5 } else { 6.0 }, Stroke::new(1.4_f32, Color32::WHITE));
+                    }
+                    if let (Some(c0), Some(ptx)) = (s_orig, s_tx) {
+                        let col = if tx_hi {
+                            Color32::from_rgb(0xFB, 0xBF, 0x24)
+                        } else {
+                            Color32::from_rgb(0xF5, 0x9E, 0x0B)
+                        };
+                        pnt.line_segment([c0, ptx], Stroke::new(1.5_f32, col.gamma_multiply(0.75)));
+                        pnt.circle_filled(ptx, if tx_hi { 9.5 } else { 7.5 }, col);
+                        pnt.circle_stroke(ptx, if tx_hi { 9.5 } else { 7.5 }, Stroke::new(1.4_f32, Color32::WHITE));
+                        pnt.text(
+                            ptx,
+                            Align2::CENTER_CENTER,
+                            "↻",
+                            egui::FontId::proportional(11.0),
+                            Color32::from_rgb(0x18, 0x08, 0x22),
+                        );
+                    }
+                    if let (Some(c0), Some(pty)) = (s_orig, s_ty) {
+                        let col = if ty_hi {
+                            Color32::from_rgb(0xE8, 0x79, 0xF9)
+                        } else {
+                            Color32::from_rgb(0xC0, 0x84, 0xFC)
+                        };
+                        pnt.line_segment([c0, pty], Stroke::new(1.5_f32, col.gamma_multiply(0.75)));
+                        pnt.circle_filled(pty, if ty_hi { 9.5 } else { 7.5 }, col);
+                        pnt.circle_stroke(pty, if ty_hi { 9.5 } else { 7.5 }, Stroke::new(1.4_f32, Color32::WHITE));
+                        pnt.text(
+                            pty,
+                            Align2::CENTER_CENTER,
+                            "↺",
+                            egui::FontId::proportional(11.0),
+                            Color32::from_rgb(0x18, 0x08, 0x22),
+                        );
+                    }
+
+                    // Etiqueta numérica en vivo: cuánto sube/baja (mm) y altura conservada del modelo (Superior/Inferior)
+                    if let Some(anchor2d) = s_up.or(s_orig) {
+                        let arch_name = if self.active_arch == "maxilla" {
+                            tr("Maxilar", "Maxilla", "Maxila")
+                        } else if self.active_arch == "bite" {
+                            tr("Mordida", "Bite", "Mordida")
+                        } else {
+                            tr("Mandíbula", "Mandible", "Mandíbula")
+                        };
+                        let kept_n = if self.clip_invert { -n } else { n };
+                        let kept_span_mm = self
+                            .meshes
+                            .get(&self.active_arch)
+                            .map(|(m, _)| {
+                                m.positions
+                                    .iter()
+                                    .map(|&p| (p - orig).dot(kept_n))
+                                    .fold(0.0_f32, f32::max)
+                            })
+                            .unwrap_or(0.0);
+                        let badge_txt = if self.plane_tilt_x.abs() > 0.2 || self.plane_tilt_y.abs() > 0.2 {
+                            format!(
+                                "↕ {}: {:+.2} mm  |  {}: {:.1} mm  |  X:{:+.0}° Y:{:+.0}°",
+                                arch_name,
+                                self.plane_offset,
+                                tr("Conservado", "Kept", "Mantido"),
+                                kept_span_mm,
+                                self.plane_tilt_x,
+                                self.plane_tilt_y
+                            )
+                        } else {
+                            format!(
+                                "↕ {}: {:+.2} mm  |  {}: {:.1} mm",
+                                arch_name,
+                                self.plane_offset,
+                                tr("Altura conservada", "Kept height", "Altura mantida"),
+                                kept_span_mm
+                            )
+                        };
+                        let bpos = egui::pos2(
+                            (anchor2d.x + 14.0).clamp(rect.left() + 12.0, rect.right() - 280.0),
+                            (anchor2d.y - 24.0).clamp(rect.top() + 50.0, rect.bottom() - 48.0),
+                        );
+                        let galley = pnt.layout_no_wrap(
+                            badge_txt,
+                            egui::FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                        let bg_r = egui::Rect::from_min_size(bpos, galley.size() + egui::vec2(14.0, 8.0));
+                        pnt.rect_filled(
+                            bg_r,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(0x16, 0x05, 0x24, 228),
+                        );
+                        pnt.rect_stroke(
+                            bg_r,
+                            CornerRadius::same(6),
+                            Stroke::new(1.2_f32, move_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        pnt.galley(bpos + egui::vec2(7.0, 4.0), galley, Color32::WHITE);
+                    }
+                } else {
+                    self.clip_gizmo_active = None;
+                    self.clip_gizmo_hovered = None;
                 }
             });
 
@@ -1608,24 +2260,18 @@ impl ViewerPanelState {
                 }
 
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr("Restaurar Raw", "Restore Raw", "Restaurar Raw")).clicked() {
-                        let key = self.active_arch.clone();
-                        self.push_undo(&key, case);
-                        if let Some(p) = case_manager.reset_working_scan_to_raw(case, &key) {
-                            if let Ok(mut m) = TriMeshData::load_from_path(&p) {
-                                if key == case.prep_arch {
-                                    m.custom_scalars = compute_undercut_angles_deg(
-                                        &m,
-                                        Vec3::from_array(case.insertion_axis),
-                                    );
-                                }
-                                self.insert_mesh(&key, m.clone());
-                                self.trimmed_meshes.insert(key.clone(), m);
-                                self.model_sculpt_cache = None;
-                                self.reset_clip_bounds();
-                                action = ViewerAction::StatusMessage("Escaneo original restaurado.".to_string());
-                            }
-                        }
+                    if theme::danger_button(
+                        ui,
+                        tr("↺ Reiniciar Modelo", "↺ Reset Model", "↺ Reiniciar Modelo"),
+                    )
+                    .on_hover_text(tr(
+                        "Elimina recortes, zócalo, esculpido y alineación oclusal restaurando el escaneo original (pide confirmación)",
+                        "Discards trims, base, sculpting & occlusion alignment and restores original scan (asks confirmation)",
+                        "Descarta recortes, base, escultura e oclusão restaurando o escaneamento original (pede confirmação)",
+                    ))
+                    .clicked()
+                    {
+                        self.confirm_reset_model_open = true;
                     }
                     if ui.button(tr("Guardar Modelo", "Save Model", "Salvar Modelo")).clicked() {
                         let key = self.active_arch.clone();
@@ -1686,6 +2332,10 @@ impl ViewerPanelState {
                         self.clip_plane_enabled = !self.clip_plane_enabled;
                         if self.clip_plane_enabled {
                             self.clip_box_enabled = false;
+                            self.occlusion_gizmo_enabled = false;
+                            self.model_sculpt_enabled = false;
+                            self.clipped_arches_session.clear();
+                            self.clip_invert = self.active_arch == "maxilla";
                             self.reset_clip_bounds();
                         }
                     }
@@ -1693,6 +2343,9 @@ impl ViewerPanelState {
                         self.clip_box_enabled = !self.clip_box_enabled;
                         if self.clip_box_enabled {
                             self.clip_plane_enabled = false;
+                            self.occlusion_gizmo_enabled = false;
+                            self.model_sculpt_enabled = false;
+                            self.clipped_arches_session.clear();
                             self.reset_clip_bounds();
                         }
                     }
@@ -1761,51 +2414,14 @@ impl ViewerPanelState {
                 ui.add_enabled_ui(self.clip_plane_enabled || self.clip_box_enabled, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if theme::accent_button(ui, tr("✂ Aplicar Recorte", "✂ Apply Trim", "✂ Aplicar Recorte")).clicked() {
-                            let key = self.active_arch.clone();
-                            if let Some((m, _)) = self.meshes.get(&key).cloned() {
-                                let (orig, norm, _) = self.active_plane_origin_and_normal();
-                                let mut clipped = if self.clip_plane_enabled {
-                                    clip_by_plane(&m, orig, norm, self.clip_invert)
-                                } else {
-                                    clip_by_box(&m, self.box_min, self.box_max, self.clip_invert)
-                                };
-                                if !clipped.is_empty() {
-                                    self.push_undo(&key, case);
-                                    if key == case.prep_arch {
-                                        clipped.custom_scalars = compute_undercut_angles_deg(
-                                            &clipped,
-                                            Vec3::from_array(case.insertion_axis),
-                                        );
-                                    }
-                                    self.insert_mesh(&key, clipped.clone());
-                                    self.trimmed_meshes.insert(key.clone(), clipped);
-                                    self.model_sculpt_cache = None;
-                                    self.save_working_mesh(&key, case, case_manager);
-                                    self.save_trimmed_mesh(&key, case, case_manager);
-                                    self.reset_clip_offset_only();
-                                    action = ViewerAction::StatusMessage(
-                                        tr(
-                                            "Recorte 3D aplicado. Puedes mover el plano y cortar otra cara o cambiar de modelo.",
-                                            "3D trim applied. Move the plane to cut another side or switch model.",
-                                            "Recorte 3D aplicado. Mova o plano para cortar outro lado ou trocar de modelo.",
-                                        )
-                                        .to_string(),
-                                    );
-                                } else {
-                                    action = ViewerAction::StatusMessage(
-                                        tr(
-                                            "El recorte eliminó toda la malla; prueba invertir o centrar el plano.",
-                                            "Trim removed the entire mesh; try inverting or centering the plane.",
-                                            "O recorte removeu toda a malha; tente inverter ou centralizar o plano.",
-                                        )
-                                        .to_string(),
-                                    );
-                                }
+                            match self.apply_active_clip(case, case_manager) {
+                                Ok(msg) | Err(msg) => action = ViewerAction::StatusMessage(msg),
                             }
                         }
                         if ui.button(tr("✕ Cerrar", "✕ Close", "✕ Fechar")).clicked() {
                             self.clip_plane_enabled = false;
                             self.clip_box_enabled = false;
+                            self.clipped_arches_session.clear();
                         }
                     });
                 });
@@ -1823,73 +2439,101 @@ impl ViewerPanelState {
                     ui.radio_value(&mut self.base_down, true, tr("Inferior (-Z)", "Lower (-Z)", "Inferior (-Z)"));
                     ui.radio_value(&mut self.base_down, false, tr("Superior (+Z)", "Upper (+Z)", "Superior (+Z)"));
                 });
-                if ui
-                    .add_enabled(
-                        !job_busy,
-                        egui::Button::new(tr("🧱 Zócalo Sólido Imprimible", "🧱 Printable Solid Base", "🧱 Base Sólida Imprimível"))
-                            .min_size(egui::vec2(ui.available_width(), 25.0)),
-                    )
-                    .clicked()
-                {
-                    if self.start_solid_base_async(case) {
-                        action = ViewerAction::StatusMessage(
-                            tr(
-                                "Generando zócalo sólido imprimible en segundo plano...",
-                                "Generating printable solid base in background...",
-                                "Gerando base sólida imprimível em segundo plano...",
-                            )
-                            .to_string(),
-                        );
-                    }
-                }
-
-                ui.add_space(3.0);
-                ui.add(
-                    egui::Slider::new(&mut self.hollow_wall_mm, 1.0..=3.0)
-                        .step_by(0.1)
-                        .text(tr("Pared (mm)", "Wall (mm)", "Parede (mm)")),
+                ui.checkbox(
+                    &mut self.base_make_hollow,
+                    RichText::new(tr(
+                        "🕳 Ahuecar zócalo (Hollow 1–3 mm)",
+                        "🕳 Hollow Base (1–3 mm wall)",
+                        "🕳 Base Oca (Hollow 1–3 mm)",
+                    ))
+                    .size(10.5)
+                    .strong(),
                 );
+                if self.base_make_hollow {
+                    ui.add(
+                        egui::Slider::new(&mut self.hollow_wall_mm, 1.0..=3.0)
+                            .step_by(0.1)
+                            .text(tr("Pared (mm)", "Wall (mm)", "Parede (mm)")),
+                    );
+                }
                 ui.add_enabled_ui(!job_busy, |ui| {
-                    if theme::accent_button(ui, tr("🕳 Generar Modelo Hollow (1–3 mm)", "🕳 Generate Hollow Model (1–3 mm)", "🕳 Gerar Modelo Oco (1–3 mm)")).clicked() {
-                        if self.start_hollow_base_async(case) {
+                    let base_btn_lbl = if self.base_make_hollow {
+                        tr(
+                            "🧱 Generar Zócalo + Ahuecado (Hollow)",
+                            "🧱 Build Solid + Hollow Base",
+                            "🧱 Gerar Base + Oco (Hollow)",
+                        )
+                    } else {
+                        tr(
+                            "🧱 Generar Zócalo Sólido Imprimible",
+                            "🧱 Build Printable Solid Base",
+                            "🧱 Gerar Base Sólida Imprimível",
+                        )
+                    };
+                    if theme::accent_button(ui, base_btn_lbl).clicked() {
+                        if self.base_make_hollow {
+                            if self.start_hollow_base_async(case) {
+                                action = ViewerAction::StatusMessage(
+                                    tr(
+                                        "Generando zócalo + modelo hollow multi-núcleo en segundo plano...",
+                                        "Generating multi-core hollow base model in background...",
+                                        "Gerando base + modelo oco multi-núcleo em segundo plano...",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                        } else if self.start_solid_base_async(case) {
                             action = ViewerAction::StatusMessage(
                                 tr(
-                                    "Generando modelo hollow multi-núcleo en segundo plano...",
-                                    "Generating multi-core hollow model in background...",
-                                    "Gerando modelo oco multi-núcleo em segundo plano...",
+                                    "Generando zócalo sólido imprimible en segundo plano...",
+                                    "Generating printable solid base in background...",
+                                    "Gerando base sólida imprimível em segundo plano...",
                                 )
                                 .to_string(),
                             );
                         }
                     }
                 });
-                if ui
-                    .add_sized([ui.available_width(), 24.0], egui::Button::new(tr("👁 Ver Base / Ahuecado", "👁 View Base / Hollow", "👁 Ver Base / Oco")))
-                    .on_hover_text(tr(
-                        "Rota automáticamente hacia la base inferior/superior para ver la cavidad hollow abierta",
-                        "Automatically rotates toward the lower/upper base to inspect the open hollow cavity",
-                        "Rotaciona automaticamente para a base inferior/superior para ver a cavidade oca aberta",
-                    ))
-                    .clicked()
-                {
-                    if let Some((m, _)) = self.meshes.get(&self.active_arch) {
-                        let (mn, mx) = m.bounds();
-                        self.camera.frame_bounds(mn, mx);
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(tr("👁 Ver Base / Ahuecado", "👁 View Base / Hollow", "👁 Ver Base / Oco"))
+                        .on_hover_text(tr(
+                            "Rota automáticamente hacia la base inferior/superior para ver la cavidad hollow abierta",
+                            "Automatically rotates toward the lower/upper base to inspect the open hollow cavity",
+                            "Rotaciona automaticamente para a base inferior/superior para ver a cavidade oca aberta",
+                        ))
+                        .clicked()
+                    {
+                        if let Some((m, _)) = self.meshes.get(&self.active_arch) {
+                            let (mn, mx) = m.bounds();
+                            self.camera.frame_bounds(mn, mx);
+                        }
+                        if self.base_down {
+                            self.camera.set_view_occlusal_bottom();
+                        } else {
+                            self.camera.set_view_occlusal_top();
+                        }
+                        action = ViewerAction::StatusMessage(
+                            tr(
+                                "Vista enfocada en la base para inspeccionar el ahuecado (hollow).",
+                                "View focused on the base to inspect the hollow cavity.",
+                                "Vista focada na base para inspecionar a cavidade oca.",
+                            )
+                            .to_string(),
+                        );
                     }
-                    if self.base_down {
-                        self.camera.set_view_occlusal_bottom();
-                    } else {
-                        self.camera.set_view_occlusal_top();
+                    if theme::danger_button(ui, tr("↺ Reiniciar", "↺ Reset", "↺ Reiniciar"))
+                        .on_hover_text(tr(
+                            "Reiniciar modelo al escaneo original (con advertencia de seguridad)",
+                            "Reset model to original raw scan (with safety warning)",
+                            "Reiniciar modelo para o escaneamento original (com aviso de segurança)",
+                        ))
+                        .clicked()
+                    {
+                        self.confirm_reset_model_open = true;
                     }
-                    action = ViewerAction::StatusMessage(
-                        tr(
-                            "Vista enfocada en la base para inspeccionar el ahuecado (hollow).",
-                            "View focused on the base to inspect the hollow cavity.",
-                            "Vista focada na base para inspecionar a cavidade oca.",
-                        )
-                        .to_string(),
-                    );
-                }
+                });
             },
         );
 
@@ -1988,7 +2632,7 @@ impl ViewerPanelState {
                         ui,
                         self.model_sculpt_mode,
                         SculptMode::Add,
-                        tr("+ Aumentar", "+ Add", "+ Aumentar"),
+                        tr("+ Agregar", "+ Add", "+ Adicionar"),
                         tr(
                             "Agrega material suave sobre defectos o poros del escaneo.",
                             "Adds virtual material over scan pores or defects.",
@@ -2062,6 +2706,15 @@ impl ViewerPanelState {
                     egui::Slider::new(&mut self.model_sculpt_strength_mm, 0.02..=0.50)
                         .text(tr("Intensidad (mm)", "Strength (mm)", "Intensidade (mm)")),
                 );
+                if crate::core::tablet::draw_brush_tablet_controls(
+                    ui,
+                    &self.tablet_state,
+                    self.tablet_enabled,
+                    &mut self.tablet_pressure_strength,
+                    &mut self.tablet_pressure_radius,
+                ) {
+                    self.tablet_settings_dirty = true;
+                }
                 ui.label(
                     RichText::new(tr(
                         "Tip: Para tapar huecos de endodoncia usa '🩹 Rellenar Cavidad' con radio ligeramente mayor al hueco.",
@@ -2076,7 +2729,7 @@ impl ViewerPanelState {
                     if ui
                         .add_enabled(
                             can_undo,
-                            egui::Button::new(tr("↶ Deshacer (Ctrl+Z)", "↶ Undo (Ctrl+Z)", "↶ Desfazer (Ctrl+Z)")),
+                            egui::Button::new(tr("↺ Deshacer (Ctrl+Z)", "↺ Undo (Ctrl+Z)", "↺ Desfazer (Ctrl+Z)")),
                         )
                         .clicked()
                     {
@@ -2312,7 +2965,7 @@ impl ViewerPanelState {
                     if ui
                         .add_enabled(
                             can_undo,
-                            egui::Button::new(RichText::new("↶ Ctrl+Z").size(10.0)),
+                            egui::Button::new(RichText::new("↺ Ctrl+Z").size(10.0)),
                         )
                         .clicked()
                     {
@@ -2623,13 +3276,86 @@ impl ViewerPanelState {
                     ("maxilla", tr("Maxilar", "Maxilla", "Maxila")),
                     ("bite", tr("Mordida", "Bite", "Mordida")),
                 ] {
+                    let cur_col = self.color_for_arch(key);
+                    let sw_c32 = Color32::from_rgb(
+                        (cur_col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (cur_col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (cur_col[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    );
                     ui.horizontal(|ui| {
                         let vis = self.visible.entry(key.to_string()).or_insert(true);
                         ui.checkbox(vis, lbl);
+                        let (sw_rect, sw_resp) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::click());
+                        ui.painter().rect_filled(sw_rect, 3.0, sw_c32);
+                        let is_tgt = self.color_popup_open && self.color_popup_target == key;
+                        ui.painter().rect_stroke(
+                            sw_rect,
+                            3.0,
+                            Stroke::new(
+                                if is_tgt { 1.6_f32 } else { 1.0_f32 },
+                                if is_tgt {
+                                    theme::accent_cyan()
+                                } else {
+                                    theme::border_plum()
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        if sw_resp
+                            .on_hover_text(tr(
+                                "Cambiar color de visualización de este modelo",
+                                "Change display color for this model",
+                                "Alterar cor de visualização deste modelo",
+                            ))
+                            .clicked()
+                        {
+                            self.color_popup_target = key.to_string();
+                            self.color_popup_open = true;
+                        }
                         let op = self.opacity.entry(key.to_string()).or_insert(1.0);
                         ui.add(egui::Slider::new(op, 0.10..=1.0).show_value(false));
-                        ui.label(RichText::new(format!("{:.0}%", *op * 100.0)).size(10.0).color(theme::text_muted()));
+                        ui.label(
+                            RichText::new(format!("{:.0}%", *op * 100.0))
+                                .size(10.0)
+                                .color(theme::text_muted()),
+                        );
                     });
+                }
+                ui.add_space(3.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(
+                                "🎨 Menú Color de Modelos...",
+                                "🎨 Model Color Menu...",
+                                "🎨 Menu de Cor dos Modelos...",
+                            ))
+                            .size(10.5)
+                            .strong()
+                            .color(if self.color_popup_open {
+                                Color32::WHITE
+                            } else {
+                                theme::text_primary()
+                            }),
+                        )
+                        .fill(if self.color_popup_open {
+                            theme::accent_purple()
+                        } else {
+                            theme::bg_widget()
+                        })
+                        .stroke(Stroke::new(1.0_f32, theme::border_plum()))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(egui::vec2(ui.available_width(), 22.0)),
+                    )
+                    .on_hover_text(tr(
+                        "Personalizar el color de Mandíbula, Maxilar y Mordida para máximo contraste en tema oscuro o claro",
+                        "Customize Mandible, Maxilla & Bite colors for optimal contrast in dark or light theme",
+                        "Personalize a cor da Mandíbula, Maxila e Mordida para máximo contraste no tema escuro ou claro",
+                    ))
+                    .clicked()
+                {
+                    self.color_popup_open = !self.color_popup_open;
                 }
                 if self.meshes.values().any(|(m, _)| m.has_vertex_colors()) {
                     ui.checkbox(
@@ -2651,6 +3377,227 @@ impl ViewerPanelState {
                 );
             },
         );
+
+        // ==================================================================
+        // VENTANA EMERGENTE: Menú Color — Modelos 3D (Módulo 2)
+        // ==================================================================
+        if self.color_popup_open {
+            let mut popup_open = self.color_popup_open;
+            egui::Window::new(
+                RichText::new(tr(
+                    "🎨 Menú Color — Modelos 3D",
+                    "🎨 Color Menu — 3D Models",
+                    "🎨 Menu Cor — Modelos 3D",
+                ))
+                .strong()
+                .size(11.5)
+                .color(theme::text_primary()),
+            )
+            .id(egui::Id::new("v2_model_color_menu_popup"))
+            .open(&mut popup_open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(256.0)
+            .default_pos(Pos2::new(
+                (ctx.screen_rect().right() - 560.0).max(40.0),
+                115.0,
+            ))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "Aplicar color al modelo:",
+                        "Apply color to model:",
+                        "Aplicar cor ao modelo:",
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(theme::text_muted()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (key, lbl) in [
+                        ("mandible", tr("Mandíbula", "Mandible", "Mandíbula")),
+                        ("maxilla", tr("Maxilar", "Maxilla", "Maxila")),
+                        ("bite", tr("Mordida", "Bite", "Mordida")),
+                        ("all", tr("Todos", "All", "Todos")),
+                    ] {
+                        let sel = self.color_popup_target == key;
+                        if ui
+                            .selectable_label(sel, RichText::new(lbl).size(10.5).strong())
+                            .clicked()
+                        {
+                            self.color_popup_target = key.to_string();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let mut cur_col = if self.color_popup_target == "all" {
+                    self.color_for_arch("mandible")
+                } else {
+                    self.color_for_arch(&self.color_popup_target)
+                };
+                if theme::draw_dental_color_palette_controls(ui, &mut cur_col) {
+                    if self.color_popup_target == "all" {
+                        for k in ["mandible", "maxilla", "bite"] {
+                            self.model_colors.insert(k.to_string(), cur_col);
+                        }
+                    } else {
+                        self.model_colors
+                            .insert(self.color_popup_target.clone(), cur_col);
+                    }
+                    // Si la malla tenía colores de vértice, desactivar el override RGB para ver el color elegido
+                    self.show_scan_colors = false;
+                    self.model_colors_dirty = true;
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        "Tip: En Tema Claro, los tonos Yeso Oscuro, Grafito o Cobalto ofrecen excelente contraste.",
+                        "Tip: In Light Theme, Dark Stone, Graphite, or Cobalt shades provide crisp contrast.",
+                        "Dica: No Tema Claro, tons Gesso Escuro, Grafite ou Cobalto oferecem ótimo contraste.",
+                    ))
+                    .size(9.5)
+                    .color(theme::text_muted()),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .button(
+                        RichText::new(tr(
+                            "↺ Restaurar colores por defecto",
+                            "↺ Restore default colors",
+                            "↺ Restaurar cores padrão",
+                        ))
+                        .size(10.0),
+                    )
+                    .clicked()
+                {
+                    let def = crate::core::settings::AppSettings::default();
+                    self.model_colors
+                        .insert("mandible".to_string(), def.model_color_mandible);
+                    self.model_colors
+                        .insert("maxilla".to_string(), def.model_color_maxilla);
+                    self.model_colors
+                        .insert("bite".to_string(), def.model_color_bite);
+                    self.model_colors_dirty = true;
+                }
+            });
+            self.color_popup_open = popup_open;
+        }
+
+        // ==================================================================
+        // ADVERTENCIA DE SEGURIDAD: Confirmar Reinicio de Modelo al Escaneo Original
+        // ==================================================================
+        if self.confirm_reset_model_open {
+            let mut open = self.confirm_reset_model_open;
+            let mut close_now = false;
+            let active_lbl = if self.active_arch == "maxilla" {
+                tr("Maxilar", "Maxilla", "Maxila")
+            } else if self.active_arch == "bite" {
+                tr("Mordida", "Bite", "Mordida")
+            } else {
+                tr("Mandíbula", "Mandible", "Mandíbula")
+            };
+            let has_both = self.meshes.contains_key("mandible") && self.meshes.contains_key("maxilla");
+            egui::Window::new(
+                RichText::new(tr(
+                    "⚠ Confirmar Reinicio de Modelo",
+                    "⚠ Confirm Model Reset",
+                    "⚠ Confirmar Reinício do Modelo",
+                ))
+                .strong()
+                .color(Color32::from_rgb(0xFB, 0x71, 0x85)),
+            )
+            .id(egui::Id::new("v2_confirm_reset_model_modal"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "¿Estás seguro de que deseas reiniciar el modelo al escaneo original?",
+                        "Are you sure you want to reset the model back to the original raw scan?",
+                        "Tem certeza de que deseja reiniciar o modelo para o escaneamento original?",
+                    ))
+                    .strong()
+                    .size(12.0),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        "Se eliminarán los recortes 3D, esculpidos, zócalo/hollow y ajustes de oclusión realizados en el modelo seleccionado, sin necesidad de volver a crear el caso.",
+                        "All 3D trims, sculpting, solid/hollow base, and occlusal adjustments on the selected model will be discarded without having to recreate the case.",
+                        "Todos os recortes 3D, esculturas, base/hollow e ajustes de oclusão serão descartados sem precisar recriar o caso.",
+                    ))
+                    .size(10.5)
+                    .color(theme::text_muted()),
+                );
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::danger_button(
+                        ui,
+                        &format!(
+                            "↺ {} ({})",
+                            tr("Reiniciar solo", "Reset only", "Reiniciar só"),
+                            active_lbl
+                        ),
+                    )
+                    .clicked()
+                    {
+                        if self.reset_models_to_raw(false, case, case_manager) {
+                            action = ViewerAction::StatusMessage(format!(
+                                "✔ {}: {}.",
+                                tr("Modelo reiniciado al escaneo original", "Model reset to original scan", "Modelo reiniciado ao escaneamento original"),
+                                active_lbl
+                            ));
+                        }
+                        close_now = true;
+                    }
+                    if has_both
+                        && theme::danger_button(
+                            ui,
+                            tr("↺ Reiniciar ambos modelos", "↺ Reset both models", "↺ Reiniciar ambos modelos"),
+                        )
+                        .clicked()
+                    {
+                        if self.reset_models_to_raw(true, case, case_manager) {
+                            action = ViewerAction::StatusMessage(
+                                tr(
+                                    "✔ Ambos modelos (Maxilar y Mandíbula) reiniciados al escaneo original.",
+                                    "✔ Both models (Maxilla & Mandible) reset to original raw scans.",
+                                    "✔ Ambos os modelos (Maxila e Mandíbula) reiniciados ao escaneamento original.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        close_now = true;
+                    }
+                    if ui.button(tr("Cancelar", "Cancel", "Cancelar")).clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+            self.confirm_reset_model_open = open && !close_now;
+        }
+
+        // Botones sutiles Undo / Redo en el centro inferior
+        let (v2_undo, v2_redo) = theme::show_subtle_undo_redo_pill(
+            ctx,
+            "v2_undo_redo_pill",
+            !self.undo_stack.is_empty(),
+            !self.redo_stack.is_empty(),
+            self.undo_stack.len(),
+            self.redo_stack.len(),
+        );
+        if v2_undo && self.undo(case, case_manager) {
+            action = ViewerAction::StatusMessage(
+                tr("↺ Deshacer aplicado en Modelo 3D.", "↺ Undo applied in 3D Model.", "↺ Desfazer aplicado no Modelo 3D.").to_string(),
+            );
+        } else if v2_redo && self.redo(case, case_manager) {
+            action = ViewerAction::StatusMessage(
+                tr("↻ Rehacer aplicado en Modelo 3D.", "↻ Redo applied in 3D Model.", "↻ Refazer aplicado no Modelo 3D.").to_string(),
+            );
+        }
 
         // ==================================================================
         // BOTÓN FLOTANTE INFERIOR DERECHO: Continuar a Margen o Directo a Diseño (Wax-Up)

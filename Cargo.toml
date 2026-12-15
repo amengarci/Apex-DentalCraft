@@ -1,6 +1,6 @@
 [package]
 name = "apex-dentalcraft"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2021"
 description = "Apex DentalCraft — Native Rust/OpenGL dental CAD/CAM suite and 3D mesh viewer, offline and portable"
 

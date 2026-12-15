@@ -5,6 +5,52 @@
 
 use egui::{Pos2, Rect};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+
+/// Presets de navegación 3D de cámara seleccionables desde Configuración:
+/// - `Apexcraft`: navegación por defecto de Apex DentalCraft.
+/// - `Exocraft`: navegación con paneo por acorde Izq+Der / clic medio y órbita con clic derecho.
+/// - `Shapecraft`: navegación con órbita por clic derecho, paneo por clic medio / Shift+Der / Izq+Der y zoom con Ctrl+Der o rueda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraNavPreset {
+    #[default]
+    Apexcraft,
+    Exocraft,
+    Shapecraft,
+}
+
+impl CameraNavPreset {
+    pub const ALL: [Self; 3] = [Self::Apexcraft, Self::Exocraft, Self::Shapecraft];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Apexcraft => "Apexcraft",
+            Self::Exocraft => "Exocraft",
+            Self::Shapecraft => "Shapecraft",
+        }
+    }
+
+    pub fn controls_summary(self) -> &'static str {
+        use crate::core::i18n::tr;
+        match self {
+            Self::Apexcraft => tr(
+                "Clic Der: Rotar 360° · Clic Medio: Desplazar (Pan) · Rueda: Zoom · Shift/Alt+Der: Giro (Roll)",
+                "Right-Drag: Orbit 360° · Middle-Drag: Pan · Wheel: Zoom · Shift/Alt+Right: Roll",
+                "Clique Dir: Girar 360° · Botão Meio: Mover (Pan) · Roda: Zoom · Shift/Alt+Dir: Rolagem",
+            ),
+            Self::Exocraft => tr(
+                "Clic Der: Rotar 360° · Izq+Der o Clic Medio: Desplazar (Pan) · Rueda / Ctrl+Der: Zoom · Alt+Der: Giro (Roll)",
+                "Right-Drag: Orbit 360° · Left+Right or Middle-Drag: Pan · Wheel / Ctrl+Right: Zoom · Alt+Right: Roll",
+                "Clique Dir: Girar 360° · Esq+Dir ou Meio: Mover (Pan) · Roda / Ctrl+Dir: Zoom · Alt+Dir: Rolagem",
+            ),
+            Self::Shapecraft => tr(
+                "Clic Der: Rotar 360° · Clic Medio / Shift+Der / Izq+Der: Desplazar (Pan) · Rueda / Ctrl+Der: Zoom · Alt+Der: Giro (Roll)",
+                "Right-Drag: Orbit 360° · Middle / Shift+Right / Left+Right: Pan · Wheel / Ctrl+Right: Zoom · Alt+Right: Roll",
+                "Clique Dir: Girar 360° · Meio / Shift+Dir / Esq+Dir: Mover (Pan) · Roda / Ctrl+Dir: Zoom · Alt+Dir: Rolagem",
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -16,6 +62,8 @@ pub struct OrbitCamera {
     pub rotate_sensitivity: f32,
     pub zoom_sensitivity: f32,
     pub invert_zoom: bool,
+    pub nav_preset: CameraNavPreset,
+    pub tablet_pen_alt_nav: bool,
 }
 
 impl Default for OrbitCamera {
@@ -28,6 +76,8 @@ impl Default for OrbitCamera {
             rotate_sensitivity: 1.0,
             zoom_sensitivity: 1.0,
             invert_zoom: false,
+            nav_preset: CameraNavPreset::Apexcraft,
+            tablet_pen_alt_nav: true,
         };
         cam.set_view_isometric();
         cam
@@ -238,11 +288,15 @@ impl OrbitCamera {
         (egui::vec2(1.0, 0.0), 0.032)
     }
 
-    /// Controlador uniforme de navegación 3D para todos los visores:
-    /// - Clic Derecho (`Secondary`) + arrastrar: Rotación orbital 360° (Alt/Shift + Der = Roll).
-    /// - Rueda presionada (`Middle`) + arrastrar: Paneo 1:1 (Shift + Medio = Roll).
-    /// - Rueda girar (scroll): Zoom (si `allow_zoom` es true).
-    /// - Clic Izquierdo (`Primary`): NUNCA rota ni mueve la cámara, reservado 100% para acciones.
+    /// Indica si está activo el modificador de navegación con lápiz (`Alt` o `Espacio`)
+    /// para evitar disparos accidentales de pinceles o colocación de nodos mientras se orbita/panea.
+    pub fn is_stylus_nav_override(&self, ui: &egui::Ui) -> bool {
+        self.tablet_pen_alt_nav && ui.input(|i| i.modifiers.alt || i.key_down(egui::Key::Space))
+    }
+
+    /// Controlador uniforme de navegación 3D para todos los visores según el preset activo
+    /// (`Apexcraft`, `Exocraft` o `Shapecraft`), más atajos ergonómicos para lápiz de tableta.
+    /// Clic Izquierdo (`Primary`) en solitario permanece reservado para herramientas de edición CAD.
     pub fn handle_navigation_input(
         &mut self,
         resp: &egui::Response,
@@ -250,23 +304,119 @@ impl OrbitCamera {
         rect: Rect,
         allow_zoom: bool,
     ) {
-        let primary_down = ui.input(|i| i.pointer.primary_down());
-        let alt_down = ui.input(|i| i.modifiers.alt);
-        let shift_down = ui.input(|i| i.modifiers.shift);
+        let (primary_down, secondary_down, middle_down, pointer_delta, alt_down, shift_down, ctrl_down, space_down) =
+            ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.secondary_down(),
+                    i.pointer.button_down(egui::PointerButton::Middle),
+                    i.pointer.delta(),
+                    i.modifiers.alt,
+                    i.modifiers.shift,
+                    i.modifiers.ctrl || i.modifiers.command,
+                    i.key_down(egui::Key::Space),
+                )
+            });
 
-        // Clic derecho + arrastrar = órbita 360° (suprimido si Primary también está abajo,
-        // p. ej. acorde Izq+Der estilo Exocad para borrar nodo de margen)
-        if resp.dragged_by(egui::PointerButton::Secondary) && !primary_down {
-            if alt_down || shift_down {
-                self.roll(resp.drag_delta().x);
-            } else {
-                self.orbit(resp.drag_delta());
+        let drag_sec = resp.dragged_by(egui::PointerButton::Secondary);
+        let drag_mid = resp.dragged_by(egui::PointerButton::Middle);
+        let drag_pri = resp.dragged_by(egui::PointerButton::Primary);
+        let sec_delta = resp.drag_delta();
+
+        // Navegación con lápiz de tableta gráfica (Alt + Lápiz = Orbitar · Espacio / Shift+Alt = Paneo · Ctrl+Alt = Zoom)
+        if self.tablet_pen_alt_nav && drag_pri && !secondary_down {
+            if space_down || (alt_down && shift_down) {
+                self.pan(sec_delta, rect);
+                return;
+            } else if alt_down && ctrl_down {
+                if allow_zoom {
+                    self.zoom(-sec_delta.y * 3.2);
+                }
+                return;
+            } else if alt_down {
+                self.orbit(sec_delta);
+                return;
             }
-        } else if resp.dragged_by(egui::PointerButton::Middle) {
-            if shift_down {
-                self.roll(resp.drag_delta().x);
-            } else {
-                self.pan(resp.drag_delta(), rect);
+        }
+
+        match self.nav_preset {
+            CameraNavPreset::Apexcraft => {
+                // Clic derecho + arrastrar = órbita 360° (suprimido si Primary también está abajo)
+                if drag_sec && !primary_down {
+                    if alt_down || shift_down {
+                        self.roll(sec_delta.x);
+                    } else {
+                        self.orbit(sec_delta);
+                    }
+                } else if drag_mid {
+                    if shift_down {
+                        self.roll(sec_delta.x);
+                    } else {
+                        self.pan(sec_delta, rect);
+                    }
+                }
+            }
+            CameraNavPreset::Exocraft => {
+                // Acorde simultáneo Izq+Der + arrastrar = Paneo 1:1
+                if primary_down && secondary_down && (drag_sec || drag_pri || resp.hovered()) {
+                    let d = if sec_delta.length_sq() > 1e-6 {
+                        sec_delta
+                    } else {
+                        pointer_delta
+                    };
+                    if d.length_sq() > 1e-6 {
+                        self.pan(d, rect);
+                    }
+                } else if drag_mid || (middle_down && resp.hovered() && pointer_delta.length_sq() > 1e-6) {
+                    let d = if drag_mid { sec_delta } else { pointer_delta };
+                    if shift_down {
+                        self.roll(d.x);
+                    } else {
+                        self.pan(d, rect);
+                    }
+                } else if drag_sec && !primary_down {
+                    if ctrl_down {
+                        if allow_zoom {
+                            self.zoom(-sec_delta.y * 3.2);
+                        }
+                    } else if alt_down || shift_down {
+                        self.roll(sec_delta.x);
+                    } else {
+                        self.orbit(sec_delta);
+                    }
+                }
+            }
+            CameraNavPreset::Shapecraft => {
+                // Acorde Izq+Der o Clic Medio = Paneo 1:1
+                if primary_down && secondary_down && (drag_sec || drag_pri || resp.hovered()) {
+                    let d = if sec_delta.length_sq() > 1e-6 {
+                        sec_delta
+                    } else {
+                        pointer_delta
+                    };
+                    if d.length_sq() > 1e-6 {
+                        self.pan(d, rect);
+                    }
+                } else if drag_mid || (middle_down && resp.hovered() && pointer_delta.length_sq() > 1e-6) {
+                    let d = if drag_mid { sec_delta } else { pointer_delta };
+                    if alt_down {
+                        self.roll(d.x);
+                    } else {
+                        self.pan(d, rect);
+                    }
+                } else if drag_sec && !primary_down {
+                    if shift_down {
+                        self.pan(sec_delta, rect);
+                    } else if ctrl_down {
+                        if allow_zoom {
+                            self.zoom(-sec_delta.y * 3.2);
+                        }
+                    } else if alt_down {
+                        self.roll(sec_delta.x);
+                    } else {
+                        self.orbit(sec_delta);
+                    }
+                }
             }
         }
 

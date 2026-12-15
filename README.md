@@ -2,13 +2,90 @@
 
 # APEX DENTALCRAFT
 
-**Native Rust / OpenGL Dental CAD/CAM Suite & 3D Mesh Viewer (`v0.3.0-alpha`)**
+**Suite CAD/CAM Dental Nativa en Rust / OpenGL y Visor 3D (`v0.6.7`)**
 
-Ultra-fast · 100% Offline · Portable · OpenGL 3.3 Core + `parry3d` BVH
+Ultra-rápida · 100% Offline · Portable · Windows · Linux AppImage · macOS Apple Silicon (ARM64)
 
-[English](#english) · [Español](#español) · [Português](#português)
+[Español](#español) · [English](#english) · [Português](#português) · [Manifest JSON (`apex_manifest.json`)](./apex_manifest.json)
+
+[![GitHub Releases](https://img.shields.io/badge/GitHub-Releases_v0.6.7-34D399?style=for-the-badge)](https://github.com/amengarci/Apex-DentalCraft/releases)
+[![Discord](https://img.shields.io/badge/Discord-Comunidad-5865F2?style=for-the-badge)](https://discord.com/invite/PMJrQudxeN)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Donar-FF5E5B?style=for-the-badge)](https://ko-fi.com/amg12)
 
 </div>
+
+---
+
+## Descargas (`v0.6.7`) / Downloads
+
+Todas las descargas oficiales se publican en **[GitHub Releases](https://github.com/amengarci/Apex-DentalCraft/releases)** y los metadatos estructurados del proyecto se mantienen sincronizados en **[`apex_manifest.json`](./apex_manifest.json)**.
+
+| Plataforma | Arquitectura | Archivo | Tamaño | Incluye |
+| :--- | :--- | :--- | :---: | :--- |
+| **Windows 10 / 11 Portable** | `x86_64` | `0.6.7_ApexDentalCraft_Portable_USB.zip` | ~26.6 MB | `ApexDentalCraft.exe`, `Apex3DViewer.exe`, `Apex3DThumb.dll` (miniaturas 3D transparentes), librerías dentales |
+| **Linux AppImage** | `x86_64` | `ApexDentalCraft-0.6.7-x86_64.AppImage` | ~30.9 MB | `apex-dentalcraft`, `apex-3d-viewer`, `apex-3d-thumb` (miniaturas 3D FreeDesktop), librerías dentales |
+| **macOS Apple Silicon (M1 / M2 / M3 / M4 / Neo)** | `ARM64` (`aarch64`) | `ApexDentalCraft-0.6.7-macOS-arm64.zip` | ~25.4 MB | `ApexDentalCraft.app` (CAD + 3D Viewer nativos ARM64 firmados ad-hoc, icono HiDPI Retina, librerías dentales) |
+
+> **Auto-actualización integrada:** desde la barra superior (junto a las **pestañas de casos**, **Discord** y **Donar**), el programa detecta automáticamente si corres en Windows Portable (`.zip`/`.7z`), Linux AppImage o macOS ARM64. Al confirmar actualización, guarda todo tu trabajo en curso, descarga el paquete compatible, limpia archivos temporales conservando `Casos/`, `Librerias/` y `settings.json`, y reinicia la aplicación automáticamente.
+
+---
+
+<a id="español"></a>
+
+## Español
+
+### Descripción General
+
+**Apex DentalCraft** es una suite CAD/CAM dental y visor 3D **100% nativa en Rust y OpenGL 3.3 Core (`glow`) + `parry3d` BVH**, diseñada para máxima velocidad, bajo consumo de memoria y operación **100% offline y portable** sin depender de Python ni runtimes pesados.
+
+### Funcionalidades Principales (`v0.6.7`)
+
+- **Cutback Anterior, Núcleos Anatómicos y Módulo Unificado `5. Diseño Libre`**:
+  - **Módulo 1**: nueva casilla **`✂ Cutback`** junto a **`🔩 Sobre implante`** para coronas anteriores (`#13–#23`, `#43–#33`) destinadas a estratificación cerámica sobre zirconia/estructuras, nuevo tipo de proceso **`Núcleo Anatómico`** seleccionable directamente al crear el caso, y botón **`↺ Reiniciar Orden`** con diálogo de confirmación de seguridad (conservar escaneos originales o dejar la orden completa en blanco).
+  - **Módulo `5. Diseño Libre`** (entre `4. Diseño` y `6. Exportar`): se activa automáticamente ante cualquier puente, corona con **Cutback**, **Núcleo Anatómico** o casos combinados con múltiples procesos a la vez; aplica el recorte vestibular/incisal protegiendo el collar palatino/lingual y cervical, la reducción orgánica suavizada a núcleo (con control interactivo **`Suavizado` `0%–100%`** que elimina esquinas afiladas manteniendo la malla cerrada y apta para CAM) o la unión topológica de puentes, con controles de profundidad/collar y herramientas completas de esculpido, morphing y Smart Tools antes de exportar.
+  - **Módulo `Exportar` con escena completa y preservación de malla pura en Diseño**: al entrar al módulo de exportación se visualizan por defecto **ambos modelos** (mandíbula y maxilar) junto con **todas las restauraciones activas en escena** con deslizadores independientes de visibilidad y opacidad; además, visitar el Módulo 2 únicamente para ajustar colores conserva la malla dental pura (`_trimmed`) intacta en los Módulos 3–5.
+- **Preservación de Detalle y Surcos HD al Adaptar al Margen**: subdivisión conforme `1→4` sobre la anatomía coronal (y vestibular/incisal en **Carillas**) con re-proyección directa a la malla original de la librería, manteniendo íntegros los surcos, fosas y anatomía labial sin alterar la precisión del intaglio ni el bisel marginal.
+- **Motor de Carillas Estéticas Unificado con Contención Exacta en Márgenes Ondulados**: las **Carillas** utilizan el mismo motor de adaptación 3D HD con parámetros ultra-finos (`bisel 0.01 mm`, ángulo `25°`, grosor mínimo `0.35 mm`, cemento `0.030 mm`, banda `0.50 mm`) más contención 2D escalonada dentro del margen, envolvente monótona ascendente y cobertura exacta `+Z` de **Grosor Mínimo** sobre la rejilla estructurada `out_grid` (cero abultamientos laterales en márgenes tipo "montaña rusa"); asimismo se eliminó el bisel horizontal grueso de protección en **Coronas** (`bisel 0.02 mm`, ángulo `28°` y emergencia cervical en curva S rasante al muñón).
+- **Pinceles `Agregar` y `Suavizar` sin Bloqueos ni Pellizcos Marginales**: `Agregar` (Módulos 2, 4 y 5) recupera de forma fluida zonas adelgazadas o con exposición de **Grosor Mínimo** / **Espacio Cemento** directamente desde el borde cervical; `Suavizar` desbloquea y aplana abultamientos sobre el margen y crestas finas mediante colisionadores continuos del intaglio, espaciado ultra-fino (`0.02–0.09 mm`), recorte de silueta tolerante al borde, separación topológica al recargar casos y reparador exterior de pliegues con halo de 3 anillos (`unfold_local_creases`), manteniendo 100% fija la línea de margen.
+- **Compatibilidad Plug-and-Play con Tabletas Gráficas (One by Wacom y Similares) y Precisión Progresiva**: captura nativa **Windows Ink (`WM_POINTER` / `PT_PEN` con `GetPointerPenInfoHistory` sin requerir controladores extra)**, eventos multiplataforma en macOS/Linux y soporte dinámico **`wintab32.dll` (WinTab)**. Incorpora curva de respuesta progresiva al primer contacto (fuerza suave desde ~1.8% al apenas apoyar la punta y escala continua al presionar con activación en el mismo punto), modulación en **Fuerza** y **Radio** (`curve_gamma` `0.40–2.20`), controles rápidos **`🖊 P→Fuerza / P→Radio`** en Módulos 2, 4 y 5, medidor en vivo en **⚙ Configuración** y navegación 3D con lápiz (`Alt+Lápiz` rotar, `Espacio+Lápiz` mover, `Ctrl+Alt+Lápiz` zoom).
+- **Botones Sutiles de Deshacer y Rehacer con Flechas Circulares Vectoriales**: barra discreta en el **centro inferior** de los **Módulos 2, 3, 4 y 5 (`Diseño Libre`)** con iconos vectoriales nítidos (flecha circular a la izquierda para Deshacer, a la derecha para Rehacer), sincronizados con `Ctrl+Z`, `Ctrl+Y` y `Ctrl+Shift+Z`.
+- **Módulo 2 — Modelo 3D Mejorado (Gizmo de Recorte, Flujo Automático, Zócalo+Hollow Unificado y Reinicio)**:
+  - **Gizmo 3D en el Plano de Recorte**: flecha vertical para subir/bajar y perillas de inclinación (`Tilt X / Tilt Y`) directamente en 3D con indicador en milímetros (`↕ ±X.XX mm`) y altura conservada para arcada superior e inferior.
+  - **Avance Automático de Recorte**: al aplicar recorte en una arcada (ej. Mandíbula), pasa automáticamente a la arcada contraria, invierte el plano por sí solo y cierra la herramienta de recorte automáticamente al completar ambas arcadas.
+  - **Zócalo y Ahuecado (`Hollow 1–3 mm`) Unificados** en un solo flujo de construcción y nuevo botón **`↺ Reiniciar Modelo`** con diálogo de confirmación de seguridad para volver a los escaneos originales sin rehacer el caso.
+  - **Transparencias al 100% por defecto** tanto en el Módulo 2 como en el **Apex 3D Viewer** independiente.
+- **Pestañas Multi-Caso / Multi-Escena en la Barra Superior**: abre, cambia y cierra múltiples casos o escenas simultáneamente dentro de la misma ventana (`+` nueva pestaña, `×` cerrar), sincronizando automáticamente al cambiar de pestaña.
+- **Menú Color Personalizado (Módulos 2, 4 y 5)**:
+  - **Módulo 4 y 5 (Estética → `Personalizado`)**: ventana emergente **Menú Color** con muestras dentales y selector RGB libre aplicable a **todas las piezas** o **solo a la selección actual (`#FDI`)**.
+  - **Módulo 2 (Transparencias → `Menú Color de Modelos`)**: personaliza los colores de **Mandíbula**, **Maxilar** y **Mordida** para lograr alto contraste en **Tema Claro** y **Tema Oscuro**, con persistencia en `settings.json` y propagación a los Módulos 2–6.
+- **Ventanas Flotantes Redimensionables en Altura**: tirador inferior en todas las ventanas flotantes CAD para alargar o acortar verticalmente cada panel (doble clic restaura la altura automática), manteniendo ancho uniforme y apilado inteligente.
+- **Perfiles de Navegación de Cámara 3D (`Apexcraft`, `Exocraft`, `Shapecraft`)**: seleccionables en **⚙ Configuración** tanto en Apex DentalCraft como en Apex 3D Viewer.
+- **Auto-Actualizador Inteligente**: aviso automático en la barra superior con descarga, extracción segura (`.zip`, `.7z`, `.AppImage`, `.tar.gz`, `.dmg`) conservando `Casos/`, `Librerias/` y `settings.json`, y reinicio automático.
+- **Interoperabilidad Abierta de Mallas, Librerías y Escenas**:
+  - **Mallas 3D**: `.stl` (binario/ASCII), `.obj` (RGB por vértice, `#MRGB` y texturas `.mtl`/`map_Kd`), `.ply` (binario/ASCII con color real), **`.eoff`** (`OFF BINARY` + `IGD_EXTENSION` con etiquetas, UVs y texturas embebidas) y **`.off`** (`OFF`/`COFF`/`NOFF`).
+  - **Librerías Dentales**: carpetas FDI, Universal, Palmer y estructuras `upperjaw/1..8` + `lowerjaw/1..8` (con espejo contralateral automático) e importación por lotes de carpetas con múltiples librerías.
+  - **Proyectos y Escenas Portables**: `.apexscene`, `.dentalProject`, `.constructionInfo`, `.dentalCAD`, `.partialCAD`, `.partialInfo`, `.scanInfo`, `.matrix4` y `.implantPosition`.
+- **Apex 3D Viewer Independiente y Miniaturas 3D Transparentes**: mapas de grosor, distancia oclusal, socavados y curvatura, plano de corte GPU, regla 3D y goniómetro; además genera **miniaturas 3D con fondo transparente y color real** en Windows (`Apex3DThumb.dll`) y Linux (`apex-3d-thumb`) para `.stl`, `.obj`, `.ply`, `.eoff` y `.off`.
+- **Multi-idioma y Temas**: Español, Inglés y Portugués, modo Oscuro y Claro, y enlaces directos en la barra superior a **Discord** y **Donar (Ko-fi)**.
+
+### Uso Rápido por Plataforma
+
+- **Windows**: extrae `0.6.7_ApexDentalCraft_Portable_USB.zip` en cualquier carpeta o USB y ejecuta `ApexDentalCraft.exe` o `Apex3DViewer.exe`.
+- **Linux**: otorga permisos de ejecución y ejecuta:
+  ```bash
+  chmod +x ApexDentalCraft-0.6.7-x86_64.AppImage
+  ./ApexDentalCraft-0.6.7-x86_64.AppImage
+  ```
+- **macOS (Apple Silicon M1 / M2 / M3 / M4 / Neo)**: descomprime `ApexDentalCraft-0.6.7-macOS-arm64.zip` y arrastra `ApexDentalCraft.app` a `/Applications` (o a tu USB). En el primer arranque, haz clic derecho → **Abrir** o ejecuta en Terminal:
+  ```bash
+  xattr -dr com.apple.quarantine ApexDentalCraft.app
+  ```
+
+### Historial Reciente
+- **`v0.6.7` (2026-12-15)**: reparación integral de **Carillas Estéticas** (contención 2D escalonada en márgenes tipo "montaña rusa" sin abultamientos laterales ni ganchos en J, cobertura exacta `+Z` de **Grosor Mínimo**, anatomía vertical sin aplastamiento y adaptación HD continua `1→4`), pinceles **`Agregar`** y **`Suavizar`** desbloqueados en abultamientos y crestas cervicales sobre colisionador continuo del intaglio con espaciado fino, picking tolerante a silueta y reparador exterior de halo de 3 anillos, **compatibilidad plug-and-play con tabletas gráficas (One by Wacom y similares)** con captura nativa Windows Ink `WM_POINTER` sin drivers extra + `wintab32.dll` + curva progresiva de precisión al primer contacto, **Cutback anterior** y **Núcleo Anatómico** desde el Módulo 1, módulo unificado **`5. Diseño Libre`** (Cutback + Núcleos con **suavizado orgánico y control `Suavizado`** sin esquinas afiladas + Puentes), preservación de la malla pura (`_trimmed`) en Módulos 3–5 al cambiar colores en el Módulo 2, escena completa por defecto en **Exportar** (**ambos modelos + restauraciones**), preservación HD de surcos y anatomía al adaptar al margen, botones sutiles de **Undo/Redo** en Módulos 2–5, **Gizmo 3D en el plano de recorte** con indicador en mm, avance automático con inversión y cierre automático, **zócalo + hollow unificados**, botón **Reiniciar Modelo** con confirmación, transparencias al **100%** por defecto, pestañas multi-caso en la barra superior, **Menú Color personalizado** en Módulos 2/4/5, redimensionado vertical de ventanas flotantes y perfiles de cámara (`Apexcraft`, `Exocraft`, `Shapecraft`). Incluye corrección del flujo de **Núcleo Anatómico** y recentrado automático de coronas colocadas fuera del muñón.
+- **`v0.6.6` (2026-12-06)**: soporte `.eoff`/`.off`, librerías `upperjaw`/`lowerjaw`, lector de proyectos XML y escenas, **auto-actualizador en la barra superior** (Windows/Linux/macOS) y compilación nativa **macOS Apple Silicon ARM64**.
+- **`v0.6.5` (2026-12-06)**: eje de inserción libre con mapa de socavados en vivo, colores reales PLY/OBJ con interruptor, miniaturas 3D transparentes en Windows y Linux, y botones Discord/Ko-fi.
+- **`v0.6.2` (2026-12-02)**: primer AppImage nativo para Linux x86_64, mejoras de Wax-Up y alineación oclusal 3D.
 
 ---
 
@@ -18,117 +95,35 @@ Ultra-fast · 100% Offline · Portable · OpenGL 3.3 Core + `parry3d` BVH
 
 ### Overview
 
-**Apex DentalCraft** is a **100% native Rust / OpenGL** dental CAD/CAM design suite and 3D mesh viewer engineered for speed, low memory footprint, and completely **offline, portable operation** with zero Python or heavy external runtime dependencies.
+**Apex DentalCraft** is a **100% native Rust / OpenGL 3.3 Core (`glow`) + `parry3d` BVH** dental CAD/CAM suite and 3D mesh viewer designed for high speed, low memory usage, and **completely offline, portable operation** across **Windows**, **Linux AppImage**, and **macOS Apple Silicon (ARM64 — M1/M2/M3/M4/Neo)**.
 
-The release includes both the full multi-stage CAD suite (`ApexDentalCraft.exe`) and the standalone inspection utility (`Apex3DViewer.exe`), sharing a unified GPU rendering core and proprietary `.apexscene` project bundle format.
+### Key Features (`v0.6.7`)
 
-### Current Features (`v0.3.0-alpha`)
-
-- **Case Management & Dental Orders**: Local case storage under `Casos/`, patient/doctor metadata, VITA shade presets, and 7 clinical CAD/CAM material presets (monolithic/multilayer zirconia, lithium disilicate `e.max`, milled PMMA, 3D printed resin, castable wax/resin, CoCr).<img width="1867" height="1105" alt="image" src="https://github.com/user-attachments/assets/2e409b95-3537-44f1-9fa7-ade906d732a1" />
-
-- **Interactive FDI Odontogram**: Multi-unit order planning with individual crowns, veneers, inlays/onlays, copings, bridge abutments, bridge pontics, and inter-tooth connectors (`●`).
-- **Ultra-Fast 3D Mesh Viewer (`Apex 3D Viewer`)**: Instant loading of `.stl` (binary & ASCII), `.obj`, `.ply`, and `.apexscene` files/folders with independent layer opacities, quick scene presets, real-time wall-thickness/occlusal-distance/die-clearance/undercut/curvature maps, GPU cross-section plane, 3D distance ruler, 3-point angle goniometer, CAM watertightness audit, normal flipping, and PNG snapshot export.
-- **Model Trimmer & Printable Base Builder**: Multi-cut free trimming plane visible in OpenGL and printable base generator supporting both solid bases and **1–3 mm hollow bases** with manifold healing.
-- **Cervical Margin Line Tracing**: Magnetic snapping on prep dies, interactive control nodes (Left-Click to place/edit, Left+Right Click to delete), live undercut/collar validation, pontic margin bypass, and multi-unit greyed reference curves.<img width="1864" height="1101" alt="image" src="https://github.com/user-attachments/assets/905d2e4d-4ad1-45d5-b5f5-65d0f198c2a0" />
-
-- **Cement Space, Minimum Thickness & Marginal Bevel**: Configurable internal cement gap, ramp width, bur drill compensation, minimum wall thickness safety shell, and adjustable marginal bevel (width in mm and angle in degrees).
-- **CAD Placement, Occlusal/Proximal Adaptation & Sculpting**: Isotropic tooth library insertion (`LIBRERIA APEX DETAILED` procedural/custom STL support), 3D gizmo transforms, local morphing, smooth/add/subtract/pinch brushes, proximal/occlusal contact adaptation, and smart pontic-to-gingiva adaptation.<img width="1862" height="1097" alt="image" src="https://github.com/user-attachments/assets/8ad14606-9fca-4b40-9078-696e7786bc8b" />
-
-- **Bridges, Connectors & Final Bridge Sculpting**: Editable multi-node bridge connectors with live cross-section area readout ($\text{mm}^2$), crisp topological union preserving crown anatomy, and a dedicated final bridge sculpting pass before export.
-- **Self-Contained Export & Reopening**: One-click export into `<program_dir>/Casos/<case_id>/` generating the `.apexscene` file, designed restoration/bridge STLs, working die STL, antagonist STL, optional bite scan, and `.txt` lab sheet — reopenable from Module 1, drag-and-drop, or `Apex 3D Viewer`.<img width="1870" height="1108" alt="image" src="https://github.com/user-attachments/assets/94b1dfbf-04c8-4eab-ad45-10b52e5b8f4c" />
-
-- **Multi-Language Support**: Full dental terminology in **English (default)**, **Spanish**, and **Portuguese** (configurable under `⚙ Settings`).
-
-### Download
-
-Pre-built portable releases are available on GitHub Releases:
-
-- 👉 **[https://github.com/amengarci/Apex-DentalCraft/releases](https://github.com/amengarci/Apex-DentalCraft/releases)**
-
-Download `ApexDentalCraft-v0.3.0-alpha-Portable.zip`, extract it to any folder or USB drive, and run `ApexDentalCraft.exe` or `Apex3DViewer.exe`. No installation is required.
+- **Anterior Crown Cutback, Anatomical Cores & Unified Module `5. Free Design`**:
+  - **Module 1**: New **`✂ Cutback`** checkbox right beside **`🔩 Implant`** for anterior crowns (`#13–#23`, `#43–#33`) designed for porcelain layering over zirconia/frameworks, **`Anatomical Core`** (`Núcleo Anatómico`) selectable directly in Module 1, and **`↺ Reset Order`** button with a safety confirmation dialog (keep raw scans or clear the entire order to blank).
+  - **Module `5. Free Design`** (between `4. Design` and `6. Export`): Activates automatically whenever a case includes bridges, anterior Cutback crowns, Anatomical Cores, or multi-process combinations of all three — applies organic multi-pass smoothing with an interactive **`Suavizado` (`0%–100%`)** control for sharp-corner-free Anatomical Cores, depth/collar sliders, full sculpting/morphing/Smart Tools, custom Color Menu, and watertight CAM export.
+  - **Full-Scene `Export` View & Pure Mesh Preservation**: **Export** now displays **both models** (mandible + maxilla) alongside **all active restorations** in the scene by default with independent visibility and opacity sliders, and visiting Module 2 solely to customize model colors preserves the pure trimmed design mesh across Modules 3–5.
+- **High-Resolution Occlusal & Labial HD Preservation on Margin Adaptation**: Conforming `1→4` subdivision with direct HD library re-projection keeps library occlusal grooves and veneer labial contours crisp while preserving exact intaglio fit and cervical bevel.
+- **Complete Veneer Engine Overhaul & Roller-Coaster Margin Containment**: Eliminated labio-palatal depth compression and cervical bulges/mushroom overhangs on undulating "roller-coaster" margins via structured `out_grid` `s`-graded 2D margin containment, bottom-up monotone `Z` envelope, and exact `+Z` `Min Thickness` coverage without radial flaring.
+- **Unstoppable Continuous-Surface Marginal Sculpting (`Agregar` / `Suavizar`) & Zero-Pinch Halo Repair**: `Agregar` recovers thinned or exposed `Min Thickness` zones directly at the cervical collar without overhanging pinches, while `Suavizar` smooths marginal overhangs and cervical ridges freely via continuous intaglio triangle colliders, micro-step dab spacing (`0.02–0.09 mm`), silhouette-tolerant picking, topological 2-component reload separation, and the exterior 3-ring halo fold repairer (`unfold_local_creases`) while keeping locked margins intact.
+- **Plug-and-Play Graphics Tablet & Whisper-Touch Pen Pressure Compatibility**: Works out-of-the-box on Wacom tablets (including driverless One by Wacom HID Pen) via native Windows Ink (`WM_POINTER` / `PT_PEN` + `GetPointerPenInfoHistory`), cross-platform touch events, and dynamic runtime `wintab32.dll` (WinTab); features a progressive whisper-touch pressure curve (~1.8% light-contact start scaling to 100% plus in-place pressure ramp), adjustable gamma (`0.40–2.20`), quick **`🖊 P→Strength / P→Radius`** toggles across Modules 2, 4 & 5, live pressure meter in **Settings**, and stylus 3D navigation (`Alt+Pen` Orbit, `Space+Pen` Pan, `Ctrl+Alt+Pen` Zoom).
+- **Subtle Bottom-Center Undo & Redo Vector Controls**: Compact bottom-center Undo/Redo bar in **Modules 2, 3, 4, and 5 (`Free Design`)** with custom vector circular arrow icons (left circular arrow for Undo, right circular arrow for Redo) paired with `Ctrl+Z`, `Ctrl+Y`, and `Ctrl+Shift+Z`.
+- **Module 2 — Upgraded 3D Model Prep**:
+  - Interactive **3D Clip Plane Gizmo** (vertical arrow + Tilt X/Y knobs) with live millimeter displacement (`↕ ±X.XX mm`) and kept-height indicators for both arches.
+  - **Auto-Advance Trimming Flow**: Applying a trim automatically switches to the opposing arch, inverts the clip plane automatically, and auto-closes the clip tool once both arches are trimmed.
+  - **Unified Solid Base + Hollow (`1–3 mm`) Builder** and **`↺ Reset Model`** button with safety confirmation dialog to revert to untouched original scans.
+  - **100% default mesh opacity** across Module 2 and standalone **Apex 3D Viewer**.
+- **Multi-Case / Multi-Scene Title-Bar Tabs**: Open, switch, and close multiple cases or scenes within a single window (`+` new tab, `×` close) with automatic disk sync.
+- **Custom Color Menu (Modules 2, 4 & 5)**, **Vertically Resizable Floating Module Windows**, and **Selectable 3D Camera Presets (`Apexcraft`, `Exocraft`, `Shapecraft`)**.
+- **Built-In Auto-Updater & Open Dental Format Interoperability**: `.stl`, `.obj` (`#MRGB`/`.mtl`), `.ply`, `.eoff`, `.off`, FDI/`upperjaw`/`lowerjaw` tooth libraries, `.apexscene`, `.dentalProject`, `.constructionInfo`, `.dentalCAD`, `.partialCAD`, `.partialInfo`, `.scanInfo`, `.matrix4`, `.implantPosition`, plus transparent 3D file thumbnails on Windows (`Apex3DThumb.dll`) and Linux (`apex-3d-thumb`).
 
 ### Build from Source
 
-**Prerequisites:**
-- [Rust toolchain](https://rustup.rs/) (`stable`, Edition 2021)
-- OpenGL 3.3+ capable GPU drivers
-- *Windows*: MinGW/LLVM-MinGW (`x86_64-pc-windows-gnullvm`) or MSVC toolchain
-- *Linux (X11/Wayland)*: standard native dialog/window dev packages (`libgtk-3-dev`, `libxkbcommon-dev`, `libgl1-mesa-dev`)
-
 ```bash
-git clone https://github.com/amengarci/Apex-DentalCraft.git
-cd Apex-DentalCraft
-
-# Run the full CAD suite in release mode
-cargo run --release --bin apex-dentalcraft
-
-# Or build both executables (CAD suite + standalone 3D Viewer)
+cd apex-dentalcraft-rs
+cargo test --release --bin apex-dentalcraft
 cargo build --release --bin apex-dentalcraft --bin apex-3d-viewer
 ```
-
-### License
-
-Licensed under the **GNU General Public License v3.0 (GPLv3)**. See the [LICENSE](LICENSE) file for complete terms and conditions.
-
-### Clinical Disclaimer
-
-> **IMPORTANT CLINICAL DISCLAIMER**
->
-> **Apex DentalCraft (`v0.3.0-alpha`) is an experimental geometric CAD/CAM design and 3D mesh inspection software tool.** It is **not** a certified or cleared medical device (FDA, CE, COFEPRIS, ANVISA, etc.). All geometric calculations, margin lines, cement spaces, thickness maps, bridge connectors, and exported STL/OBJ meshes must be independently inspected and validated before manufacturing or intraoral placement. **Clinical validation, fit verification, material compliance, and final clinical responsibility rest exclusively with the licensed dental technician or dentist.**
-
----
-
-<a id="español"></a>
-
-## Español
-
-### Descripción
-
-**Apex DentalCraft** es una suite CAD/CAM dental y visor de mallas 3D **100% nativo en Rust y OpenGL**, diseñado para ofrecer respuesta instantánea, bajo consumo de recursos y funcionamiento **completamente offline y portable**, sin depender de Python ni librerías externas pesadas.
-
-Incluye el flujo completo de diseño protésico (`ApexDentalCraft.exe`) y el visor independiente (`Apex3DViewer.exe`), compartiendo el mismo motor OpenGL 3.3 Core y el formato propio de escena `.apexscene`.
-
-### Funciones Actuales (`v0.3.0-alpha`)
-
-- **Gestor de Casos y Órdenes**: Almacenamiento local en `Casos/`, datos de paciente/odontólogo, guía de color VITA y 7 presets clínicos de materiales (zirconia monolítica/multicapa, disilicato de litio `e.max`, PMMA fresado, resina 3D, cera/resina calcinable y CoCr).
-- **Odontograma FDI Interactivo**: Planificación de coronas individuales, carillas, incrustaciones, cofias, pilares y pónticos de puente con conectores entre piezas (`●`).
-- **Visor 3D Ultrarrápido (`Apex 3D Viewer`)**: Carga inmediata de archivos y carpetas `.stl`, `.obj`, `.ply` y `.apexscene` con opacidades independientes, mapas de grosor de pared, distancia oclusal/muñón, socavados y curvatura, plano de corte GPU, regla 3D, goniómetro, auditoría watertight CAM, inversión de normales y captura PNG.
-- **Recortador de Modelos y Zócalo Imprimible**: Plano visible en OpenGL con cortes múltiples y generador de zócalo sólido o **ahuecado (hollow) de 1 mm a 3 mm** sin conflictos geométricos.
-- **Trazado de Línea de Margen Cervical**: Ajuste magnético al muñón, edición de nodos (Clic Izq para añadir/mover, Clic Izq+Der para eliminar), validación en tiempo real de socavados, omisión automática de margen en pónticos y visualización de márgenes vecinos en gris.
-- **Espacio de Cementado, Grosor Mínimo y Bisel Marginal**: Control de espacio de cemento, rampa marginal, compensación de fresa CAM, capa de grosor mínimo y bisel marginal configurable.
-- **Diseño Anatómico, Cortes Oclusales/Proximales y Esculpido**: Inserción isotrópica de librería dental, gizmo 3D, morphing local, pinceles de esculpido, ajuste automático a antagonista y contactos proximales, y herramienta inteligente para adaptar póntico a la encía.
-- **Puentes, Conectores y Esculpido Final**: Conectores editables por nodos con área transversal ($\text{mm}^2$), unión topológica nítida y módulo dedicado para esculpido libre sobre el puente unido antes de exportar.
-- **Exportación en `Casos/` y Reapertura de Escena**: Exportación directa a `<carpeta_del_programa>/Casos/<case_id>/` generando el archivo `.apexscene` y los STL de restauraciones/puentes, muñón/modelo de trabajo, antagonista, mordida y ficha técnica `.txt`.
-- **Soporte Multi-Idioma**: Interfaz completa en **Inglés (por defecto)**, **Español** y **Portugués** seleccionable desde `⚙ Settings / Configuración`.
-
-### Descarga
-
-Los paquetes portables precompilados están disponibles en GitHub Releases:
-
-- 👉 **[https://github.com/amengarci/Apex-DentalCraft/releases](https://github.com/amengarci/Apex-DentalCraft/releases)**
-
-Descarga `ApexDentalCraft-v0.3.0-alpha-Portable.zip`, descomprímelo en cualquier carpeta o memoria USB y ejecuta `ApexDentalCraft.exe` o `Apex3DViewer.exe` sin instalación.
-
-### Compilación desde el Código Fuente
-
-```bash
-git clone https://github.com/amengarci/Apex-DentalCraft.git
-cd Apex-DentalCraft
-
-cargo run --release
-```
-
-*(Para compilar ambos ejecutables en modo release: `cargo build --release --bin apex-dentalcraft --bin apex-3d-viewer`.)*
-
-### Licencia
-
-Distribuido bajo la licencia **GNU General Public License v3.0 (GPLv3)**. Consulta el archivo [LICENSE](LICENSE).
-
-### Aviso Clínico (Clinical Disclaimer)
-
-> **AVISO DE RESPONSABILIDAD CLÍNICA**
->
-> **Apex DentalCraft (`v0.3.0-alpha`) es exclusivamente una herramienta geométrica de diseño CAD/CAM e inspección de mallas 3D**; **no** es un dispositivo médico certificado. La validación clínica, verificación de ajuste marginal, contactos oclusales/proximales, idoneidad del material y la responsabilidad clínica final corresponden exclusivamente al técnico dental u odontólogo tratante.
 
 ---
 
@@ -138,33 +133,12 @@ Distribuido bajo la licencia **GNU General Public License v3.0 (GPLv3)**. Consul
 
 ### Visão Geral
 
-**Apex DentalCraft** é uma suíte CAD/CAM odontológica e visualizador de malhas 3D **100% nativo em Rust e OpenGL**, projetado para alto desempenho, funcionamento **totalmente offline e portátil**, sem dependências pesadas de Python ou runtimes externos.
+**Apex DentalCraft (`v0.6.7`)** é uma suíte CAD/CAM odontológica e visualizador 3D **100% nativa em Rust / OpenGL**, offline e portátil para **Windows**, **Linux (AppImage)** e **macOS Apple Silicon (ARM64 — M1/M2/M3/M4/Neo)**. Inclui revisão completa do fluxo de **Facetas / Carillas Estéticas** (posicionamento vertical sem achatamento, contenção 2D escalonada em márgenes ondulados tipo "montanha-russa" sem ressaltos laterais nem ganchos em J e cobertura exata `+Z` de espessura mínima), esculpido marginal contínuo e sem bloqueios (`Agregar` e `Suavizar` com colisor triangular do intaglio, espaçamento fino, picking tolerante à silhueta, separação topológica na recarga e reparador exterior de 3 anéis), **compatibilidade plug-and-play com mesas digitalizadoras (One by Wacom sem drivers extras via Windows Ink `WM_POINTER` + `wintab32.dll` + curva progressiva ao primeiro toque, atalho `🖊 P→Fuerza/Radio` e navegação 3D com caneta)**, **Cutback anterior** e **Núcleo Anatômico** (com **suavização orgânica e controle `Suavizado`** sem cantos vivos) desde o Módulo 1, módulo unificado **`5. Design Livre`** (Cutback + Núcleos + Pontes), preservação da malha pura nos Módulos 3–5 ao alterar cores no Módulo 2, cena completa por padrão em **Exportar** (**ambos os modelos + restaurações**), preservação HD dos sulcos anatômicos ao adaptar ao término, botões sutis de **Desfazer/Refazer** nos Módulos 2–5, **Gizmo 3D no plano de recorte** com leitura em mm, avanço e inversão automáticos entre arcadas, base sólida/oca unificada, botão **Reiniciar Modelo** com confirmação, opacidade padrão em **100%**, abas multi-caso, **Menu de Cor personalizado**, janelas redimensionáveis em altura, perfis de câmera (`Apexcraft`, `Exocraft`, `Shapecraft`), atualização automática e interoperabilidade aberta (`.stl`, `.obj`, `.ply`, `.eoff`, `.off`, `.apexscene`, `.dentalProject`, `.constructionInfo`, `.dentalCAD`, `.partialCAD`, `.partialInfo`, `.scanInfo`, `.matrix4`, `.implantPosition`).
 
-### Funcionalidades Atuais (`v0.3.0-alpha`)
+---
 
-- **Gestão de Casos e Ordens**: Armazenamento local em `Casos/`, dados de paciente/dentista, escala VITA e 7 predefinições clínicas de materiais (zircônia monolítica/multicamadas, dissilicato de lítio `e.max`, PMMA fresado, resina 3D, cera calcinável e CoCr).
-- **Odontograma FDI Interativo**: Planejamento de coroas unitárias, facetas, inlays/onlays, copings, pilares e pônticos de ponte com conectores (`●`).
-- **Visualizador 3D Ultrarrápido (`Apex 3D Viewer`)**: Leitura instantânea de `.stl`, `.obj`, `.ply` e `.apexscene`, mapas de espessura de parede, distância oclusal/troquel, retenções e curvatura, corte transversal GPU, régua 3D, goniômetro, auditoria watertight CAM e captura PNG.
-- **Recorte de Modelos e Base Impressa 3D**: Plano visível em OpenGL com múltiplos cortes e criação de base sólida ou **oca (hollow) de 1 mm a 3 mm**.
-- **Traçado de Margem Cervical**: Ajuste magnético no troquel, edição por nós, validação de retenções em tempo real, pônticos sem exigência de término e visualização de termos vizinhos em cinza.
-- **Espaço de Cimentação, Espessura Mínima e Bisel Marginal**: Parâmetros de cimento, compensação de broca CAM, camada de espessura mínima e bisel marginal configurável.
-- **Modelagem, Adaptação Oclusal/Proximal e Escultura**: Biblioteca dentária isotrópica, gizmo 3D, morphing, pincéis de escultura, adaptação a antagonista/contatos proximais e adaptação inteligente de pôntico à gengiva.
-- **Pontes, Conectores e Escultura Final**: Conectores editáveis por nós com área em $\text{mm}^2$, união topológica precisa e etapa dedicada de escultura na ponte unida antes da exportação.
-- **Exportação em `Casos/` e Reabertura**: Salva arquivo `.apexscene`, STLs de restaurações/pontes, troquel, antagonista, registro oclusal e ficha técnica `.txt`.
-- **Suporte Multi-Idioma**: Interface técnica completa em **Inglês (padrão)**, **Espanhol** e **Português**.
+### Licencia / License
 
-### Download e Compilação
+Distribuido bajo licencia **GNU General Public License v3.0 (GPLv3)** — ver [LICENSE](./apex-dentalcraft-rs/LICENSE).
 
-- **Releases**: **[https://github.com/amengarci/Apex-DentalCraft/releases](https://github.com/amengarci/Apex-DentalCraft/releases)**
-
-```bash
-git clone https://github.com/amengarci/Apex-DentalCraft.git
-cd Apex-DentalCraft
-cargo run --release
-```
-
-### Licença e Isenção Clínica (GPLv3)
-
-Licenciado sob a **GNU General Public License v3.0 (GPLv3)** ([LICENSE](LICENSE)).
-
-> **AVISO CLÍNICO**: O **Apex DentalCraft (`v0.3.0-alpha`)** é exclusivamente uma ferramenta geométrica de design CAD/CAM e não constitui um dispositivo médico certificado. A validação clínica, adaptação marginal, ajuste oclusal e responsabilidade clínica final pertencem exclusivamente ao cirurgião-dentista ou técnico em prótese dentária responsável.
+> **AVISO CLÍNICO / CLINICAL DISCLAIMER**: Apex DentalCraft es una herramienta experimental de diseño geométrico CAD/CAM e inspección 3D y **no** es un dispositivo médico certificado (FDA, CE, COFEPRIS, ANVISA). Toda validación clínica, ajuste, espesor y responsabilidad final corresponden exclusivamente al técnico dental u odontólogo licenciado.

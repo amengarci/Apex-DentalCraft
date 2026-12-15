@@ -370,6 +370,7 @@ struct CadWinEntry {
     mode: CadWinMode,
     was_dragging: bool,
     last_seen_frame: u64,
+    user_height: Option<f32>,
 }
 
 #[derive(Clone, Default)]
@@ -441,6 +442,18 @@ pub fn cad_window_last_rect(ctx: &egui::Context, id_str: &str) -> Option<egui::R
         d.get_temp::<CadWinManager>(egui::Id::new("apex_cad_win_mgr"))
             .and_then(|mgr| mgr.entries.get(&win_id).map(|e| e.last_rect))
     })
+}
+
+/// Sets or resets (`None` = auto) the custom vertical content height of a CAD floating window.
+pub fn cad_window_set_user_height(ctx: &egui::Context, id_str: &str, height: Option<f32>) {
+    let win_id = egui::Id::new(id_str);
+    let mut mgr = ctx
+        .data(|d| d.get_temp::<CadWinManager>(egui::Id::new("apex_cad_win_mgr")))
+        .unwrap_or_default();
+    if let Some(entry) = mgr.entries.get_mut(&win_id) {
+        entry.user_height = height;
+    }
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("apex_cad_win_mgr"), mgr));
 }
 
 /// Shows a compact, translucent, uniform-width floating CAD window with automatic vertical
@@ -565,12 +578,18 @@ pub fn show_cad_window(
     } else {
         0
     };
-    let bottom_reserve = 46.0 + 156.0 * (later_docked_cnt as f32).min(2.0);
+    let bottom_reserve = 56.0 + 164.0 * (later_docked_cnt as f32).min(2.0);
     let avail_h = (vp.bottom() - win_top - bottom_reserve).max(96.0);
+    let max_user_h = (vp.bottom() - win_top - 48.0).max(avail_h.max(160.0));
+    let mut user_h = prev_entry.as_ref().and_then(|e| e.user_height);
+    let scroll_max_h = user_h
+        .map(|h| h.clamp(64.0, max_user_h))
+        .unwrap_or(avail_h);
 
     // egui's default Window title uses 18pt Heading, whose minimum bar width overrides
     // `min_width`/`max_width` on longer titles. Using compact 11.5pt strong text keeps
-    // every floating window in all modules strictly locked to `CAD_WIN_WIDTH`.
+    // every floating window in all modules strictly locked to `CAD_WIN_WIDTH`, while the
+    // bottom vertical resize bar lets the user lengthen or shorten any window freely.
     let title_rt = egui::RichText::new(title).size(11.5).strong();
     let frame_inner_w = (CAD_WIN_WIDTH - 18.0).max(164.0);
     let scroll_content_w = (frame_inner_w - 4.0).max(160.0);
@@ -589,17 +608,67 @@ pub fn show_cad_window(
         win = win.current_pos(pos);
     }
 
+    let prev_outer_h = prev_entry
+        .as_ref()
+        .map(|e| e.last_rect.height())
+        .unwrap_or(scroll_max_h + 44.0);
+
     let inner = win.show(ctx, |ui| {
-        egui::ScrollArea::vertical()
+        let mut sa = egui::ScrollArea::vertical()
             .id_salt(win_id.with("_cad_scroll"))
             .max_width(frame_inner_w)
-            .max_height(avail_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_min_width(scroll_content_w);
-                ui.set_max_width(scroll_content_w);
-                add_contents(ui);
-            });
+            .max_height(scroll_max_h)
+            .auto_shrink([false, user_h.is_none()]);
+        if let Some(uh) = user_h {
+            let clamped_uh = uh.clamp(64.0, max_user_h);
+            sa = sa.min_scrolled_height(clamped_uh);
+        }
+        sa.show(ui, |ui| {
+            ui.set_min_width(scroll_content_w);
+            ui.set_max_width(scroll_content_w);
+            if let Some(uh) = user_h {
+                ui.set_min_height((uh.clamp(64.0, max_user_h) - 4.0).max(40.0));
+            }
+            add_contents(ui);
+        });
+
+        // Tirador inferior horizontal de ancho completo para alargar / acortar verticalmente la ventana
+        let (grip_rect, grip_resp) = ui.allocate_exact_size(
+            egui::vec2(scroll_content_w, 8.0),
+            egui::Sense::click_and_drag(),
+        );
+        let active_grip = grip_resp.hovered() || grip_resp.dragged();
+        if active_grip {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let pill_col = if grip_resp.dragged() {
+            accent_cyan()
+        } else if grip_resp.hovered() {
+            accent_purple_bright()
+        } else {
+            border_plum().gamma_multiply(0.75)
+        };
+        let pill_rect = egui::Rect::from_center_size(
+            grip_rect.center(),
+            egui::vec2(if active_grip { 44.0 } else { 30.0 }, 2.6),
+        );
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(2), pill_col);
+
+        if grip_resp.dragged() {
+            let base_h = user_h.unwrap_or_else(|| (prev_outer_h - 46.0).clamp(64.0, max_user_h));
+            let next_h = (base_h + grip_resp.drag_delta().y).clamp(64.0, max_user_h);
+            user_h = Some(next_h);
+            ctx.request_repaint();
+        } else if grip_resp.double_clicked() {
+            user_h = None;
+            ctx.request_repaint();
+        }
+        grip_resp.on_hover_text(crate::core::i18n::tr(
+            "Arrastra arriba/abajo para alargar o acortar esta ventana (doble clic: altura automática)",
+            "Drag up/down to lengthen or shorten this window (double-click: auto height)",
+            "Arraste para cima/baixo para alongar ou encurtar esta janela (duplo clique: altura automática)",
+        ));
     });
 
     if let Some(ir) = inner {
@@ -678,6 +747,7 @@ pub fn show_cad_window(
                 mode,
                 was_dragging: is_dragging,
                 last_seen_frame: cur_frame,
+                user_height: user_h,
             },
         );
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("apex_cad_win_mgr"), mgr));
@@ -732,6 +802,13 @@ pub fn process_color(process_type: &str) -> Color32 {
         "Incrustación Onlay" => Color32::from_rgb(0xF9, 0x73, 0x16),
         "Incrustación (Inlay / Onlay)" => Color32::from_rgb(0xE1, 0x1D, 0x48),
         "Cofia / Estructura" => Color32::from_rgb(0x4F, 0x46, 0xE5),
+        s if crate::core::case_manager::is_anatomical_core_str(s) => {
+            if is_light() {
+                Color32::from_rgb(0x43, 0x38, 0xCA)
+            } else {
+                Color32::from_rgb(0x81, 0x8C, 0xF8)
+            }
+        }
         s if crate::core::case_manager::is_diagnostic_waxup_str(s) => {
             if is_light() {
                 Color32::from_rgb(0x9A, 0x6B, 0x08)
@@ -798,6 +875,287 @@ pub fn viewport_top_offset(ctx: &egui::Context) -> f32 {
     viewport_bounds(ctx).top() + 8.0
 }
 
+/// Dibuja un icono vectorial nítido de flecha circular (izquierda = Deshacer, derecha = Rehacer)
+/// mediante `egui::Painter` (independiente de fuentes del sistema, 0 glifos faltantes).
+fn paint_circular_undo_redo_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    is_redo: bool,
+    color: Color32,
+) {
+    let c = rect.center() + egui::vec2(0.0, 0.5);
+    let r = 5.4_f32;
+    let sign = if is_redo { -1.0_f32 } else { 1.0_f32 };
+
+    // En coordenadas de pantalla (+X derecha, +Y abajo):
+    // Para Deshacer (`sign = +1`): recorre de +82° (abajo-derecha) -> 0° (derecha) -> -90° (arriba) -> -132° (arriba-izquierda).
+    // Para Rehacer (`sign = -1`): espejo horizontal exacto apuntando a la derecha.
+    let deg_start = 82.0_f32.to_radians();
+    let deg_end = -132.0_f32.to_radians();
+    let steps = 18usize;
+    let mut arc_pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let t = k as f32 / steps as f32;
+        let a = deg_start + (deg_end - deg_start) * t;
+        let dx = sign * r * a.cos();
+        let dy = r * a.sin();
+        arc_pts.push(egui::pos2(c.x + dx, c.y + dy));
+    }
+    painter.add(egui::Shape::line(arc_pts, Stroke::new(1.75_f32, color)));
+
+    // Punta de flecha triangular nítida alineada con la tangente final
+    let tip_angle = deg_end;
+    let tip = egui::pos2(c.x + sign * r * tip_angle.cos(), c.y + r * tip_angle.sin());
+    // Derivada respecto a ángulo decreciente: d/d(-a) [sign*cos(a), sin(a)] = [sign*sin(a), -cos(a)]
+    let tan_dir = egui::vec2(sign * tip_angle.sin(), -tip_angle.cos()).normalized();
+    let perp = egui::vec2(-tan_dir.y, tan_dir.x);
+    let head_tip = tip + tan_dir * 1.3;
+    let base_ctr = head_tip - tan_dir * 4.4;
+    let wing_a = base_ctr + perp * 2.55;
+    let wing_b = base_ctr - perp * 2.55;
+    painter.add(egui::Shape::convex_polygon(
+        vec![head_tip, wing_a, wing_b],
+        color,
+        Stroke::new(0.6_f32, color),
+    ));
+}
+
+/// Botones sutiles y compactos de Deshacer (flecha circular izquierda) y Rehacer (flecha circular derecha)
+/// anclados en el centro inferior de los visores 3D de Módulos 2, 3, 4 y 5 (Diseño Libre).
+/// Devuelve `(undo_clicked, redo_clicked)`.
+pub fn show_subtle_undo_redo_pill(
+    ctx: &egui::Context,
+    id_salt: &str,
+    can_undo: bool,
+    can_redo: bool,
+    undo_count: usize,
+    redo_count: usize,
+) -> (bool, bool) {
+    show_subtle_undo_redo_pill_offset(ctx, id_salt, can_undo, can_redo, undo_count, redo_count, -34.0)
+}
+
+/// Variante con desplazamiento vertical configurable (`y_offset`) para elevarse automáticamente
+/// si el módulo muestra un panel acoplado en el centro inferior (ej. inspector de conectores o alerta).
+pub fn show_subtle_undo_redo_pill_offset(
+    ctx: &egui::Context,
+    id_salt: &str,
+    can_undo: bool,
+    can_redo: bool,
+    undo_count: usize,
+    redo_count: usize,
+    y_offset: f32,
+) -> (bool, bool) {
+    use crate::core::i18n::tr;
+    let mut undo_clicked = false;
+    let mut redo_clicked = false;
+    let light = is_light();
+    let subtle_fill = if light {
+        Color32::from_rgba_unmultiplied(0xF8, 0xF2, 0xE6, 224)
+    } else {
+        Color32::from_rgba_unmultiplied(0x1D, 0x07, 0x29, 208)
+    };
+    let subtle_stroke = Stroke::new(1.0_f32, border_plum().gamma_multiply(0.82));
+
+    egui::Area::new(egui::Id::new(id_salt))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, y_offset))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(subtle_fill)
+                .stroke(subtle_stroke)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let u_tip = if undo_count > 0 {
+                            format!(
+                                "{} (Ctrl+Z) · {}",
+                                tr("Deshacer", "Undo", "Desfazer"),
+                                undo_count
+                            )
+                        } else {
+                            format!("{} (Ctrl+Z)", tr("Deshacer", "Undo", "Desfazer"))
+                        };
+                        let r_tip = if redo_count > 0 {
+                            format!(
+                                "{} (Ctrl+Y) · {}",
+                                tr("Rehacer", "Redo", "Refazer"),
+                                redo_count
+                            )
+                        } else {
+                            format!("{} (Ctrl+Y)", tr("Rehacer", "Redo", "Refazer"))
+                        };
+
+                        // Botón izquierdo: Deshacer (flecha circular a la izquierda)
+                        let (u_rect, u_resp) = ui.allocate_exact_size(
+                            egui::vec2(26.0, 22.0),
+                            if can_undo {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
+                        );
+                        if can_undo && u_resp.hovered() {
+                            ui.painter().rect_filled(
+                                u_rect,
+                                CornerRadius::same(5),
+                                accent_purple().gamma_multiply(if light { 0.16 } else { 0.30 }),
+                            );
+                        }
+                        let u_col = if can_undo {
+                            if u_resp.hovered() {
+                                if light { accent_purple() } else { CREAM }
+                            } else {
+                                text_primary()
+                            }
+                        } else {
+                            text_muted().gamma_multiply(0.40)
+                        };
+                        paint_circular_undo_redo_icon(ui.painter(), u_rect, false, u_col);
+                        if u_resp.on_hover_text(u_tip).clicked() && can_undo {
+                            undo_clicked = true;
+                        }
+
+                        // Separador sutil central
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+                        ui.painter().line_segment(
+                            [sep_rect.center_top(), sep_rect.center_bottom()],
+                            Stroke::new(1.0_f32, border_plum().gamma_multiply(0.70)),
+                        );
+
+                        // Botón derecho: Rehacer (flecha circular a la derecha)
+                        let (r_rect, r_resp) = ui.allocate_exact_size(
+                            egui::vec2(26.0, 22.0),
+                            if can_redo {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            },
+                        );
+                        if can_redo && r_resp.hovered() {
+                            ui.painter().rect_filled(
+                                r_rect,
+                                CornerRadius::same(5),
+                                accent_purple().gamma_multiply(if light { 0.16 } else { 0.30 }),
+                            );
+                        }
+                        let r_col = if can_redo {
+                            if r_resp.hovered() {
+                                if light { accent_purple() } else { CREAM }
+                            } else {
+                                text_primary()
+                            }
+                        } else {
+                            text_muted().gamma_multiply(0.40)
+                        };
+                        paint_circular_undo_redo_icon(ui.painter(), r_rect, true, r_col);
+                        if r_resp.on_hover_text(r_tip).clicked() && can_redo {
+                            redo_clicked = true;
+                        }
+                    });
+                });
+        });
+    (undo_clicked, redo_clicked)
+}
+
+/// Paleta dental compartida para el "Menú Color" (restauraciones en Módulo 4, modelos en Módulo 2 y Visor 3D).
+pub const DENTAL_COLOR_SWATCHES: &[(&str, [f32; 3])] = &[
+    ("Cerámica A2", [0.96, 0.94, 0.87]),
+    ("Zirconia A1", [0.98, 0.98, 0.99]),
+    ("Yeso / Muñón", [0.91, 0.85, 0.75]),
+    ("Yeso Contraste (Tema Claro)", [0.74, 0.65, 0.54]),
+    ("Antagonista Lila", [0.85, 0.80, 0.90]),
+    ("Lavanda Profunda", [0.56, 0.45, 0.72]),
+    ("Cemento Cian", [0.06, 0.78, 0.88]),
+    ("Grosor Ámbar", [0.95, 0.60, 0.08]),
+    ("Encía Rosa", [0.88, 0.58, 0.64]),
+    ("Metal CoCr", [0.70, 0.74, 0.78]),
+    ("Cera Azul", [0.22, 0.55, 0.86]),
+    ("Cera Diagnóstica", [0.90, 0.81, 0.60]),
+    ("Resina Modelo", [0.64, 0.58, 0.52]),
+    ("Verde Menta", [0.28, 0.78, 0.62]),
+];
+
+/// Dibuja la cuadrícula de muestras dentales + selector RGB libre del **Menú Color**.
+/// Devuelve `true` cuando el usuario modifica el color.
+pub fn draw_dental_color_palette_controls(ui: &mut egui::Ui, color: &mut [f32; 3]) -> bool {
+    use crate::core::i18n::tr;
+    let mut changed = false;
+    ui.label(
+        egui::RichText::new(tr(
+            "Muestras rápidas:",
+            "Quick swatches:",
+            "Amostras rápidas:",
+        ))
+        .size(10.0)
+        .color(text_muted()),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for &(lbl, rgb) in DENTAL_COLOR_SWATCHES {
+            let c32 = Color32::from_rgb(
+                (rgb[0] * 255.0).round() as u8,
+                (rgb[1] * 255.0).round() as u8,
+                (rgb[2] * 255.0).round() as u8,
+            );
+            let is_sel = (color[0] - rgb[0]).abs() < 0.02
+                && (color[1] - rgb[1]).abs() < 0.02
+                && (color[2] - rgb[2]).abs() < 0.02;
+            let stroke = if is_sel {
+                Stroke::new(2.0_f32, accent_emerald())
+            } else {
+                Stroke::new(1.0_f32, border_plum())
+            };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("●").size(13.0).color(c32))
+                        .fill(bg_deep())
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(egui::vec2(24.0, 22.0)),
+                )
+                .on_hover_text(lbl)
+                .clicked()
+            {
+                *color = rgb;
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(tr("Color RGB libre:", "Custom RGB:", "Cor RGB livre:"))
+                .size(10.5)
+                .color(text_primary()),
+        );
+        if ui.color_edit_button_rgb(color).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Pestaña de caso o escena abierta en la barra superior de ventana.
+#[derive(Debug, Clone)]
+pub struct TitleBarTab {
+    pub id: u64,
+    pub title: String,
+    pub active: bool,
+    pub closable: bool,
+}
+
+/// Eventos interactivos emitidos por la barra superior (pestañas + botón de actualización).
+#[derive(Debug, Clone, Default)]
+pub struct TitleBarEvents {
+    pub update_clicked: bool,
+    pub switch_tab: Option<u64>,
+    pub close_tab: Option<u64>,
+    pub new_tab_clicked: bool,
+}
+
 /// Renderiza la barra superior de ventana personalizada (donde viven Minimizar, Expandir y Cerrar)
 /// integrando de forma discreta los botones **Actualizaciones**, **Discord** y **Donar (`Ko-fi`)**.
 pub fn show_custom_window_title_bar(
@@ -805,7 +1163,7 @@ pub fn show_custom_window_title_bar(
     icon_tex: Option<&egui::TextureHandle>,
     window_title: &str,
 ) {
-    let _ = show_custom_window_title_bar_with_updater(ctx, icon_tex, window_title, None);
+    let _ = show_custom_window_title_bar_full(ctx, icon_tex, window_title, &[], None);
 }
 
 /// Variante de la barra superior que además muestra el indicador/botón interactivo de actualización
@@ -816,11 +1174,23 @@ pub fn show_custom_window_title_bar_with_updater(
     window_title: &str,
     updater: Option<&crate::core::updater::UpdaterController>,
 ) -> bool {
+    show_custom_window_title_bar_full(ctx, icon_tex, window_title, &[], updater).update_clicked
+}
+
+/// Barra superior completa con gestión de **pestañas de casos/escenas**, botón de **Actualizaciones**,
+/// **Discord**, **Donar (`Ko-fi`)** y controles nativos de ventana.
+pub fn show_custom_window_title_bar_full(
+    ctx: &egui::Context,
+    icon_tex: Option<&egui::TextureHandle>,
+    window_title: &str,
+    tabs: &[TitleBarTab],
+    updater: Option<&crate::core::updater::UpdaterController>,
+) -> TitleBarEvents {
     use crate::core::i18n::tr;
     use crate::core::updater::{UpdaterPhase, CURRENT_APP_VERSION};
     use crate::core::win_assoc::{open_external_url, DISCORD_INVITE_URL, KOFI_DONATE_URL};
 
-    let mut update_clicked = false;
+    let mut events = TitleBarEvents::default();
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
     // Bordes y esquinas de redimensionado nativo (5 px) cuando la ventana no está maximizada
@@ -895,7 +1265,132 @@ pub fn show_custom_window_title_bar_with_updater(
                         .color(text_muted()),
                 );
 
-                // Controles de la derecha: [Discord] [Donar] | [─] [□] [✕]
+                // Pestañas de casos / escenas abiertas dentro de la barra superior
+                if !tabs.is_empty() {
+                    ui.add_space(6.0);
+                    let sep_l = ui.cursor().left();
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_l, full_rect.top() + 6.0),
+                            egui::pos2(sep_l, full_rect.bottom() - 6.0),
+                        ],
+                        Stroke::new(1.0_f32, bar_border),
+                    );
+                    ui.add_space(6.0);
+
+                    let max_tabs_w = (full_rect.width() - 560.0).clamp(160.0, 720.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("apex_titlebar_tabs_scroll")
+                        .max_width(max_tabs_w)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let per_tab_max_w = ((max_tabs_w - 30.0) / (tabs.len() as f32).max(1.0))
+                                    .clamp(74.0, 148.0);
+                                for tab in tabs {
+                                    let tab_bg = if tab.active {
+                                        if light {
+                                            Color32::from_rgb(0xFB, 0xF7, 0xEE)
+                                        } else {
+                                            Color32::from_rgb(0x2D, 0x0E, 0x3D)
+                                        }
+                                    } else if light {
+                                        Color32::from_rgb(0xE2, 0xD6, 0xBF)
+                                    } else {
+                                        Color32::from_rgb(0x1B, 0x05, 0x24)
+                                    };
+                                    let tab_stroke = if tab.active {
+                                        Stroke::new(1.1_f32, accent_purple_bright())
+                                    } else {
+                                        Stroke::new(1.0_f32, bar_border)
+                                    };
+                                    let txt_col = if tab.active {
+                                        text_primary()
+                                    } else {
+                                        text_muted()
+                                    };
+
+                                    egui::Frame::NONE
+                                        .fill(tab_bg)
+                                        .stroke(tab_stroke)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let short_title: String = if tab.title.chars().count() > 16 {
+                                                    format!("{}…", tab.title.chars().take(15).collect::<String>())
+                                                } else {
+                                                    tab.title.clone()
+                                                };
+                                                let lbl_w = (per_tab_max_w - if tab.closable { 26.0 } else { 12.0 }).max(42.0);
+                                                let btn_resp = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(short_title)
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(txt_col),
+                                                        )
+                                                        .frame(false)
+                                                        .min_size(egui::vec2(lbl_w.min(96.0), 16.0)),
+                                                    )
+                                                    .on_hover_text(&tab.title);
+                                                if btn_resp.clicked() && !tab.active {
+                                                    events.switch_tab = Some(tab.id);
+                                                }
+                                                if tab.closable {
+                                                    let x_resp = ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("×")
+                                                                    .size(11.0)
+                                                                    .color(text_muted()),
+                                                            )
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(14.0, 16.0)),
+                                                        )
+                                                        .on_hover_text(tr(
+                                                            "Cerrar pestaña",
+                                                            "Close tab",
+                                                            "Fechar aba",
+                                                        ));
+                                                    if x_resp.clicked() {
+                                                        events.close_tab = Some(tab.id);
+                                                    }
+                                                }
+                                            });
+                                        });
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("+")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(text_primary()),
+                                        )
+                                        .fill(bg_card())
+                                        .stroke(Stroke::new(1.0_f32, bar_border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(22.0, 20.0)),
+                                    )
+                                    .on_hover_text(tr(
+                                        "Nueva pestaña de caso / escena",
+                                        "New case / scene tab",
+                                        "Nova aba de caso / cena",
+                                    ))
+                                    .clicked()
+                                {
+                                    events.new_tab_clicked = true;
+                                }
+                            });
+                        });
+                }
+
+                // Controles de la derecha: [Actualizaciones] [Discord] [Donar] | [─] [□] [✕]
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
 
@@ -1224,7 +1719,7 @@ pub fn show_custom_window_title_bar_with_updater(
                             .on_hover_text(hover_tip)
                             .clicked()
                         {
-                            update_clicked = true;
+                            events.update_clicked = true;
                         }
                     }
 
@@ -1246,7 +1741,7 @@ pub fn show_custom_window_title_bar_with_updater(
             });
         });
 
-    update_clicked
+    events
 }
 
 /// Ventana modal de confirmación y progreso del auto-actualizador (Windows Portable, Linux AppImage y macOS ARM64).

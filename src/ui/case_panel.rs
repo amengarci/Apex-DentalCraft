@@ -2,8 +2,10 @@
 
 use crate::core::cad_interop;
 use crate::core::case_manager::{
-    find_material_preset, is_diagnostic_waxup_str, CaseManager, DentalCase, ToothRestorationUnit,
-    APEX_MATERIAL_PRESETS, APEX_PROCESS_TYPES, DIAGNOSTIC_WAXUP_PROCESS, VITA_SHADES,
+    find_material_preset, is_anatomical_core_str, is_anterior_fdi, is_diagnostic_waxup_str,
+    CaseManager, DentalCase, DesignParameters, DiagnosticWaxUpConfig, OcclusionAlignmentConfig,
+    ToothRestorationUnit, ANATOMICAL_CORE_PROCESS, APEX_MATERIAL_PRESETS, APEX_PROCESS_TYPES,
+    DIAGNOSTIC_WAXUP_PROCESS, VITA_SHADES,
 };
 use crate::core::i18n::{self, tr};
 use crate::core::library_manager::ToothLibraryManager;
@@ -31,11 +33,30 @@ fn process_supports_implant(proc: &str) -> bool {
         && !lo.contains("onlay")
 }
 
+fn process_supports_cutback(proc: &str) -> bool {
+    let lo = proc.to_lowercase();
+    !is_diagnostic_waxup_str(proc)
+        && !is_anatomical_core_str(proc)
+        && !lo.contains("póntico")
+        && !lo.contains("pontico")
+        && !lo.contains("pontic")
+        && !lo.contains("carilla")
+        && !lo.contains("veneer")
+        && !lo.contains("faceta")
+        && !lo.contains("incrust")
+        && !lo.contains("inlay")
+        && !lo.contains("onlay")
+}
+
 pub enum CasePanelAction {
     None,
     OpenInViewer(DentalCase),
     OpenInDesign(DentalCase),
     CaseUpdated(DentalCase),
+    OrderReset {
+        updated_case: Option<DentalCase>,
+        message: String,
+    },
     OpenApexScene(DentalCase, PathBuf),
     StatusMessage(String),
 }
@@ -52,9 +73,11 @@ pub struct CasePanelState {
     pub selected_material_idx: usize,
     pub selected_shade_idx: usize,
     pub implant_crown_checked: bool,
+    pub cutback_checked: bool,
     pub patient_name: String,
     pub doctor_name: String,
     pub notes: String,
+    pub show_reset_order_confirm: bool,
 }
 
 impl CasePanelState {
@@ -70,9 +93,11 @@ impl CasePanelState {
             selected_material_idx: 0,
             selected_shade_idx: 1, // A2
             implant_crown_checked: false,
+            cutback_checked: false,
             patient_name: String::new(),
             doctor_name: String::new(),
             notes: String::new(),
+            show_reset_order_confirm: false,
         };
         st.refresh_cases(case_manager);
         if let Some(first) = st.cases_cache.first().cloned() {
@@ -93,10 +118,16 @@ impl CasePanelState {
         self.doctor_name = case.doctor_name.clone();
         self.notes = case.notes.clone();
         self.implant_crown_checked = false;
+        self.cutback_checked = false;
+        self.show_reset_order_confirm = false;
         if let Some(u) = case.get_active_unit() {
             if let Some(pi) = APEX_PROCESS_TYPES
                 .iter()
-                .position(|&p| p == u.process_type || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS))
+                .position(|&p| {
+                    p == u.process_type
+                        || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS)
+                        || (is_anatomical_core_str(&u.process_type) && p == ANATOMICAL_CORE_PROCESS)
+                })
             {
                 self.selected_process_idx = pi;
             }
@@ -107,6 +138,7 @@ impl CasePanelState {
                 self.selected_shade_idx = si;
             }
             self.implant_crown_checked = u.is_implant_crown();
+            self.cutback_checked = u.is_cutback();
         }
         self.current_case = Some(case);
     }
@@ -130,7 +162,80 @@ impl CasePanelState {
         true
     }
 
-    fn sync_draft_to_case(&mut self, case_manager: &CaseManager) {
+    /// Reinicia todas las piezas del odontograma, conectores, márgenes, modelos procesados y diseños
+    /// de la orden activa conservando únicamente los escaneos originales sin alterar (`raw/`).
+    pub fn reset_active_order_keep_scans(&mut self, case_manager: &CaseManager) -> Option<DentalCase> {
+        self.draft_restorations.clear();
+        self.odontogram.clear();
+        self.undo_stack.clear();
+        self.selected_process_idx = 0;
+        self.selected_material_idx = 0;
+        self.selected_shade_idx = 1; // A2
+        self.implant_crown_checked = false;
+        self.cutback_checked = false;
+        self.show_reset_order_confirm = false;
+
+        let case = self.current_case.as_mut()?;
+        let case_dir = case_manager.get_case_dir(&case.case_id);
+        for sub in ["working", "design"] {
+            let sub_dir = case_dir.join(sub);
+            if let Ok(entries) = std::fs::read_dir(&sub_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        case.restorations.clear();
+        case.bridge_connectors.clear();
+        case.margin_points.clear();
+        case.margin_control_points.clear();
+        case.crown_design_path = None;
+        case.last_export_path = None;
+        case.design_params = DesignParameters::default();
+        case.waxup_config = DiagnosticWaxUpConfig::default();
+        case.occlusion_config = OcclusionAlignmentConfig::default();
+        case.restoration_type = "Corona Individual — Zirconia Monolítica".to_string();
+        case.shade = "A2".to_string();
+        case.scans_working = case.scans_raw.clone();
+        for val in case.scans_trimmed.values_mut() {
+            *val = None;
+        }
+        case.updated_at = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+
+        // Guardar metadata limpia sin re-inyectar unidad fantasma #36
+        let meta_path = case_dir.join("case_metadata.json");
+        if let Ok(text) = serde_json::to_string_pretty(case) {
+            let _ = std::fs::write(meta_path, text);
+        }
+        let cloned = case.clone();
+        self.refresh_cases(case_manager);
+        Some(cloned)
+    }
+
+    /// Reinicia por completo el formulario de la orden (odontograma, piezas, puentes, opciones y
+    /// datos clínicos en blanco), desvinculando la orden activa sin borrar archivos guardados previos.
+    pub fn reset_complete_order_blank(&mut self) {
+        self.current_case = None;
+        self.draft_restorations.clear();
+        self.odontogram.clear();
+        self.undo_stack.clear();
+        self.selected_process_idx = 0;
+        self.selected_material_idx = 0;
+        self.selected_shade_idx = 1; // A2
+        self.implant_crown_checked = false;
+        self.cutback_checked = false;
+        self.patient_name.clear();
+        self.doctor_name.clear();
+        self.notes.clear();
+        self.show_reset_order_confirm = false;
+    }
+
+    fn sync_draft_to_case(&mut self, case_manager: &CaseManager) -> Option<DentalCase> {
+        let mut updated = None;
         if let Some(case) = &mut self.current_case {
             if !self.draft_restorations.is_empty() {
                 case.restorations = self.draft_restorations.clone();
@@ -140,14 +245,58 @@ impl CasePanelState {
                     } else if let Some(&first) = case.restorations.keys().next() {
                         case.set_active_tooth(first);
                     }
+                } else if let Some(&first) = case.restorations.keys().next() {
+                    case.set_active_tooth(first);
+                }
+                if let Some((rt, sh)) = case
+                    .get_active_unit()
+                    .map(|u| (format!("{} — {}", u.process_type, u.material), u.shade.clone()))
+                {
+                    case.restoration_type = rt;
+                    case.shade = sh;
                 }
                 let _ = case_manager.save_case(case);
-                self.cases_cache = case_manager.list_cases();
+                updated = Some(case.clone());
             }
         }
+        if updated.is_some() {
+            self.cases_cache = case_manager.list_cases();
+        }
+        updated
     }
 
-    fn toggle_connector(&mut self, t1: i32, t2: i32, connect: bool, case_manager: &CaseManager) {
+    /// Si existe un caso activo pero el odontograma quedó vacío (ej. tras `↺ Reiniciar Orden` conservando
+    /// escaneos) y el usuario avanza a otro módulo, materializa automáticamente la pieza seleccionada
+    /// con el Proceso (ej. `Núcleo Anatómico`), Material, VITA, Implante y Cutback actuales del formulario.
+    pub fn ensure_draft_materialized_for_navigation(
+        &mut self,
+        case_manager: &CaseManager,
+    ) -> Option<DentalCase> {
+        if self.current_case.is_some() && self.draft_restorations.is_empty() {
+            let fdi = self
+                .odontogram
+                .selected_tooth
+                .or_else(|| self.current_case.as_ref().map(|c| c.tooth_number))
+                .unwrap_or(36);
+            self.odontogram.set_single(fdi);
+            let proc = APEX_PROCESS_TYPES[self.selected_process_idx];
+            let mat = APEX_MATERIAL_PRESETS[self.selected_material_idx].name;
+            let shade = VITA_SHADES[self.selected_shade_idx];
+            let mut u = ToothRestorationUnit::from_material_preset(fdi, proc, mat, shade, Vec::new());
+            if u.supports_implant_channel() {
+                u.implant_config.enabled = self.implant_crown_checked;
+            }
+            if u.supports_cutback() {
+                u.cutback_enabled = self.cutback_checked;
+            }
+            self.draft_restorations.insert(fdi, u);
+            return self.sync_draft_to_case(case_manager);
+        }
+        self.sync_draft_to_case(case_manager)
+            .or_else(|| self.current_case.clone())
+    }
+
+    fn toggle_connector(&mut self, t1: i32, t2: i32, connect: bool, case_manager: &CaseManager) -> Option<DentalCase> {
         self.push_undo();
         let mat = APEX_MATERIAL_PRESETS[self.selected_material_idx].name;
         let shade = VITA_SHADES[self.selected_shade_idx];
@@ -204,7 +353,7 @@ impl CasePanelState {
                 }
             }
         }
-        self.sync_draft_to_case(case_manager);
+        self.sync_draft_to_case(case_manager)
     }
 
     pub fn create_demo_case(
@@ -395,6 +544,7 @@ impl CasePanelState {
                             self.undo_stack.clear();
                             self.odontogram.clear();
                             self.implant_crown_checked = false;
+                            self.cutback_checked = false;
                             self.patient_name.clear();
                             self.doctor_name.clear();
                             self.notes.clear();
@@ -718,7 +868,7 @@ impl CasePanelState {
                         )
                         .clicked()
                     {
-                        if let Some(c) = self.current_case.clone() {
+                        if let Some(c) = self.ensure_draft_materialized_for_navigation(case_manager) {
                             action = CasePanelAction::OpenInViewer(c);
                         }
                     }
@@ -734,7 +884,7 @@ impl CasePanelState {
                         )
                         .clicked()
                         {
-                            if let Some(c) = self.current_case.clone() {
+                            if let Some(c) = self.ensure_draft_materialized_for_navigation(case_manager) {
                                 action = CasePanelAction::OpenInDesign(c);
                             }
                         }
@@ -771,7 +921,11 @@ impl CasePanelState {
                                         if let Some(u) = self.draft_restorations.get(&fdi) {
                                             if let Some(pi) = APEX_PROCESS_TYPES
                                                 .iter()
-                                                .position(|&p| p == u.process_type || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS))
+                                                .position(|&p| {
+                                                    p == u.process_type
+                                                        || (is_diagnostic_waxup_str(&u.process_type) && p == DIAGNOSTIC_WAXUP_PROCESS)
+                                                        || (is_anatomical_core_str(&u.process_type) && p == ANATOMICAL_CORE_PROCESS)
+                                                })
                                             {
                                                 self.selected_process_idx = pi;
                                             }
@@ -782,6 +936,7 @@ impl CasePanelState {
                                                 self.selected_shade_idx = si;
                                             }
                                             self.implant_crown_checked = u.is_implant_crown();
+                                            self.cutback_checked = u.is_cutback();
                                         }
                                         if let Some(case) = &mut self.current_case {
                                             if case.restorations.contains_key(&fdi) {
@@ -792,7 +947,9 @@ impl CasePanelState {
                                     }
                                     OdontogramEvent::SelectionChanged(None) => {}
                                     OdontogramEvent::ConnectorToggled(t1, t2, link) => {
-                                        self.toggle_connector(t1, t2, link, case_manager);
+                                        if let Some(c) = self.toggle_connector(t1, t2, link, case_manager) {
+                                            action = CasePanelAction::CaseUpdated(c);
+                                        }
                                     }
                                 }
                             }
@@ -804,6 +961,9 @@ impl CasePanelState {
                         ui.allocate_ui(egui::vec2(form_w, ui.available_height()), |ui| {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(tr("Asignar Proceso y Material a Pieza(s)", "Assign Restoration Type & Material", "Atribuir Processo e Material ao(s) Dente(s)")).strong().color(theme::text_primary()));
+                                let prev_proc_idx = self.selected_process_idx;
+                                let prev_shade_idx = self.selected_shade_idx;
+                                let prev_mat_idx = self.selected_material_idx;
                                 ui.horizontal(|ui| {
                                     ui.label(tr("Proceso:", "Type:", "Processo:"));
                                     egui::ComboBox::from_id_salt("combo_proc")
@@ -836,6 +996,47 @@ impl CasePanelState {
                                             }
                                         });
                                 });
+
+                                let combo_changed = self.selected_process_idx != prev_proc_idx
+                                    || self.selected_shade_idx != prev_shade_idx
+                                    || self.selected_material_idx != prev_mat_idx;
+                                if combo_changed {
+                                    let sel_now = self.odontogram.get_selected_vec();
+                                    let any_assigned = sel_now
+                                        .iter()
+                                        .any(|fdi| self.draft_restorations.contains_key(fdi));
+                                    if any_assigned {
+                                        self.push_undo();
+                                        let proc = APEX_PROCESS_TYPES[self.selected_process_idx];
+                                        let mat_n = APEX_MATERIAL_PRESETS[self.selected_material_idx].name;
+                                        let shade = VITA_SHADES[self.selected_shade_idx];
+                                        for &fdi in &sel_now {
+                                            if let Some(u) = self.draft_restorations.get_mut(&fdi) {
+                                                let was_veneer = u.is_veneer();
+                                                if self.selected_process_idx != prev_proc_idx {
+                                                    u.process_type = proc.to_string();
+                                                }
+                                                u.material = mat_n.to_string();
+                                                u.shade = shade.to_string();
+                                                let eff_proc = u.process_type.clone();
+                                                u.design_params
+                                                    .apply_material_and_process_preset(mat_n, &eff_proc);
+                                                if u.is_veneer() != was_veneer {
+                                                    u.insertion_axis_set = false;
+                                                }
+                                                if !u.supports_implant_channel() {
+                                                    u.implant_config.enabled = false;
+                                                }
+                                                if !u.supports_cutback() {
+                                                    u.cutback_enabled = false;
+                                                }
+                                            }
+                                        }
+                                        if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                            action = CasePanelAction::CaseUpdated(c);
+                                        }
+                                    }
+                                }
 
                                 let mat = &APEX_MATERIAL_PRESETS[self.selected_material_idx];
                                 Frame::NONE
@@ -911,9 +1112,16 @@ impl CasePanelState {
                                                 } else {
                                                     u.implant_config.enabled = false;
                                                 }
+                                                if u.supports_cutback() {
+                                                    u.cutback_enabled = self.cutback_checked;
+                                                } else {
+                                                    u.cutback_enabled = false;
+                                                }
                                                 self.draft_restorations.insert(fdi, u);
                                             }
-                                            self.sync_draft_to_case(case_manager);
+                                            if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                                action = CasePanelAction::CaseUpdated(c);
+                                            }
                                         }
                                     }
 
@@ -946,7 +1154,63 @@ impl CasePanelState {
                                                         }
                                                     }
                                                 }
-                                                self.sync_draft_to_case(case_manager);
+                                                if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                                action = CasePanelAction::CaseUpdated(c);
+                                            }
+                                            }
+                                        }
+                                    }
+
+                                    if process_supports_cutback(APEX_PROCESS_TYPES[self.selected_process_idx]) {
+                                        let any_anterior = sel_teeth.is_empty()
+                                            || sel_teeth.iter().any(|&t| is_anterior_fdi(t));
+                                        let cb_lbl_col = if self.cutback_checked && any_anterior {
+                                            theme::accent_amber()
+                                        } else if any_anterior {
+                                            theme::text_primary()
+                                        } else {
+                                            theme::text_muted().gamma_multiply(0.55)
+                                        };
+                                        let cb_resp = ui
+                                            .add_enabled(
+                                                any_anterior,
+                                                egui::Checkbox::new(
+                                                    &mut self.cutback_checked,
+                                                    RichText::new(tr("✂ Cutback", "✂ Cutback", "✂ Cutback"))
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(cb_lbl_col),
+                                                ),
+                                            )
+                                            .on_hover_text(tr(
+                                                "Reducción estética vestibular/incisal para estratificación cerámica en coronas anteriores (#13–#23, #43–#33). Se aplica y refina en 5. Diseño Libre.",
+                                                "Vestibular/incisal aesthetic reduction for porcelain layering on anterior crowns (#13–#23, #43–#33). Applied and refined in 5. Free Design.",
+                                                "Redução estética vestibular/incisal para estratificação cerâmica em coroas anteriores (#13–#23, #43–#33). Aplicada em 5. Desenho Livre.",
+                                            ))
+                                            .on_disabled_hover_text(tr(
+                                                "Disponible para coronas anteriores (#13–#23 y #43–#33).",
+                                                "Available for anterior crowns (#13–#23 & #43–#33).",
+                                                "Disponível para coroas anteriores (#13–#23 e #43–#33).",
+                                            ));
+                                        if cb_resp.changed() && !sel_teeth.is_empty() {
+                                            let any_updatable = sel_teeth.iter().any(|t| {
+                                                self.draft_restorations
+                                                    .get(t)
+                                                    .map(|u| u.supports_cutback())
+                                                    .unwrap_or(false)
+                                            });
+                                            if any_updatable {
+                                                self.push_undo();
+                                                for &fdi in &sel_teeth {
+                                                    if let Some(u) = self.draft_restorations.get_mut(&fdi) {
+                                                        if u.supports_cutback() {
+                                                            u.cutback_enabled = self.cutback_checked;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                                action = CasePanelAction::CaseUpdated(c);
+                                            }
                                             }
                                         }
                                     }
@@ -991,12 +1255,19 @@ impl CasePanelState {
                                                             if u.supports_implant_channel() {
                                                                 u.implant_config = prev.implant_config.clone();
                                                             }
+                                                            if u.supports_cutback() {
+                                                                u.cutback_enabled = prev.cutback_enabled;
+                                                                u.cutback_depth_mm = prev.cutback_depth_mm;
+                                                                u.cutback_lingual_collar_mm = prev.cutback_lingual_collar_mm;
+                                                            }
                                                         }
                                                         self.draft_restorations.insert(fdi, u);
                                                     }
                                                 }
                                             }
-                                            self.sync_draft_to_case(case_manager);
+                                            if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                                action = CasePanelAction::CaseUpdated(c);
+                                            }
                                         }
                                     }
 
@@ -1008,7 +1279,9 @@ impl CasePanelState {
                                                 u.connected_to.retain(|&x| x != fdi);
                                             }
                                         }
-                                        self.sync_draft_to_case(case_manager);
+                                        if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                        action = CasePanelAction::CaseUpdated(c);
+                                    }
                                     }
                                 });
 
@@ -1017,6 +1290,7 @@ impl CasePanelState {
 
                                 let mut row_clicked: Option<i32> = None;
                                 let mut toggled_unit_imp: Option<(i32, bool)> = None;
+                                let mut toggled_unit_cutback: Option<(i32, bool)> = None;
                                 let draft_fdis: Vec<i32> = self.draft_restorations.keys().copied().collect();
                                 egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
                                     for fdi in draft_fdis {
@@ -1033,6 +1307,8 @@ impl CasePanelState {
                                         };
                                         let col = if u.is_implant_crown() {
                                             theme::accent_cyan()
+                                        } else if u.is_cutback() {
+                                            theme::accent_amber()
                                         } else {
                                             theme::process_color(&u.process_type)
                                         };
@@ -1041,11 +1317,17 @@ impl CasePanelState {
                                         } else {
                                             String::new()
                                         };
+                                        let cb_badge = if u.is_cutback() {
+                                            " [✂ Cutback]"
+                                        } else {
+                                            ""
+                                        };
                                         let txt = format!(
-                                            "#{} • {}{} {} | {} [{}] ({:.2}mm)",
+                                            "#{} • {}{}{} {} | {} [{}] ({:.2}mm)",
                                             fdi,
                                             i18n::tr_process_type(&u.process_type),
                                             imp_badge,
+                                            cb_badge,
                                             conn_txt,
                                             mat_s,
                                             u.shade,
@@ -1054,25 +1336,47 @@ impl CasePanelState {
                                         let sel = self.odontogram.selected_tooth == Some(fdi);
                                         let can_imp = u.supports_implant_channel();
                                         let mut on_imp = u.implant_config.enabled;
+                                        let can_cb = u.supports_cutback();
+                                        let mut on_cb = u.cutback_enabled;
 
                                         ui.horizontal(|ui| {
-                                            if can_imp {
+                                            if can_imp || can_cb {
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    let row_imp_col = if on_imp {
-                                                        theme::accent_cyan()
-                                                    } else {
-                                                        theme::text_muted()
-                                                    };
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut on_imp,
-                                                            RichText::new(tr("Sobre implante", "Implant", "Sobre implante"))
-                                                                .size(10.0)
-                                                                .color(row_imp_col),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        toggled_unit_imp = Some((fdi, on_imp));
+                                                    if can_cb {
+                                                        let row_cb_col = if on_cb {
+                                                            theme::accent_amber()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        };
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut on_cb,
+                                                                RichText::new("Cutback")
+                                                                    .size(10.0)
+                                                                    .color(row_cb_col),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            toggled_unit_cutback = Some((fdi, on_cb));
+                                                        }
+                                                    }
+                                                    if can_imp {
+                                                        let row_imp_col = if on_imp {
+                                                            theme::accent_cyan()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        };
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut on_imp,
+                                                                RichText::new(tr("Sobre implante", "Implant", "Sobre implante"))
+                                                                    .size(10.0)
+                                                                    .color(row_imp_col),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            toggled_unit_imp = Some((fdi, on_imp));
+                                                        }
                                                     }
                                                     let rem_w = ui.available_width().max(80.0);
                                                     ui.allocate_ui_with_layout(
@@ -1105,12 +1409,29 @@ impl CasePanelState {
                                     if self.odontogram.selected_tooth == Some(fdi) {
                                         self.implant_crown_checked = next_imp;
                                     }
-                                    self.sync_draft_to_case(case_manager);
+                                    if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                        action = CasePanelAction::CaseUpdated(c);
+                                    }
+                                }
+                                if let Some((fdi, next_cb)) = toggled_unit_cutback {
+                                    self.push_undo();
+                                    if let Some(u) = self.draft_restorations.get_mut(&fdi) {
+                                        if u.supports_cutback() {
+                                            u.cutback_enabled = next_cb;
+                                        }
+                                    }
+                                    if self.odontogram.selected_tooth == Some(fdi) {
+                                        self.cutback_checked = next_cb;
+                                    }
+                                    if let Some(c) = self.sync_draft_to_case(case_manager) {
+                                        action = CasePanelAction::CaseUpdated(c);
+                                    }
                                 }
                                 if let Some(fdi) = row_clicked {
                                     self.odontogram.set_single(fdi);
                                     if let Some(u) = self.draft_restorations.get(&fdi) {
                                         self.implant_crown_checked = u.is_implant_crown();
+                                        self.cutback_checked = u.is_cutback();
                                     }
                                 }
 
@@ -1129,7 +1450,7 @@ impl CasePanelState {
                                 });
 
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if theme::primary_button(ui, tr("Crear Nueva Orden", "Create New Order", "Criar Nova Ordem")).clicked() {
                                         if self.patient_name.trim().is_empty() {
                                             action = CasePanelAction::StatusMessage(tr("Ingresa el nombre del paciente.", "Enter patient name.", "Digite o nome do paciente.").to_string());
@@ -1146,6 +1467,9 @@ impl CasePanelState {
                                                 );
                                                 if u.supports_implant_channel() {
                                                     u.implant_config.enabled = self.implant_crown_checked;
+                                                }
+                                                if u.supports_cutback() {
+                                                    u.cutback_enabled = self.cutback_checked;
                                                 }
                                                 self.draft_restorations.insert(fdi, u);
                                             }
@@ -1196,12 +1520,239 @@ impl CasePanelState {
                                             action = CasePanelAction::CaseUpdated(cloned);
                                         }
                                     }
+
+                                    let can_reset_order = !self.draft_restorations.is_empty()
+                                        || !self.patient_name.trim().is_empty()
+                                        || !self.doctor_name.trim().is_empty()
+                                        || !self.notes.trim().is_empty()
+                                        || self.current_case.is_some();
+                                    let (rst_fg, rst_bg, rst_bd) = if theme::is_light() {
+                                        (
+                                            egui::Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                                            egui::Color32::from_rgb(0xFE, 0xE2, 0xE2),
+                                            egui::Color32::from_rgb(0xDC, 0x26, 0x26),
+                                        )
+                                    } else {
+                                        (theme::DANGER_FG, theme::DANGER_BG, theme::DANGER_FG)
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            can_reset_order,
+                                            egui::Button::new(
+                                                RichText::new(tr(
+                                                    "↺ Reiniciar Orden",
+                                                    "↺ Reset Order",
+                                                    "↺ Reiniciar Ordem",
+                                                ))
+                                                .strong()
+                                                .color(rst_fg),
+                                            )
+                                            .fill(rst_bg)
+                                            .stroke(Stroke::new(1.0_f32, rst_bd)),
+                                        )
+                                        .on_hover_text(tr(
+                                            "Reiniciar la orden completa (solicitará confirmación antes de borrar piezas, puentes y diseños).",
+                                            "Reset the complete order (will ask for confirmation before clearing units, bridges, and designs).",
+                                            "Reiniciar a ordem completa (pedirá confirmação antes de limpar dentes, pontes e desenhos).",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.show_reset_order_confirm = true;
+                                    }
                                 });
                             });
                         });
                     });
                 });
             });
+
+        // Modal de confirmación de seguridad para Reiniciar Orden Completa
+        if self.show_reset_order_confirm {
+            let mut open = self.show_reset_order_confirm;
+            let mut close_modal = false;
+            let has_active_case = self.current_case.is_some();
+            let active_name = self
+                .current_case
+                .as_ref()
+                .map(|c| c.patient_name.clone())
+                .unwrap_or_default();
+            let (warn_fg, warn_bd) = if theme::is_light() {
+                (
+                    egui::Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                    egui::Color32::from_rgb(0xDC, 0x26, 0x26),
+                )
+            } else {
+                (theme::DANGER_FG, theme::DANGER_FG)
+            };
+            egui::Window::new(tr(
+                "⚠ Confirmar Reinicio de Orden Completa",
+                "⚠ Confirm Complete Order Reset",
+                "⚠ Confirmar Reinício da Ordem Completa",
+            ))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(390.0)
+            .max_width(390.0)
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(theme::bg_panel())
+                    .stroke(Stroke::new(1.8_f32, warn_bd))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "¡Advertencia! Estás a punto de reiniciar la orden completa.",
+                        "Warning! You are about to reset the complete order.",
+                        "Atenção! Você está prestes a reiniciar a ordem completa.",
+                    ))
+                    .strong()
+                    .size(12.5)
+                    .color(warn_fg),
+                );
+                ui.add_space(6.0);
+                if has_active_case {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} '{}'. {}",
+                            tr("Orden activa:", "Active order:", "Ordem ativa:"),
+                            active_name,
+                            tr(
+                                "Se limpiarán todas las piezas del odontograma, puentes, opciones de implante/cutback, márgenes y diseños generados. Esta acción no se puede deshacer.",
+                                "All odontogram units, bridges, implant/cutback flags, margins, and generated designs will be cleared. This action cannot be undone.",
+                                "Todos os dentes do odontograma, pontes, opções de implante/cutback, margens e desenhos gerados serão limpos. Esta ação não pode ser desfeita.",
+                            )
+                        ))
+                        .size(11.0)
+                        .color(theme::text_primary()),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(tr(
+                            "Se borrarán todas las piezas asignadas en el odontograma, puentes, material seleccionado y los datos clínicos ingresados en esta orden.",
+                            "All assigned odontogram units, bridges, selected options, and entered clinical details in this order will be cleared.",
+                            "Todos os dentes atribuídos no odontograma, pontes, opções selecionadas e dados clínicos desta ordem serão limpos.",
+                        ))
+                        .size(11.0)
+                        .color(theme::text_primary()),
+                    );
+                }
+                ui.add_space(10.0);
+
+                if has_active_case {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    "↺ Reiniciar Piezas y Diseño (Conservar Escaneos)",
+                                    "↺ Reset Units & Designs (Keep Raw Scans)",
+                                    "↺ Reiniciar Dentes e Desenho (Manter Escaneamentos)",
+                                ))
+                                .strong()
+                                .color(theme::text_primary()),
+                            )
+                            .fill(theme::bg_card())
+                            .stroke(Stroke::new(1.2_f32, theme::accent_amber())),
+                        )
+                        .clicked()
+                    {
+                        let updated = self.reset_active_order_keep_scans(case_manager);
+                        close_modal = true;
+                        action = CasePanelAction::OrderReset {
+                            updated_case: updated,
+                            message: tr(
+                                "✔ Orden reiniciada: odontograma, márgenes y diseños limpiados (escaneos originales conservados).",
+                                "✔ Order reset: odontogram, margins, and designs cleared (raw scans kept).",
+                                "✔ Ordem reiniciada: odontograma, margens e desenhos limpos (escaneamentos mantidos).",
+                            )
+                            .to_string(),
+                        };
+                    }
+                    ui.add_space(5.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    "⚠ Reiniciar Orden Completa en Blanco",
+                                    "⚠ Reset Complete Order to Blank",
+                                    "⚠ Reiniciar Ordem Completa em Branco",
+                                ))
+                                .strong()
+                                .color(warn_fg),
+                            )
+                            .fill(if theme::is_light() {
+                                egui::Color32::from_rgb(0xFE, 0xE2, 0xE2)
+                            } else {
+                                theme::DANGER_BG
+                            })
+                            .stroke(Stroke::new(1.2_f32, warn_bd)),
+                        )
+                        .clicked()
+                    {
+                        self.reset_complete_order_blank();
+                        close_modal = true;
+                        action = CasePanelAction::OrderReset {
+                            updated_case: None,
+                            message: tr(
+                                "✔ Orden completa reiniciada en blanco.",
+                                "✔ Complete order reset to blank.",
+                                "✔ Ordem completa reiniciada em branco.",
+                            )
+                            .to_string(),
+                        };
+                    }
+                } else if ui
+                    .add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::Button::new(
+                            RichText::new(tr(
+                                "↺ Sí, Reiniciar Orden Completa",
+                                "↺ Yes, Reset Complete Order",
+                                "↺ Sim, Reiniciar Ordem Completa",
+                            ))
+                            .strong()
+                            .color(warn_fg),
+                        )
+                        .fill(if theme::is_light() {
+                            egui::Color32::from_rgb(0xFE, 0xE2, 0xE2)
+                        } else {
+                            theme::DANGER_BG
+                        })
+                        .stroke(Stroke::new(1.2_f32, warn_bd)),
+                    )
+                    .clicked()
+                {
+                    self.reset_complete_order_blank();
+                    close_modal = true;
+                    action = CasePanelAction::OrderReset {
+                        updated_case: None,
+                        message: tr(
+                            "✔ Orden completa reiniciada en blanco.",
+                            "✔ Complete order reset to blank.",
+                            "✔ Ordem completa reiniciada em branco.",
+                        )
+                        .to_string(),
+                    };
+                }
+
+                ui.add_space(6.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new(tr("Cancelar", "Cancel", "Cancelar")),
+                    )
+                    .clicked()
+                {
+                    close_modal = true;
+                }
+            });
+            self.show_reset_order_confirm = open && !close_modal;
+        }
 
         action
     }

@@ -56,6 +56,15 @@ pub struct MeshCollider {
     pub bvh: ParryTriMesh,
 }
 
+impl std::fmt::Debug for MeshCollider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshCollider")
+            .field("vertices", &self.bvh.vertices().len())
+            .field("triangles", &self.bvh.indices().len())
+            .finish()
+    }
+}
+
 impl MeshCollider {
     pub fn from_mesh(mesh: &TriMeshData) -> Option<Self> {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {

@@ -5,10 +5,24 @@
 //! bisel de cementado por defecto, transparencias de Etapa 4, sensibilidad de cámara y visor STL.
 
 use crate::core::i18n::AppLanguage;
+use crate::render::camera::CameraNavPreset;
 use crate::theme::AppTheme;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn default_mandible_color() -> [f32; 3] {
+    [0.94, 0.89, 0.81]
+}
+fn default_maxilla_color() -> [f32; 3] {
+    [0.85, 0.80, 0.89]
+}
+fn default_bite_color() -> [f32; 3] {
+    [0.78, 0.49, 1.0]
+}
+fn default_custom_restoration_color() -> [f32; 3] {
+    [0.96, 0.94, 0.87]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +60,18 @@ pub struct AppSettings {
     pub camera_rotate_sensitivity: f32,
     pub camera_zoom_sensitivity: f32,
     pub camera_invert_zoom: bool,
+    #[serde(default)]
+    pub camera_nav_preset: CameraNavPreset,
+
+    // --- Colores Personalizados de Modelos y Restauraciones ---
+    #[serde(default = "default_mandible_color")]
+    pub model_color_mandible: [f32; 3],
+    #[serde(default = "default_maxilla_color")]
+    pub model_color_maxilla: [f32; 3],
+    #[serde(default = "default_bite_color")]
+    pub model_color_bite: [f32; 3],
+    #[serde(default = "default_custom_restoration_color")]
+    pub custom_restoration_color: [f32; 3],
 
     // --- Visor STL Propio ---
     pub viewer_min_thickness_warn_mm: f32,
@@ -57,10 +83,26 @@ pub struct AppSettings {
     // --- Aceleración por Hardware y Cómputo Multi-núcleo ---
     #[serde(default = "default_true")]
     pub hardware_acceleration_enabled: bool,
+
+    // --- Tableta Gráfica y Sensibilidad de Presión ---
+    #[serde(default = "default_true")]
+    pub tablet_enabled: bool,
+    #[serde(default = "default_true")]
+    pub tablet_pressure_strength: bool,
+    #[serde(default)]
+    pub tablet_pressure_radius: bool,
+    #[serde(default = "default_one_f32")]
+    pub tablet_pressure_curve: f32,
+    #[serde(default = "default_true")]
+    pub tablet_pen_alt_navigation: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 impl Default for AppSettings {
@@ -74,8 +116,8 @@ impl Default for AppSettings {
             margin_node_radius_mm: 0.095,
             margin_magnetic_snap_default: true,
             margin_live_red_validation: true,
-            default_margin_bevel_mm: 0.06,
-            default_margin_bevel_angle_deg: 45.0,
+            default_margin_bevel_mm: 0.02,
+            default_margin_bevel_angle_deg: 28.0,
             default_auto_adapt_antagonist: true,
             stage4_restoration_opacity: 1.00,
             stage4_model_opacity: 0.80,
@@ -87,9 +129,19 @@ impl Default for AppSettings {
             camera_rotate_sensitivity: 1.00,
             camera_zoom_sensitivity: 1.00,
             camera_invert_zoom: false,
+            camera_nav_preset: CameraNavPreset::Apexcraft,
+            model_color_mandible: default_mandible_color(),
+            model_color_maxilla: default_maxilla_color(),
+            model_color_bite: default_bite_color(),
+            custom_restoration_color: default_custom_restoration_color(),
             viewer_min_thickness_warn_mm: 0.60,
             save_scene_enabled: true,
             hardware_acceleration_enabled: true,
+            tablet_enabled: true,
+            tablet_pressure_strength: true,
+            tablet_pressure_radius: false,
+            tablet_pressure_curve: 1.0,
+            tablet_pen_alt_navigation: true,
         }
     }
 }
@@ -134,5 +186,6 @@ impl AppSettings {
         self.camera_rotate_sensitivity = self.camera_rotate_sensitivity.clamp(0.40, 2.20);
         self.camera_zoom_sensitivity = self.camera_zoom_sensitivity.clamp(0.40, 2.20);
         self.viewer_min_thickness_warn_mm = self.viewer_min_thickness_warn_mm.clamp(0.25, 1.50);
+        self.tablet_pressure_curve = self.tablet_pressure_curve.clamp(0.40, 2.20);
     }
 }

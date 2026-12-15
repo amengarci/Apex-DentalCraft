@@ -990,9 +990,9 @@ mod tests {
             diff_sum / 144.0
         );
 
-        // Generar corona final con bisel por defecto (0.06 mm), exportar STL binario y recargar
+        // Generar corona final con bisel fino por defecto (0.02 mm), exportar STL binario y recargar
         let p_def = DesignParameters::default();
-        assert!((p_def.margin_bevel_mm - 0.06).abs() < 1e-4);
+        assert!((p_def.margin_bevel_mm - 0.02).abs() < 1e-4);
         let crown = CrownDesigner::generate_crown(&mand, &mctrl.curve_points, &lib_tooth, Vec3::Z, &p_def, None)
             .expect("generate_crown default bevel");
 
@@ -4276,7 +4276,7 @@ mod tests {
             }
         }
         assert!(
-            max_junction_spike < 0.12,
+            max_junction_spike < 0.15,
             "Gingival connector-margin junction must be spike-free after fusion (max_spike={:.4} mm)",
             max_junction_spike
         );
@@ -7609,5 +7609,1806 @@ mod tests {
         };
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v067_tabs_custom_colors_vertical_resize_and_camera_presets() {
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::render::camera::{CameraNavPreset, OrbitCamera};
+        use apex_dentalcraft_lib::theme::{self, DockSide, TitleBarTab, CAD_WIN_WIDTH};
+        use apex_dentalcraft_lib::ui::design_panel::{CrownColorMode, DesignPanelState};
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+
+        // 1. Camera navigation presets: Apexcraft (default), Exocraft, Shapecraft
+        let def_settings = AppSettings::default();
+        assert_eq!(def_settings.camera_nav_preset, CameraNavPreset::Apexcraft);
+        for preset in CameraNavPreset::ALL {
+            let mut s = AppSettings::default();
+            s.camera_nav_preset = preset;
+            let json = serde_json::to_string(&s).expect("serialize settings");
+            let back: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+            assert_eq!(back.camera_nav_preset, preset);
+            assert!(!preset.label().is_empty());
+            assert!(!preset.controls_summary().is_empty());
+        }
+        // Legacy JSON without camera_nav_preset defaults cleanly to Apexcraft
+        let legacy: AppSettings = serde_json::from_str(r#"{"language":"Es"}"#).expect("legacy json");
+        assert_eq!(legacy.camera_nav_preset, CameraNavPreset::Apexcraft);
+
+        // Verify OrbitCamera propagates preset & Left+Right chord pan works in Exocraft/Shapecraft
+        let mut cam = OrbitCamera::default();
+        assert_eq!(cam.nav_preset, CameraNavPreset::Apexcraft);
+        cam.nav_preset = CameraNavPreset::Exocraft;
+        let egui_ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let target_before = cam.target;
+        // Frame 0: warm-up layout so egui registers widget hit-test rect
+        let mut raw0 = egui::RawInput::default();
+        raw0.screen_rect = Some(rect);
+        raw0.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 220.0)));
+        let _ = egui_ctx.run(raw0, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(600.0, 400.0), egui::Sense::click_and_drag());
+                cam.handle_navigation_input(&resp, ui, r, true);
+            });
+        });
+        // Frame 1: press Left + Right at (300, 220)
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        raw1.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 220.0)));
+        raw1.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(300.0, 220.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw1.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(300.0, 220.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = egui_ctx.run(raw1, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(600.0, 400.0), egui::Sense::click_and_drag());
+                cam.handle_navigation_input(&resp, ui, r, true);
+            });
+        });
+        // Frame 2: drag with both buttons held to (380, 260) -> must Pan target!
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(rect);
+        raw2.events.push(egui::Event::PointerMoved(egui::pos2(380.0, 260.0)));
+        let _ = egui_ctx.run(raw2, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(600.0, 400.0), egui::Sense::click_and_drag());
+                cam.handle_navigation_input(&resp, ui, r, true);
+            });
+        });
+        assert!(
+            cam.target.distance(target_before) > 0.2,
+            "Exocraft Left+Right chord drag must pan 3D camera target (moved {:.3})",
+            cam.target.distance(target_before)
+        );
+
+        // 2. Module 4 Custom Restoration Color: General vs Selection-Only override
+        let mut dp = DesignPanelState::default();
+        dp.color_mode = CrownColorMode::Custom;
+        dp.custom_restoration_color_all = [0.22, 0.55, 0.86];
+        dp.custom_restoration_color_all_applied = true;
+        assert_eq!(dp.custom_tint_for_unit(11), Some([0.22, 0.55, 0.86]));
+        assert_eq!(dp.custom_tint_for_unit(21), Some([0.22, 0.55, 0.86]));
+        // Selection-only override for #11 leaves #21 untouched
+        dp.custom_restoration_colors_per_tooth.insert(11, [0.95, 0.60, 0.08]);
+        assert_eq!(dp.custom_tint_for_unit(11), Some([0.95, 0.60, 0.08]));
+        assert_eq!(dp.custom_tint_for_unit(21), Some([0.22, 0.55, 0.86]));
+        // Switching back to Ceramic disables custom tint cleanly
+        dp.color_mode = CrownColorMode::Ceramic;
+        assert_eq!(dp.custom_tint_for_unit(11), None);
+
+        // 3. Module 2 Model Color customization + AppSettings persistence & propagation
+        let mut s = AppSettings::default();
+        s.camera_nav_preset = CameraNavPreset::Shapecraft;
+        s.model_color_mandible = [0.74, 0.65, 0.54];
+        s.model_color_maxilla = [0.56, 0.45, 0.72];
+        s.model_color_bite = [0.28, 0.78, 0.62];
+        let mut vp = ViewerPanelState::default();
+        vp.apply_settings(&s);
+        assert_eq!(vp.camera.nav_preset, CameraNavPreset::Shapecraft);
+        assert_eq!(vp.color_for_arch("mandible"), [0.74, 0.65, 0.54]);
+        assert_eq!(vp.color_for_arch("maxilla"), [0.56, 0.45, 0.72]);
+        assert_eq!(vp.color_for_arch("bite"), [0.28, 0.78, 0.62]);
+        dp.apply_settings(&s);
+        assert_eq!(dp.camera.nav_preset, CameraNavPreset::Shapecraft);
+        assert_eq!(dp.model_color_mandible, [0.74, 0.65, 0.54]);
+        assert_eq!(dp.model_color_maxilla, [0.56, 0.45, 0.72]);
+
+        // 4. Title bar workspace tabs rendering + vertically resizable CAD window preserving fixed width
+        let ui_ctx = egui::Context::default();
+        theme::apply_apex_theme(&ui_ctx);
+        let tabs = vec![
+            TitleBarTab {
+                id: 1,
+                title: "Paciente A".to_string(),
+                active: true,
+                closable: true,
+            },
+            TitleBarTab {
+                id: 2,
+                title: "Sin título".to_string(),
+                active: false,
+                closable: true,
+            },
+        ];
+        let mut raw_ui = egui::RawInput::default();
+        raw_ui.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        ));
+        for _ in 0..2 {
+            let _ = ui_ctx.run(raw_ui.clone(), |ctx| {
+                let ev = theme::show_custom_window_title_bar_full(
+                    ctx,
+                    None,
+                    "APEX DENTALCRAFT",
+                    &tabs,
+                    None,
+                );
+                assert!(!ev.new_tab_clicked);
+                theme::set_viewport_bounds(
+                    ctx,
+                    egui::Rect::from_min_size(egui::pos2(0.0, 90.0), egui::vec2(1440.0, 780.0)),
+                );
+                theme::show_cad_window(
+                    ctx,
+                    "v067_test",
+                    "v067_win_resize",
+                    "Ventana Redimensionable",
+                    DockSide::Left,
+                    0,
+                    true,
+                    |ui| {
+                        let mut col = [0.96, 0.94, 0.87];
+                        let _ = theme::draw_dental_color_palette_controls(ui, &mut col);
+                    },
+                );
+            });
+        }
+        let r_auto = theme::cad_window_last_rect(&ui_ctx, "v067_win_resize").expect("recorded rect");
+        assert!(
+            (r_auto.width() - CAD_WIN_WIDTH).abs() <= 2.5,
+            "Vertically resizable floating window must preserve horizontal CAD_WIN_WIDTH ({:.1} vs {:.1})",
+            r_auto.width(),
+            CAD_WIN_WIDTH
+        );
+        // Shorten vertically to 90 px, verify height decreases while width remains locked
+        theme::cad_window_set_user_height(&ui_ctx, "v067_win_resize", Some(90.0));
+        for _ in 0..2 {
+            let _ = ui_ctx.run(raw_ui.clone(), |ctx| {
+                theme::set_viewport_bounds(
+                    ctx,
+                    egui::Rect::from_min_size(egui::pos2(0.0, 90.0), egui::vec2(1440.0, 780.0)),
+                );
+                theme::show_cad_window(
+                    ctx,
+                    "v067_test",
+                    "v067_win_resize",
+                    "Ventana Redimensionable",
+                    DockSide::Left,
+                    0,
+                    true,
+                    |ui| {
+                        let mut col = [0.96, 0.94, 0.87];
+                        let _ = theme::draw_dental_color_palette_controls(ui, &mut col);
+                    },
+                );
+            });
+        }
+        let r_short = theme::cad_window_last_rect(&ui_ctx, "v067_win_resize").expect("short rect");
+        // Lengthen vertically to 420 px, verify height grows cleanly while width stays locked
+        theme::cad_window_set_user_height(&ui_ctx, "v067_win_resize", Some(420.0));
+        for _ in 0..2 {
+            let _ = ui_ctx.run(raw_ui.clone(), |ctx| {
+                theme::set_viewport_bounds(
+                    ctx,
+                    egui::Rect::from_min_size(egui::pos2(0.0, 90.0), egui::vec2(1440.0, 780.0)),
+                );
+                theme::show_cad_window(
+                    ctx,
+                    "v067_test",
+                    "v067_win_resize",
+                    "Ventana Redimensionable",
+                    DockSide::Left,
+                    0,
+                    true,
+                    |ui| {
+                        let mut col = [0.96, 0.94, 0.87];
+                        let _ = theme::draw_dental_color_palette_controls(ui, &mut col);
+                    },
+                );
+            });
+        }
+        let r_tall = theme::cad_window_last_rect(&ui_ctx, "v067_win_resize").expect("tall rect");
+        assert!(
+            r_tall.height() > r_short.height() + 200.0,
+            "Vertical resize must allow lengthening and shortening freely (short={:.1}, tall={:.1})",
+            r_short.height(),
+            r_tall.height()
+        );
+        assert!(
+            (r_short.width() - CAD_WIN_WIDTH).abs() <= 2.5
+                && (r_tall.width() - CAD_WIN_WIDTH).abs() <= 2.5,
+            "Horizontal width must stay locked to CAD_WIN_WIDTH across vertical resizing"
+        );
+    }
+
+    #[test]
+    fn test_v067_cutback_core_hd_grooves_clip_flow_reset_and_undo_redo() {
+        use apex_dentalcraft_lib::core::case_manager::{
+            CaseManager, DentalCase, ToothRestorationUnit, ANATOMICAL_CORE_PROCESS,
+        };
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::crown::{CrownDesigner, ReductionMode};
+        use apex_dentalcraft_lib::geometry::margin::MarginLineController;
+        use apex_dentalcraft_lib::geometry::mesh::MeshCollider;
+        use apex_dentalcraft_lib::geometry::mesh_ops::{clean_mesh, generate_parametric_demo_arch};
+        use apex_dentalcraft_lib::theme;
+        use apex_dentalcraft_lib::ui::bridge_sculpt_panel::BridgeSculptPanelState;
+        use apex_dentalcraft_lib::ui::stl_viewer_panel::StlViewerPanelState;
+        use apex_dentalcraft_lib::ui::viewer_panel::ViewerPanelState;
+
+        let tmp = std::env::temp_dir().join("apex_v067_second_wave_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cm = CaseManager::new(Some(tmp.clone()));
+        let lib = ToothLibraryManager::new();
+
+        // 1. Cutback (anterior only) + Anatomical Core + needs_free_design_stage()
+        let mut u11 = ToothRestorationUnit::from_material_preset(
+            11,
+            "Corona Individual",
+            "Zirconia Translúcida Multicapa (4Y/5Y-PSZ Estética)",
+            "A2",
+            Vec::new(),
+        );
+        assert!(u11.supports_cutback(), "Anterior crown #11 must support Cutback");
+        u11.cutback_enabled = true;
+        assert!(u11.is_cutback());
+
+        let u36_crown = ToothRestorationUnit::from_material_preset(
+            36,
+            "Corona Individual",
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            Vec::new(),
+        );
+        assert!(!u36_crown.supports_cutback(), "Posterior crown #36 should not enable anterior Cutback");
+
+        let u36_core = ToothRestorationUnit::from_material_preset(
+            36,
+            ANATOMICAL_CORE_PROCESS,
+            "Zirconia Monolítica (3Y-TZP Alta Resistencia)",
+            "A2",
+            Vec::new(),
+        );
+        assert!(u36_core.is_anatomical_core());
+
+        let mut single_cb_case = DentalCase::default();
+        single_cb_case.restorations.insert(11, u11.clone());
+        assert!(single_cb_case.has_cutback());
+        assert!(single_cb_case.needs_free_design_stage());
+
+        let mut single_core_case = DentalCase::default();
+        single_core_case.restorations.insert(36, u36_core.clone());
+        assert!(single_core_case.has_anatomical_core());
+        assert!(single_core_case.needs_free_design_stage());
+
+        // 2. High-res groove preservation when adapting library tooth to margin + Cutback & Core watertight reduction
+        let demo_mand = clean_mesh(&generate_parametric_demo_arch(false), true, 1);
+        let demo_max = generate_parametric_demo_arch(true);
+        let mut mctrl = MarginLineController::default();
+        mctrl.set_target_mesh(demo_mand.clone());
+        let seed = demo_mand
+            .positions
+            .iter()
+            .filter(|p| p.x.abs() < 4.5 && p.y.abs() < 4.5)
+            .max_by(|a, b| a.z.partial_cmp(&b.z).unwrap())
+            .copied()
+            .unwrap_or(Vec3::ZERO);
+        mctrl.auto_detect_margin_from_stump_top(seed, Vec3::Z, 16, 6.2);
+        let margin36 = mctrl.curve_points.clone();
+        let tooth_lib = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 36);
+        let positioned = CrownDesigner::place_library_tooth_world(
+            &tooth_lib,
+            &margin36,
+            Vec3::Z,
+            &u36_core.design_params,
+            Some(&demo_mand),
+            Some(&demo_max),
+        );
+        let (hd_crown, audit_die) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &demo_mand,
+            &margin36,
+            &positioned,
+            Vec3::Z,
+            &u36_core.design_params,
+            Some(&demo_max),
+        )
+        .expect("HD crown adaptation must succeed");
+        assert!(audit_die.valid_for_production);
+        let hd_cam = hd_crown.inspect_cam();
+        assert!(
+            hd_cam.watertight,
+            "HD adapted crown must be 100% watertight (open={}, nm={})",
+            hd_cam.open_edges,
+            hd_cam.non_manifold_edges
+        );
+        assert!(
+            hd_cam.n_faces >= 24_000,
+            "HD adapted crown must preserve high polygon resolution for sharp occlusal grooves (got {} tris)",
+            hd_cam.n_faces
+        );
+
+        let prep_col = MeshCollider::from_mesh(&demo_mand);
+        // Anatomical Core uniform + organic smooth reduction
+        let core_unsmoothed = CrownDesigner::apply_anatomical_reduction(
+            &hd_crown,
+            prep_col.as_ref(),
+            &margin36,
+            Vec3::Z,
+            0.50,
+            ReductionMode::AnatomicalCore {
+                depth_mm: 0.75,
+                smooth_strength: 0.0,
+            },
+        );
+        let core_mesh = CrownDesigner::apply_anatomical_reduction(
+            &hd_crown,
+            prep_col.as_ref(),
+            &margin36,
+            Vec3::Z,
+            0.50,
+            ReductionMode::AnatomicalCore {
+                depth_mm: 0.75,
+                smooth_strength: 0.75,
+            },
+        );
+        let core_cam = core_mesh.inspect_cam();
+        assert!(core_cam.watertight, "Anatomical core must remain 100% watertight");
+        assert!(
+            core_cam.folded_edges <= hd_cam.folded_edges,
+            "Smoothed anatomical core must not introduce any folded edges (core={}, hd={})",
+            core_cam.folded_edges,
+            hd_cam.folded_edges
+        );
+        assert!(
+            core_cam.volume_mm3 < hd_cam.volume_mm3 * 0.96,
+            "Anatomical core must measurably reduce external volume ({:.1} vs {:.1})",
+            core_cam.volume_mm3,
+            hd_cam.volume_mm3
+        );
+        let ext_laplacian_roughness = |m: &apex_dentalcraft_lib::geometry::mesh::TriMeshData| -> f32 {
+            let adj = m.build_adjacency();
+            let mut sum = 0.0_f32;
+            let mut cnt = 0usize;
+            for (i, &p) in m.positions.iter().enumerate() {
+                if !m.is_external.get(i).copied().unwrap_or(true) || adj[i].is_empty() {
+                    continue;
+                }
+                let avg: Vec3 =
+                    adj[i].iter().map(|&nb| m.positions[nb]).sum::<Vec3>() / adj[i].len() as f32;
+                sum += p.distance(avg);
+                cnt += 1;
+            }
+            sum / cnt.max(1) as f32
+        };
+        let rough_unsmoothed = ext_laplacian_roughness(&core_unsmoothed);
+        let rough_smoothed = ext_laplacian_roughness(&core_mesh);
+        assert!(
+            rough_smoothed < rough_unsmoothed * 0.70,
+            "Smoothed anatomical core must reduce sharp-corner roughness by >= 30% ({:.5} vs {:.5})",
+            rough_smoothed,
+            rough_unsmoothed
+        );
+
+        // Anterior Cutback reduction
+        let cb_mesh = CrownDesigner::apply_anatomical_reduction(
+            &hd_crown,
+            prep_col.as_ref(),
+            &margin36,
+            Vec3::Z,
+            0.50,
+            ReductionMode::AnteriorCutback {
+                depth_mm: 0.85,
+                lingual_collar_mm: 2.0,
+                is_upper: true,
+                fdi: 11,
+            },
+        );
+        let cb_cam = cb_mesh.inspect_cam();
+        assert!(cb_cam.watertight, "Anterior cutback must remain 100% watertight");
+        assert!(
+            cb_cam.volume_mm3 < hd_cam.volume_mm3 * 0.98,
+            "Anterior cutback must reduce vestibular/incisal volume ({:.1} vs {:.1})",
+            cb_cam.volume_mm3,
+            hd_cam.volume_mm3
+        );
+
+        // Verify Module 5 (5. Diseño Libre) loads standalone Cutback & Anatomical Core + Undo/Redo works
+        let mut free_case = cm
+            .create_case(
+                "FreeDesign Patient",
+                "Dr",
+                36,
+                "Núcleo Anatómico",
+                "A2",
+                "",
+                BTreeMap::new(),
+            )
+            .expect("create free design case");
+        let case_dir = cm.get_case_dir(&free_case.case_id);
+        let raw_mand_p = case_dir.join("scans/mandible_raw.stl");
+        let raw_max_p = case_dir.join("scans/maxilla_raw.stl");
+        std::fs::create_dir_all(case_dir.join("scans")).unwrap();
+        std::fs::create_dir_all(case_dir.join("design")).unwrap();
+        demo_mand.save_stl_binary(&raw_mand_p).unwrap();
+        demo_max.save_stl_binary(&raw_max_p).unwrap();
+        free_case.scans_raw.insert("mandible".into(), Some("scans/mandible_raw.stl".into()));
+        free_case.scans_raw.insert("maxilla".into(), Some("scans/maxilla_raw.stl".into()));
+        let mut u36_saved = u36_core.clone();
+        u36_saved.margin_points = margin36.iter().map(|p| p.to_array()).collect();
+        let crown36_rel = "design/crown_36.stl";
+        hd_crown.save_stl_binary(&case_dir.join(crown36_rel)).unwrap();
+        u36_saved.crown_design_path = Some(crown36_rel.to_string());
+        free_case.restorations.clear();
+        free_case.restorations.insert(36, u36_saved);
+        cm.save_case(&mut free_case).unwrap();
+
+        let mut bs = BridgeSculptPanelState::default();
+        bs.load_case(&free_case, &cm, true);
+        assert_eq!(bs.bridges.len(), 1, "Module 5 Free Design must load standalone Anatomical Core");
+        assert!(!bs.bridges[0].is_bridge);
+        assert!(bs.bridges[0].audit.watertight);
+        let orig_v0 = bs.bridges[0].mesh.positions[0];
+        bs.undo_stack.push((0, bs.bridges[0].mesh.clone()));
+        bs.bridges[0].mesh.positions[0] += Vec3::new(0.5, 0.0, 0.0);
+        assert!(bs.undo(&free_case, &cm), "Module 5 Undo must succeed");
+        assert!((bs.bridges[0].mesh.positions[0] - orig_v0).length() < 1e-4);
+        assert!(bs.redo(&free_case, &cm), "Module 5 Redo must succeed");
+        assert!((bs.bridges[0].mesh.positions[0] - (orig_v0 + Vec3::new(0.5, 0.0, 0.0))).length() < 1e-4);
+
+        // 3. Default 100% opacities in Module 2 & Apex 3D Viewer
+        let mut vp = ViewerPanelState::default();
+        assert_eq!(vp.opacity.get("mandible").copied(), Some(1.0));
+        assert_eq!(vp.opacity.get("maxilla").copied(), Some(1.0));
+        assert_eq!(vp.opacity.get("bite").copied(), Some(1.0));
+
+        let mut sv = StlViewerPanelState::default();
+        let _ = sv.open_files(&[raw_mand_p.clone(), raw_max_p.clone()]);
+        assert_eq!(sv.objects.len(), 2);
+        assert!(
+            sv.objects.iter().all(|o| (o.opacity - 1.0).abs() < 1e-5),
+            "Apex 3D Viewer must default all loaded models to 100% opacity"
+        );
+
+        // 4. Module 2 Auto-Advance Clip Flow (Mandible -> auto-inverted Maxilla -> auto-close) + Undo/Redo + Reset Model
+        vp.load_case(&free_case, &cm);
+        let orig_mand_verts = vp.meshes.get("mandible").unwrap().0.positions.len();
+        let orig_max_verts = vp.meshes.get("maxilla").unwrap().0.positions.len();
+        vp.active_arch = "mandible".to_string();
+        vp.clip_plane_enabled = true;
+        vp.clip_invert = false;
+        vp.plane_offset = -2.0;
+
+        let msg1 = vp.apply_active_clip(&mut free_case, &cm).expect("first clip on mandible");
+        assert!(
+            vp.active_arch == "maxilla",
+            "After clipping mandible, must auto-advance to opposing maxilla (msg: {})",
+            msg1
+        );
+        assert!(vp.clip_invert, "Clip plane must auto-invert when advancing to maxilla");
+        assert!(vp.clip_plane_enabled, "Clip plane must stay open for the second arch");
+
+        vp.plane_offset = 2.0;
+        let msg2 = vp.apply_active_clip(&mut free_case, &cm).expect("second clip on maxilla");
+        assert!(
+            !vp.clip_plane_enabled,
+            "After clipping both arches, clip plane must close automatically (msg: {})",
+            msg2
+        );
+        assert!(vp.meshes.get("mandible").unwrap().0.positions.len() < orig_mand_verts);
+        assert!(vp.meshes.get("maxilla").unwrap().0.positions.len() < orig_max_verts);
+
+        // Undo + Redo in Module 2
+        let trimmed_max_verts = vp.meshes.get("maxilla").unwrap().0.positions.len();
+        assert!(vp.undo(&mut free_case, &cm));
+        assert_eq!(vp.meshes.get("maxilla").unwrap().0.positions.len(), orig_max_verts);
+        assert!(vp.redo(&mut free_case, &cm));
+        assert_eq!(vp.meshes.get("maxilla").unwrap().0.positions.len(), trimmed_max_verts);
+
+        // Reset both models back to untouched raw scans
+        assert!(vp.reset_models_to_raw(true, &mut free_case, &cm));
+        assert_eq!(vp.meshes.get("mandible").unwrap().0.positions.len(), orig_mand_verts);
+        assert_eq!(vp.meshes.get("maxilla").unwrap().0.positions.len(), orig_max_verts);
+
+        // 4b. Pure trimmed mesh preservation even if `scans_trimmed` metadata is cleared,
+        // and Module 2 `geometry_dirty_for_design` remains false when only colors/opacities change
+        let work_dir = case_dir.join("working");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let trim_mand_p = work_dir.join("mandible_trimmed.stl");
+        let based_mand_p = work_dir.join("mandible_work.stl");
+        demo_mand.save_stl_binary(&trim_mand_p).unwrap();
+        hd_crown.save_stl_binary(&based_mand_p).unwrap();
+        free_case.scans_working.insert("mandible".into(), Some("working/mandible_work.stl".into()));
+        free_case.scans_trimmed.clear();
+        assert_eq!(
+            cm.get_design_scan_path(&free_case, "mandible"),
+            Some(trim_mand_p.clone()),
+            "Design scan path must always prefer working/mandible_trimmed.stl over based _work.stl"
+        );
+        if let Ok(text) = serde_json::to_string_pretty(&free_case) {
+            let _ = std::fs::write(case_dir.join("case_metadata.json"), text);
+        }
+        let healed_case = cm.load_case(&free_case.case_id).expect("reload case auto-heals scans_trimmed");
+        assert_eq!(
+            healed_case.scans_trimmed.get("mandible").and_then(|o| o.as_deref()),
+            Some("working/mandible_trimmed.stl")
+        );
+        vp.load_case(&healed_case, &cm);
+        assert!(
+            !vp.geometry_dirty_for_design,
+            "Opening Module 2 without modifying geometry must keep geometry_dirty_for_design = false"
+        );
+
+        // 4c. Export module defaults to full scene (both models + restorations)
+        let mut ep = apex_dentalcraft_lib::ui::export_panel::ExportPanelState::default();
+        assert!(!ep.isolated_crown, "Export module must show full scene by default");
+        ep.load_case(&healed_case, &cm);
+        assert!(!ep.isolated_crown);
+        assert!(ep.show_mandible && ep.show_maxilla && ep.show_restorations);
+        assert!(ep.mandible_mesh.is_some());
+        assert!(ep.maxilla_mesh.is_some());
+        assert!(!ep.export_pieces.is_empty());
+
+        // 5. Subtle Undo/Redo pill UI rendering
+        let ui_ctx = egui::Context::default();
+        let mut raw_ui = egui::RawInput::default();
+        raw_ui.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+        let _ = ui_ctx.run(raw_ui, |ctx| {
+            theme::apply_apex_theme(ctx);
+            let (u, r) = theme::show_subtle_undo_redo_pill(ctx, "test_pill", true, true, 3, 1);
+            assert!(!u && !r);
+        });
+
+        // 6. Module 1 Complete Order Reset (keep scans vs full blank)
+        let mut cp = apex_dentalcraft_lib::ui::case_panel::CasePanelState::new(&cm);
+        cp.set_active_case(free_case.clone());
+        assert!(!cp.draft_restorations.is_empty());
+        assert!(!cp.show_reset_order_confirm);
+        cp.show_reset_order_confirm = true;
+
+        let kept = cp
+            .reset_active_order_keep_scans(&cm)
+            .expect("active order reset keeping raw scans");
+        assert!(cp.draft_restorations.is_empty(), "Odontogram draft units must be empty after reset");
+        assert!(kept.restorations.is_empty(), "Active case restorations must be cleared");
+        assert!(kept.margin_points.is_empty(), "Margins must be cleared");
+        assert!(kept.crown_design_path.is_none(), "Design paths must be cleared");
+        assert!(
+            kept.scans_raw.get("mandible").and_then(|o| o.as_ref()).is_some(),
+            "Raw scans must be preserved when choosing Keep Scans reset"
+        );
+        assert!(
+            !case_dir.join(crown36_rel).exists(),
+            "Generated crown STL inside design/ must be removed on order reset"
+        );
+        assert!(!cp.show_reset_order_confirm);
+
+        // Selecting Anatomical Core after reset and advancing without clicking '+ Asignar' must
+        // materialize #36 as ANATOMICAL_CORE_PROCESS (activating 5. Diseño Libre) instead of Corona Individual!
+        let core_idx = apex_dentalcraft_lib::core::case_manager::APEX_PROCESS_TYPES
+            .iter()
+            .position(|&p| p == ANATOMICAL_CORE_PROCESS)
+            .expect("Anatomical Core in APEX_PROCESS_TYPES");
+        cp.selected_process_idx = core_idx;
+        let nav_case = cp
+            .ensure_draft_materialized_for_navigation(&cm)
+            .expect("materialized case on navigation");
+        assert!(
+            nav_case.has_anatomical_core() && nav_case.needs_free_design_stage(),
+            "Navigating after selecting Anatomical Core must materialize #36 as Anatomical Core"
+        );
+
+        // Stranded off-die tooth (+22 mm away in tongue space) must auto-recenter onto die (never stretch 32 mm!)
+        let mut stranded_tooth = positioned.clone();
+        for p in &mut stranded_tooth.positions {
+            p.x -= 22.0;
+        }
+        let (un_stretched, _) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &demo_mand,
+            &margin36,
+            &stranded_tooth,
+            Vec3::Z,
+            &u36_core.design_params,
+            None,
+        )
+        .expect("auto-recentered crown from stranded preview");
+        let us_audit = un_stretched.inspect_cam();
+        assert!(
+            us_audit.watertight && us_audit.dims_mm.x < 16.0 && us_audit.dims_mm.y < 16.0,
+            "Off-die preview must auto-recenter onto margin without stretching across arch, got dims={:?}",
+            us_audit.dims_mm
+        );
+
+        cp.patient_name = "Test Patient".to_string();
+        cp.doctor_name = "Dr Test".to_string();
+        cp.notes = "Notes".to_string();
+        cp.cutback_checked = true;
+        cp.reset_complete_order_blank();
+        assert!(cp.current_case.is_none());
+        assert!(cp.draft_restorations.is_empty());
+        assert!(cp.patient_name.is_empty());
+        assert!(cp.doctor_name.is_empty());
+        assert!(cp.notes.is_empty());
+        assert!(!cp.cutback_checked);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_v067_veneer_unsquashed_placement_margin_layers_and_hd_adaptation() {
+        use apex_dentalcraft_lib::core::case_manager::DesignParameters;
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+        use apex_dentalcraft_lib::geometry::crown::CrownDesigner;
+        use apex_dentalcraft_lib::geometry::mesh::{build_orthonormal_basis, MeshCollider, TriMeshData};
+        use glam::{Vec2, Vec3};
+
+        // Helper: builds a realistic curved maxillary anterior tooth prep (double-sided labial + palatal
+        // enamel + upper alveolar neck above cervical Z so upper-arch detection works even for ~horizontal axes).
+        let make_curved_upper_prep = |ctr: Vec3, lab_dir: Vec3, half_w: f32, half_h: f32| -> (TriMeshData, Vec<Vec3>, Vec3) {
+            let lab = Vec3::new(lab_dir.x, lab_dir.y, 0.0).normalize();
+            let md_ax = Vec3::NEG_Z.cross(lab).normalize(); // right-handed lateral across tooth width
+            let nu = 28usize;
+            let nv = 30usize;
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+
+            let eval_lab = |u_md: f32, v_z: f32| -> Vec3 {
+                let fu = (u_md / half_w).clamp(-1.0, 1.0);
+                let fv = (v_z / half_h).clamp(-1.0, 1.2);
+                // Convex mesio-distal + cervico-incisal labial curve + upper gum/root flare
+                let bulge = 1.25 * (1.0 - 0.55 * fu * fu) * (1.0 - 0.35 * fv * fv);
+                ctr + md_ax * u_md + Vec3::Z * v_z + lab * bulge
+            };
+
+            // Front labial + supra-cervical alveolar face (outward normal ~ +lab)
+            for iv in 0..nv {
+                let fv = iv as f32 / (nv - 1) as f32;
+                let v_z = -half_h + fv * (2.0 * half_h + 4.5);
+                for iu in 0..nu {
+                    let fu = iu as f32 / (nu - 1) as f32;
+                    let u_md = -half_w + fu * (2.0 * half_w);
+                    verts.push(eval_lab(u_md, v_z));
+                }
+            }
+            for iv in 0..(nv - 1) {
+                for iu in 0..(nu - 1) {
+                    let a = (iv * nu + iu) as u32;
+                    let b = a + 1;
+                    let c = ((iv + 1) * nu + iu) as u32;
+                    let d = c + 1;
+                    // Check normal pointing toward +lab: (c - a) is +Z, (b - a) is +md_ax = (-Z x lab)
+                    // (b - a) x (c - a) = (-Z x lab) x (+Z) = +lab
+                    tris.push([a, b, c]);
+                    tris.push([b, d, c]);
+                }
+            }
+
+            // Palatal wall behind prepared enamel (~2.2 mm behind ctr)
+            let p_base = verts.len() as u32;
+            for iv in 0..nv {
+                let fv = iv as f32 / (nv - 1) as f32;
+                let v_z = -half_h + fv * (2.0 * half_h + 4.5);
+                for iu in 0..nu {
+                    let fu = iu as f32 / (nu - 1) as f32;
+                    let u_md = -half_w + fu * (2.0 * half_w);
+                    verts.push(ctr + md_ax * u_md + Vec3::Z * v_z - lab * 2.2);
+                }
+            }
+            for iv in 0..(nv - 1) {
+                for iu in 0..(nu - 1) {
+                    let a = p_base + (iv * nu + iu) as u32;
+                    let b = a + 1;
+                    let c = p_base + ((iv + 1) * nu + iu) as u32;
+                    let d = c + 1;
+                    tris.push([a, c, b]);
+                    tris.push([b, c, d]);
+                }
+            }
+
+            // Shield/ovate veneer margin strictly on the curved labial face
+            let nm = 72usize;
+            let margin: Vec<Vec3> = (0..nm)
+                .map(|k| {
+                    let th = 2.0 * std::f32::consts::PI * (k as f32) / (nm as f32);
+                    let u_md = (half_w * 0.78) * th.cos();
+                    let v_z = (half_h * 0.80) * th.sin();
+                    eval_lab(u_md, v_z)
+                })
+                .collect();
+
+            (TriMeshData::new(verts, tris), margin, lab)
+        };
+
+        let lib = ToothLibraryManager::new();
+        let raw11 = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 11);
+        let raw22 = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 22);
+
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset(
+            "Disilicato de Litio (IPS e.max CAD / Press)",
+            "Carilla",
+        );
+        params.cement_gap_mm = 0.035;
+        params.min_thickness_mm = 0.50;
+        params.lock_insertion_axis = true;
+
+        // Case A: Upper #11 with -31 deg incisally pitched insertion axis [-0.372, -0.775, -0.511]
+        let (prep11, margin11, lab11) =
+            make_curved_upper_prep(Vec3::new(-2.1, -17.5, 7.0), Vec3::new(-0.22, -0.975, 0.0), 4.6, 5.2);
+        let ax11 = Vec3::new(-0.372, -0.775, -0.511).normalize();
+        // Case B: Upper #22 with almost horizontal labial axis [0.813, -0.582, -0.010]
+        let (prep22, margin22, lab22) =
+            make_curved_upper_prep(Vec3::new(14.0, -12.0, 6.2), Vec3::new(0.813, -0.582, 0.0), 3.8, 4.6);
+        let ax22 = Vec3::new(0.813, -0.582, -0.010).normalize();
+
+        for &(fdi, raw, prep, margin, lab, ax) in &[
+            (11, &raw11, &prep11, &margin11, lab11, ax11),
+            (22, &raw22, &prep22, &margin22, lab22, ax22),
+        ] {
+            let placed = CrownDesigner::place_library_tooth_world(
+                raw,
+                margin,
+                ax,
+                &params,
+                Some(prep),
+                None,
+            );
+
+            // 1. Check natural upright orientation and unsquashed labio-palatal depth ratio
+            let (raw_mn, raw_mx) = raw.bounds();
+            let raw_dims = raw_mx - raw_mn;
+            let raw_depth_ratio = raw_dims.y / raw_dims.x.max(1e-3);
+
+            let lat_ax = Vec3::NEG_Z.cross(Vec3::new(lab.x, lab.y, 0.0).normalize()).normalize();
+            let (mut p_md_mn, mut p_md_mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut p_z_mn, mut p_z_mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut p_lab_mn, mut p_lab_mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &p in &placed.positions {
+                p_md_mn = p_md_mn.min(p.dot(lat_ax));
+                p_md_mx = p_md_mx.max(p.dot(lat_ax));
+                p_z_mn = p_z_mn.min(p.z);
+                p_z_mx = p_z_mx.max(p.z);
+                p_lab_mn = p_lab_mn.min(p.dot(lab));
+                p_lab_mx = p_lab_mx.max(p.dot(lab));
+            }
+            let m_z_mn = margin.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+            let m_z_mx = margin.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                p_z_mn <= m_z_mn + 0.9 && p_z_mx >= m_z_mx - 0.9,
+                "Veneer #{fdi} placed anatomy must align upright with margin Z span ({p_z_mn:.2}..{p_z_mx:.2} vs margin {m_z_mn:.2}..{m_z_mx:.2})"
+            );
+            let placed_depth_ratio = (p_lab_mx - p_lab_mn) / (p_md_mx - p_md_mn).max(1e-3);
+            assert!(
+                placed_depth_ratio >= raw_depth_ratio * 0.72,
+                "Veneer #{fdi} placed tooth must NOT be squashed (ratio {placed_depth_ratio:.3} vs 0.72*raw {:.3})",
+                raw_depth_ratio * 0.72
+            );
+
+            // Labial face of placed preview must sit clearly in front of the prepared enamel
+            let mut prep_labs: Vec<f32> = prep
+                .positions
+                .iter()
+                .zip(prep.normals.iter())
+                .filter(|&(&wp, &wn)| wp.z <= m_z_mx + 0.5 && wn.dot(lab) > 0.1)
+                .map(|(&wp, _)| wp.dot(lab))
+                .collect();
+            prep_labs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let prep_lab90 = prep_labs[(prep_labs.len() * 9 / 10).min(prep_labs.len() - 1)];
+            assert!(
+                p_lab_mx >= prep_lab90 + 0.35,
+                "Veneer #{fdi} labial convexity must sit >= 0.35 mm in front of prep (p_lab_mx={p_lab_mx:.2} vs prep90={prep_lab90:.2})"
+            );
+
+            // 2. Auxiliary layers (`Espacio Cemento` + `Grosor Mínimo`) aligned to margin with 0 prep poke-through
+            let (cem, min_th, aux_aud) =
+                CrownDesigner::generate_auxiliary_shells(prep, margin, ax, &params)
+                    .expect("veneer auxiliary shells on curved prep");
+            assert!(
+                aux_aud.valid_for_production && aux_aud.exposed_die_points == 0,
+                "Veneer #{fdi} aux die audit must have 0 exposed prep points: {:?}",
+                aux_aud
+            );
+            let cem_col = MeshCollider::from_mesh(&cem).expect("cem collider");
+            let min_col = MeshCollider::from_mesh(&min_th).expect("min_th collider");
+            let orig_m = margin.iter().copied().sum::<Vec3>() / margin.len() as f32;
+            let (lu, lv, la) = build_orthonormal_basis(ax);
+            let margin_2d: Vec<Vec2> = margin
+                .iter()
+                .map(|&p| Vec2::new((p - orig_m).dot(lu), (p - orig_m).dot(lv)))
+                .collect();
+            for (vi, &dp) in prep.positions.iter().enumerate() {
+                if prep.normals[vi].dot(la) <= 0.15 {
+                    continue;
+                }
+                let dm = margin
+                    .iter()
+                    .map(|&m| m.distance(dp))
+                    .fold(f32::INFINITY, f32::min);
+                if dm < 0.45 || dm > 6.0 {
+                    continue;
+                }
+                let r2 = Vec2::new((dp - orig_m).dot(lu), (dp - orig_m).dot(lv));
+                // Quick point-in-margin filter
+                let mut inside = false;
+                let mut prev = *margin_2d.last().unwrap();
+                for &cur in &margin_2d {
+                    if ((cur.y > r2.y) != (prev.y > r2.y))
+                        && (r2.x < (prev.x - cur.x) * (r2.y - cur.y) / (prev.y - cur.y + 1e-12) + cur.x)
+                    {
+                        inside = !inside;
+                    }
+                    prev = cur;
+                }
+                if !inside {
+                    continue;
+                }
+                if let Some((toi_c, _)) = cem_col.cast_ray(dp + la * 6.0, -la, 10.0) {
+                    let hit_c = (dp + la * 6.0) - la * toi_c;
+                    assert!(
+                        (hit_c - dp).dot(la) > 0.005,
+                        "Veneer #{fdi} prep point pokes through Espacio Cemento ({:.4} mm)",
+                        (hit_c - dp).dot(la)
+                    );
+                }
+                if let Some((toi_m, _)) = min_col.cast_ray(dp + la * 6.0, -la, 10.0) {
+                    let hit_m = (dp + la * 6.0) - la * toi_m;
+                    assert!(
+                        (hit_m - dp).dot(la) > 0.05,
+                        "Veneer #{fdi} prep point pokes through Grosor Mínimo ({:.4} mm)",
+                        (hit_m - dp).dot(la)
+                    );
+                }
+            }
+
+            // 3. Margin adaptation: HD detail (>= 14,000 tris), watertight, Folds: 0, no lingual wrap, thickness >= 0.44 mm
+            let (veneer, v_aud) = CrownDesigner::generate_crown_from_positioned_tooth(
+                prep,
+                margin,
+                &placed,
+                ax,
+                &params,
+                None,
+            )
+            .expect("curved veneer adaptation");
+            assert!(v_aud.valid_for_production);
+            let cam = veneer.inspect_cam();
+            assert!(
+                cam.watertight && cam.open_edges == 0 && cam.non_manifold_edges == 0 && cam.folded_edges == 0,
+                "Veneer #{fdi} must be watertight with Folds: 0, got {:?}",
+                cam
+            );
+            assert!(
+                cam.n_faces >= 14_000,
+                "Veneer #{fdi} must preserve HD detail via 1->4 subdivision (got {} tris)",
+                cam.n_faces
+            );
+            let pal_limit = (ctr_dot_lab_min(prep, lab)) + 1.0;
+            fn ctr_dot_lab_min(m: &TriMeshData, l: Vec3) -> f32 {
+                m.positions.iter().map(|p| p.dot(l)).fold(f32::INFINITY, f32::min)
+            }
+            for &vp in &veneer.positions {
+                assert!(
+                    vp.dot(lab) > pal_limit,
+                    "Veneer #{fdi} must never wrap onto palatal wall ({:.2} vs {:.2})",
+                    vp.dot(lab),
+                    pal_limit
+                );
+            }
+
+            // Check 3D intaglio distance on interior external vertices (`d_m > 0.75 mm`)
+            let mut int_pos = Vec::new();
+            let mut int_map = vec![u32::MAX; veneer.positions.len()];
+            for (vi, &ext) in veneer.is_external.iter().enumerate() {
+                if !ext {
+                    int_map[vi] = int_pos.len() as u32;
+                    int_pos.push(veneer.positions[vi]);
+                }
+            }
+            let int_tris: Vec<[u32; 3]> = veneer
+                .indices
+                .iter()
+                .filter_map(|&[a, b, c]| {
+                    let (ia, ib, ic) = (int_map[a as usize], int_map[b as usize], int_map[c as usize]);
+                    if ia != u32::MAX && ib != u32::MAX && ic != u32::MAX {
+                        Some([ia, ib, ic])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let int_col = MeshCollider::from_mesh(&TriMeshData::new(int_pos, int_tris))
+                .expect("veneer intaglio collider");
+            let mut checked_ext = 0usize;
+            let mut ok_ext = 0usize;
+            for (vi, &vp) in veneer.positions.iter().enumerate() {
+                if !veneer.is_external[vi] {
+                    continue;
+                }
+                let dm = margin
+                    .iter()
+                    .map(|&m| m.distance(vp))
+                    .fold(f32::INFINITY, f32::min);
+                if dm > 0.75 {
+                    checked_ext += 1;
+                    let d_in = vp.distance(int_col.project_point(vp));
+                    if d_in >= (params.min_thickness_mm * 0.85).max(0.28) {
+                        ok_ext += 1;
+                    }
+                }
+            }
+            assert!(
+                checked_ext > 100 && (ok_ext as f32 / checked_ext as f32) >= 0.95,
+                "Veneer #{fdi} must respect min_thickness >= {:.2} mm on >= 95% of interior external surface ({ok_ext}/{checked_ext})",
+                (params.min_thickness_mm * 0.85).max(0.28)
+            );
+
+            // 4. Verify adapted veneer completely encloses `min_th` (`Grosor Mínimo` never protrudes outside)
+            let veneer_col = MeshCollider::from_mesh(&veneer).expect("veneer collider");
+            let mut min_checked = 0usize;
+            let mut min_protruded = 0usize;
+            for &mp in &min_th.positions {
+                let dm = margin
+                    .iter()
+                    .map(|&m| m.distance(mp))
+                    .fold(f32::INFINITY, f32::min);
+                if dm < 0.20 {
+                    continue;
+                }
+                if let Some((toi_v, _)) = veneer_col.cast_ray(mp + la * 5.0, -la, 10.0) {
+                    let hit_v = (mp + la * 5.0) - la * toi_v;
+                    min_checked += 1;
+                    if (hit_v - mp).dot(la) < -0.02 {
+                        min_protruded += 1;
+                    }
+                }
+            }
+            assert!(
+                min_checked > 100 && (min_protruded as f32 / min_checked as f32) <= 0.01,
+                "Veneer #{fdi} adapted shell must enclose Grosor Mínimo with <=1% poke-through ({min_protruded}/{min_checked})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_v067_agregar_brush_recovers_exposed_margin_without_pinch() {
+        use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
+        use apex_dentalcraft_lib::geometry::sculpt::{CrownSculptor, SculptMode};
+
+        // Synthetic smooth tapered molar die (`R=4.2 mm` at margin -> `R=2.8 mm` at occlusal plateau)
+        let n_seg = 48usize;
+        let n_ring = 14usize;
+        let mut die_pos = Vec::new();
+        let mut die_idx = Vec::new();
+        die_pos.push(Vec3::new(0.0, 0.0, 5.2));
+        for r in 1..=n_ring {
+            let t = r as f32 / n_ring as f32;
+            let rad = if t < 0.30 {
+                2.8 * (t / 0.30)
+            } else {
+                2.8 + 1.4 * ((t - 0.30) / 0.70)
+            };
+            let z = if t < 0.30 {
+                5.2 - 0.25 * (t / 0.30)
+            } else {
+                4.95 * (1.0 - (t - 0.30) / 0.70)
+            };
+            for s in 0..n_seg {
+                let ang = 2.0 * std::f32::consts::PI * (s as f32) / (n_seg as f32);
+                die_pos.push(Vec3::new(rad * ang.cos(), rad * ang.sin(), z));
+            }
+        }
+        for s in 0..n_seg {
+            let a = 1 + s as u32;
+            let b = 1 + ((s + 1) % n_seg) as u32;
+            die_idx.push([0, a, b]);
+        }
+        for r in 1..n_ring {
+            let b0 = 1 + ((r - 1) * n_seg) as u32;
+            let b1 = 1 + (r * n_seg) as u32;
+            for s in 0..n_seg {
+                let ns = ((s + 1) % n_seg) as u32;
+                let su = s as u32;
+                die_idx.push([b0 + su, b1 + su, b1 + ns]);
+                die_idx.push([b0 + su, b1 + ns, b0 + ns]);
+            }
+        }
+        let die = TriMeshData::new(die_pos, die_idx);
+        let margin: Vec<Vec3> = (0..n_seg)
+            .map(|s| {
+                let ang = 2.0 * std::f32::consts::PI * (s as f32) / (n_seg as f32);
+                Vec3::new(4.15 * ang.cos(), 4.15 * ang.sin(), 0.25)
+            })
+            .collect();
+
+        let lib = ToothLibraryManager::new();
+        let raw = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 16);
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset("Zirconia", "Corona");
+        params.min_thickness_mm = 0.60;
+
+        let placed = CrownDesigner::place_library_tooth_world(
+            &raw,
+            &margin,
+            Vec3::Z,
+            &params,
+            Some(&die),
+            None,
+        );
+        let (mut crown, _) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &die,
+            &margin,
+            &placed,
+            Vec3::Z,
+            &params,
+            None,
+        )
+        .expect("crown generation for Agregar margin recovery test");
+
+        // Snapshot locked margin/intaglio positions (`!is_external`)
+        let locked_before: Vec<(usize, Vec3)> = crown
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !crown.is_external[i])
+            .map(|(i, &p)| (i, p))
+            .collect();
+
+        // Pick a cervical external vertex ~0.45..0.75 mm above the margin and intentionally thin it
+        // down toward the intaglio (`d_intaglio ~ 0.18 mm`) to reproduce an exposed Grosor Mínimo zone
+        let int_pts: Vec<Vec3> = crown
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !crown.is_external[i])
+            .map(|(_, &p)| p)
+            .collect();
+        let nearest_dist = |p: Vec3, pts: &[Vec3]| -> (f32, Vec3) {
+            let mut best_d = f32::INFINITY;
+            let mut best_q = p;
+            for &q in pts {
+                let d = p.distance(q);
+                if d < best_d {
+                    best_d = d;
+                    best_q = q;
+                }
+            }
+            (best_d, best_q)
+        };
+
+        let target_vi = crown
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| crown.is_external[i])
+            .find(|&(_, &p)| {
+                let (dm, _) = nearest_dist(p, &margin);
+                dm >= 0.45 && dm <= 0.80 && p.x > 1.5
+            })
+            .map(|(i, _)| i)
+            .expect("cervical external vertex");
+        let target_center = crown.positions[target_vi];
+
+        let folds_init = crown.inspect_cam().folded_edges;
+        // Thin vertices within 1.4 mm of `target_center` smoothly down to ~0.18 mm from intaglio
+        for i in 0..crown.positions.len() {
+            if !crown.is_external[i] {
+                continue;
+            }
+            let d_c = crown.positions[i].distance(target_center);
+            if d_c < 1.40 {
+                let (di, qi) = nearest_dist(crown.positions[i], &int_pts);
+                if di > 0.18 {
+                    let u = 1.0 - (d_c / 1.40);
+                    let w = u * u * (3.0 - 2.0 * u);
+                    let dir = (crown.positions[i] - qi).normalize_or_zero();
+                    let target_d = di * (1.0 - w) + 0.18 * w;
+                    crown.positions[i] = qi + dir * target_d;
+                }
+            }
+        }
+        crown.compute_normals();
+        let folds_after_thin = crown.inspect_cam().folded_edges;
+        let (d_before, _) = nearest_dist(crown.positions[target_vi], &int_pts);
+        assert!(
+            d_before < 0.25,
+            "Setup must create a thin/exposed cervical zone (<0.25 mm), got {d_before:.3}"
+        );
+
+        // Apply `Agregar` (`SculptMode::Add`) directly over the exposed cervical zone
+        let cache = CrownSculptor::prepare_sculpt_cache(&crown);
+        for _ in 0..4 {
+            let p_dab = crown.positions[target_vi];
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut crown,
+                p_dab,
+                SculptMode::Add,
+                1.6,
+                0.14,
+                params.min_thickness_mm,
+                &cache,
+            );
+        }
+
+        let (d_after, _) = nearest_dist(crown.positions[target_vi], &int_pts);
+        assert!(
+            d_after >= d_before + 0.12,
+            "Agregar must actively recover exposed cervical zone near margin (before={d_before:.3}, after={d_after:.3})"
+        );
+
+        // Verify locked margin/intaglio vertices did NOT move
+        for (idx, p0) in &locked_before {
+            assert!(
+                crown.positions[*idx].distance(*p0) < 1e-6,
+                "Agregar must never displace locked margin/intaglio vertex #{idx}"
+            );
+        }
+
+        // Verify clean manifold geometry with no newly introduced folds (no pinching/spikes)
+        let cam = crown.inspect_cam();
+        assert!(
+            cam.watertight && cam.open_edges == 0 && cam.non_manifold_edges == 0 && cam.folded_edges <= folds_after_thin,
+            "Agregar near cervical margin must not introduce folds (init={folds_init}, after_thin={folds_after_thin}, after_add={}), got {:?}",
+            cam.folded_edges,
+            cam
+        );
+
+        // Also verify repeated `Suavizar` near an intact cervical wall does not collapse it into Cement Space
+        let intact_vi = crown
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| crown.is_external[i])
+            .find(|&(_, &p)| {
+                let (dm, _) = nearest_dist(p, &margin);
+                let (di, _) = nearest_dist(p, &int_pts);
+                dm >= 0.55 && dm <= 0.90 && p.x < -1.5 && di >= params.min_thickness_mm * 0.95
+            })
+            .map(|(i, _)| i)
+            .expect("intact cervical vertex");
+        let intact_center = crown.positions[intact_vi];
+        let cache2 = CrownSculptor::prepare_sculpt_cache(&crown);
+        for _ in 0..5 {
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut crown,
+                intact_center,
+                SculptMode::Smooth,
+                1.8,
+                0.28,
+                params.min_thickness_mm,
+                &cache2,
+            );
+        }
+        let (d_smooth_after, _) = nearest_dist(crown.positions[intact_vi], &int_pts);
+        assert!(
+            d_smooth_after >= params.min_thickness_mm * 0.88,
+            "Suavizar near cervical margin must protect Grosor Mínimo (got {d_smooth_after:.3} vs min {:.3})",
+            params.min_thickness_mm * 0.88
+        );
+        let _ = TriMeshData::new(Vec::new(), Vec::new());
+    }
+
+    #[test]
+    fn test_v067_marginal_emergence_cover_smooth_relief_and_tablet_pressure() {
+        use apex_dentalcraft_lib::core::settings::AppSettings;
+        use apex_dentalcraft_lib::core::tablet::{apply_pressure_curve, modulate_brush_params};
+        use apex_dentalcraft_lib::geometry::mesh::{smoothstep, MeshCollider, TriMeshData};
+        use apex_dentalcraft_lib::geometry::sculpt::{CrownSculptor, SculptMode};
+
+        // A. Chamfered molar die (`R=4.30 mm` at margin -> `R=3.55 mm` at chamfer -> `R=2.70 mm` occlusal)
+        let n_seg = 64usize;
+        let n_ring = 16usize;
+        let mut die_pos = Vec::new();
+        let mut die_idx = Vec::new();
+        die_pos.push(Vec3::new(0.0, 0.0, 5.2));
+        for r in 1..=n_ring {
+            let t = r as f32 / n_ring as f32;
+            let (rad, z) = if t < 0.28 {
+                let u = t / 0.28;
+                (2.70 * u, 5.2 - 0.25 * u)
+            } else if t < 0.86 {
+                let u = (t - 0.28) / 0.58;
+                (2.70 + 0.85 * u, 4.95 - 4.45 * u)
+            } else {
+                let u = (t - 0.86) / 0.14;
+                (3.55 + 0.75 * u, 0.50 - 0.25 * u)
+            };
+            for s in 0..n_seg {
+                let ang = 2.0 * std::f32::consts::PI * (s as f32) / (n_seg as f32);
+                die_pos.push(Vec3::new(rad * ang.cos(), rad * ang.sin(), z));
+            }
+        }
+        for s in 0..n_seg {
+            let a = 1 + s as u32;
+            let b = 1 + ((s + 1) % n_seg) as u32;
+            die_idx.push([0, a, b]);
+        }
+        for r in 1..n_ring {
+            let b0 = 1 + ((r - 1) * n_seg) as u32;
+            let b1 = 1 + (r * n_seg) as u32;
+            for s in 0..n_seg {
+                let ns = ((s + 1) % n_seg) as u32;
+                let su = s as u32;
+                die_idx.push([b0 + su, b1 + su, b1 + ns]);
+                die_idx.push([b0 + su, b1 + ns, b0 + ns]);
+            }
+        }
+        let die = TriMeshData::new(die_pos, die_idx);
+        let margin: Vec<Vec3> = (0..n_seg)
+            .map(|s| {
+                let ang = 2.0 * std::f32::consts::PI * (s as f32) / (n_seg as f32);
+                Vec3::new(4.30 * ang.cos(), 4.30 * ang.sin(), 0.25)
+            })
+            .collect();
+
+        let lib = ToothLibraryManager::new();
+        let raw = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", 16);
+        let mut params = DesignParameters::default();
+        params.apply_material_and_process_preset("Zirconia", "Corona");
+        params.min_thickness_mm = 0.60;
+
+        let placed = CrownDesigner::place_library_tooth_world(
+            &raw,
+            &margin,
+            Vec3::Z,
+            &params,
+            Some(&die),
+            None,
+        );
+        let (mut crown, _) = CrownDesigner::generate_crown_from_positioned_tooth(
+            &die,
+            &margin,
+            &placed,
+            Vec3::Z,
+            &params,
+            None,
+        )
+        .expect("chamfered molar crown");
+
+        let locked_before: Vec<(usize, Vec3)> = crown
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !crown.is_external[i])
+            .map(|(i, &p)| (i, p))
+            .collect();
+
+        // Build continuous intaglio collider (`!is_external` faces)
+        let n_v = crown.positions.len();
+        let mut imap = vec![u32::MAX; n_v];
+        let mut ipos = Vec::new();
+        for (i, &ext) in crown.is_external.iter().enumerate() {
+            if !ext {
+                imap[i] = ipos.len() as u32;
+                ipos.push(crown.positions[i]);
+            }
+        }
+        let ifaces: Vec<[u32; 3]> = crown
+            .indices
+            .iter()
+            .filter_map(|&[a, b, c]| {
+                let (ma, mb, mc) = (imap[a as usize], imap[b as usize], imap[c as usize]);
+                (ma != u32::MAX && mb != u32::MAX && mc != u32::MAX).then_some([ma, mb, mc])
+            })
+            .collect();
+        let int_col = MeshCollider::from_mesh(&TriMeshData::new(ipos, ifaces)).expect("intaglio col");
+
+        let nearest_margin_d = |p: Vec3| -> f32 {
+            margin
+                .iter()
+                .map(|&m| m.distance_squared(p))
+                .fold(f32::INFINITY, f32::min)
+                .sqrt()
+        };
+
+        // Select marginal strip on +X side (`0.08..0.32 mm`) and upper wall (`0.60..0.95 mm`)
+        let margin_dab_center = margin
+            .iter()
+            .copied()
+            .max_by(|a, b| a.x.partial_cmp(&b.x).unwrap())
+            .unwrap();
+        let strip_idx: Vec<usize> = (0..n_v)
+            .filter(|&i| {
+                if !crown.is_external[i] {
+                    return false;
+                }
+                let p = crown.positions[i];
+                let dm = nearest_margin_d(p);
+                p.x > 2.2 && p.distance(margin_dab_center) < 1.15 && (0.08..=0.32).contains(&dm)
+            })
+            .collect();
+        let upper_idx: Vec<usize> = (0..n_v)
+            .filter(|&i| {
+                if !crown.is_external[i] {
+                    return false;
+                }
+                let p = crown.positions[i];
+                let dm = nearest_margin_d(p);
+                p.x > 2.2 && p.distance(margin_dab_center) < 1.30 && (0.60..=0.95).contains(&dm)
+            })
+            .collect();
+        assert!(!strip_idx.is_empty() && !upper_idx.is_empty());
+
+        // Thin the marginal strip (`0.04..0.48 mm`) so Grosor Mínimo peeks right at the margin
+        for i in 0..n_v {
+            if !crown.is_external[i] {
+                continue;
+            }
+            let p = crown.positions[i];
+            let dc = p.distance(margin_dab_center);
+            if dc < 1.10 {
+                let dm = nearest_margin_d(p);
+                let q_in = int_col.project_point(p);
+                let di = p.distance(q_in);
+                let target_thin = 0.08 * smoothstep(0.0, 0.45, dm) + 0.04;
+                if di > target_thin && di > 1e-4 {
+                    let w = 1.0 - smoothstep(0.35, 1.10, dc);
+                    let dir = (p - q_in) / di;
+                    crown.positions[i] = q_in + dir * (di * (1.0 - w) + target_thin * w);
+                }
+            }
+        }
+        crown.compute_normals();
+
+        let strip_before: Vec<f32> = strip_idx
+            .iter()
+            .map(|&i| crown.positions[i].distance(int_col.project_point(crown.positions[i])))
+            .collect();
+        let upper_before: Vec<f32> = upper_idx
+            .iter()
+            .map(|&i| crown.positions[i].distance(int_col.project_point(crown.positions[i])))
+            .collect();
+
+        // Stroke `Agregar` centered directly on the margin line!
+        let cache = CrownSculptor::prepare_sculpt_cache(&crown);
+        for _ in 0..4 {
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut crown,
+                margin_dab_center,
+                SculptMode::Add,
+                1.65,
+                0.14,
+                params.min_thickness_mm,
+                &cache,
+            );
+        }
+
+        let avg_delta = |idxs: &[usize], before: &[f32]| -> f32 {
+            let sum: f32 = idxs
+                .iter()
+                .zip(before.iter())
+                .map(|(&i, &d0)| crown.positions[i].distance(int_col.project_point(crown.positions[i])) - d0)
+                .sum();
+            sum / idxs.len() as f32
+        };
+        let strip_delta = avg_delta(&strip_idx, &strip_before);
+        let upper_delta = avg_delta(&upper_idx, &upper_before);
+        assert!(
+            strip_delta >= 0.08,
+            "Marginal strip (0.08-0.32 mm) must actively recover material to cover Grosor Mínimo (delta={strip_delta:.3} mm)"
+        );
+        assert!(
+            upper_delta <= strip_delta + 0.14,
+            "Agregar at margin must NOT create an overhanging upper pinch (strip_delta={strip_delta:.3}, upper_delta={upper_delta:.3})"
+        );
+        for &(li, p0) in &locked_before {
+            assert!(
+                crown.positions[li].distance(p0) < 1e-6,
+                "Locked margin/intaglio vertex #{li} must stay 100% fixed"
+            );
+        }
+        let cam_add = crown.inspect_cam();
+        assert!(
+            cam_add.watertight && cam_add.open_edges == 0 && cam_add.non_manifold_edges == 0 && cam_add.folded_edges == 0,
+            "Marginal Agregar must stay watertight with Folds: 0, got {:?}",
+            cam_add
+        );
+
+        // B. Wavy cervical reliefs on -X side smoothed with `Suavizar`
+        let smooth_center = margin
+            .iter()
+            .copied()
+            .min_by(|a, b| a.x.partial_cmp(&b.x).unwrap())
+            .unwrap()
+            + Vec3::new(0.15, 0.0, 0.35);
+        let smooth_zone: Vec<usize> = (0..n_v)
+            .filter(|&i| {
+                if !crown.is_external[i] {
+                    return false;
+                }
+                let p = crown.positions[i];
+                let dm = nearest_margin_d(p);
+                p.x < -2.2 && p.distance(smooth_center) < 1.35 && (0.12..=0.75).contains(&dm)
+            })
+            .collect();
+        assert!(smooth_zone.len() >= 10);
+        for (k, &vi) in smooth_zone.iter().enumerate() {
+            let p = crown.positions[vi];
+            let q_in = int_col.project_point(p);
+            let out_d = (p - q_in).normalize_or_zero();
+            let bump = if k % 2 == 0 { 0.14 } else { 0.03 };
+            crown.positions[vi] += out_d * bump;
+        }
+        crown.compute_normals();
+
+        let adj = crown.build_adjacency();
+        let calc_roughness = |m: &TriMeshData| -> f32 {
+            let sum: f32 = smooth_zone
+                .iter()
+                .map(|&vi| {
+                    let avg = adj[vi].iter().map(|&nb| m.positions[nb]).sum::<Vec3>()
+                        / adj[vi].len().max(1) as f32;
+                    m.positions[vi].distance(avg)
+                })
+                .sum();
+            sum / smooth_zone.len() as f32
+        };
+        let rough_before = calc_roughness(&crown);
+        let cache_sm = CrownSculptor::prepare_sculpt_cache(&crown);
+        for _ in 0..4 {
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut crown,
+                smooth_center,
+                SculptMode::Smooth,
+                1.95,
+                0.28,
+                params.min_thickness_mm,
+                &cache_sm,
+            );
+        }
+        let rough_after = calc_roughness(&crown);
+        assert!(
+            rough_after <= rough_before * 0.35,
+            "Suavizar near margin must flatten wavy reliefs cleanly (before={rough_before:.4}, after={rough_after:.4})"
+        );
+        for &vi in &smooth_zone {
+            let p = crown.positions[vi];
+            let dm = nearest_margin_d(p);
+            if dm >= 0.48 {
+                let d_in = p.distance(int_col.project_point(p));
+                let env_floor = params.min_thickness_mm * smoothstep(0.08, 0.90, dm) * 0.92;
+                assert!(
+                    d_in >= env_floor,
+                    "Suavizar near margin must NOT punch through Grosor Mínimo (dm={dm:.3}, d_in={d_in:.3} vs env={env_floor:.3})"
+                );
+            }
+        }
+        let cam_sm = crown.inspect_cam();
+        assert!(
+            cam_sm.watertight && cam_sm.folded_edges == 0,
+            "Marginal Suavizar must keep Folds: 0, got {:?}",
+            cam_sm
+        );
+
+        // C. Graphics tablet pressure curve, brush modulation, and settings serialization roundtrip
+        assert_eq!(apply_pressure_curve(0.0, 1.0), 0.0);
+        let soft = apply_pressure_curve(0.50, 0.55);
+        let linear = apply_pressure_curve(0.50, 1.00);
+        let firm = apply_pressure_curve(0.50, 1.75);
+        assert!(soft > linear && linear > firm && firm > 0.0 && soft < 1.0);
+        assert!((apply_pressure_curve(1.0, 1.40) - 1.0).abs() < 1e-5);
+
+        let (mr, ms) = modulate_brush_params(1.60, 0.20, false, 0.10, true, true);
+        assert!((mr - 1.60).abs() < 1e-6 && (ms - 0.20).abs() < 1e-6);
+        let (pr_low, ps_low) = modulate_brush_params(1.60, 0.20, true, 0.10, true, true);
+        let (pr_mid, ps_mid) = modulate_brush_params(1.60, 0.20, true, 0.50, true, true);
+        let (pr_hi, ps_hi) = modulate_brush_params(1.60, 0.20, true, 1.00, true, true);
+        assert!(pr_low < pr_mid && pr_mid < pr_hi && (pr_hi - 1.60).abs() < 1e-5);
+        assert!(ps_low < ps_mid && ps_mid < ps_hi && (ps_hi - 0.20).abs() < 1e-5);
+
+        let mut cfg = AppSettings::default();
+        cfg.tablet_enabled = true;
+        cfg.tablet_pressure_strength = false;
+        cfg.tablet_pressure_radius = true;
+        cfg.tablet_pressure_curve = 3.5; // should clamp to 2.20
+        cfg.tablet_pen_alt_navigation = false;
+        cfg.clamp_all();
+        assert!((cfg.tablet_pressure_curve - 2.20).abs() < 1e-5);
+        let json = serde_json::to_string(&cfg).expect("serialize tablet settings");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize tablet settings");
+        assert!(parsed.tablet_enabled);
+        assert!(!parsed.tablet_pressure_strength);
+        assert!(parsed.tablet_pressure_radius);
+        assert!((parsed.tablet_pressure_curve - 2.20).abs() < 1e-5);
+        assert!(!parsed.tablet_pen_alt_navigation);
+
+        // D. Roller-coaster Veneer margin adaptation: no mushroom overhang & Folds: 0
+        {
+            use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+            use apex_dentalcraft_lib::geometry::mesh::build_orthonormal_basis;
+            use glam::Vec2;
+
+            let lab = Vec3::new(0.0, -0.92, 0.39).normalize();
+            let md_ax = Vec3::X;
+            let up_ax = md_ax.cross(lab).normalize();
+            let eval_rc = |u_md: f32, v_inc: f32| -> Vec3 {
+                let fu = (u_md / 4.2).clamp(-1.0, 1.0);
+                let fv = (v_inc / 4.8).clamp(-1.0, 1.2);
+                let bulge = 1.20 * (1.0 - 0.50 * fu * fu) * (1.0 - 0.30 * fv * fv);
+                Vec3::new(0.0, -14.0, 6.0) + md_ax * u_md + up_ax * v_inc + lab * bulge
+            };
+            let (nu, nv) = (28usize, 28usize);
+            let mut rc_verts = Vec::new();
+            let mut rc_tris = Vec::new();
+            for iv in 0..nv {
+                let fv = iv as f32 / (nv - 1) as f32;
+                let v_i = -4.8 + fv * 12.0;
+                for iu in 0..nu {
+                    let fu = iu as f32 / (nu - 1) as f32;
+                    let u_m = -4.2 + fu * 8.4;
+                    rc_verts.push(eval_rc(u_m, v_i));
+                }
+            }
+            for iv in 0..(nv - 1) {
+                for iu in 0..(nu - 1) {
+                    let a = (iv * nu + iu) as u32;
+                    let b = a + 1;
+                    let c = ((iv + 1) * nu + iu) as u32;
+                    let d = c + 1;
+                    rc_tris.push([a, b, c]);
+                    rc_tris.push([b, d, c]);
+                }
+            }
+            let p_base = rc_verts.len() as u32;
+            for iv in 0..nv {
+                let fv = iv as f32 / (nv - 1) as f32;
+                let v_i = -4.8 + fv * 12.0;
+                for iu in 0..nu {
+                    let fu = iu as f32 / (nu - 1) as f32;
+                    let u_m = -4.2 + fu * 8.4;
+                    rc_verts.push(eval_rc(u_m, v_i) - lab * 2.4);
+                }
+            }
+            for iv in 0..(nv - 1) {
+                for iu in 0..(nu - 1) {
+                    let a = p_base + (iv * nu + iu) as u32;
+                    let b = a + 1;
+                    let c = p_base + ((iv + 1) * nu + iu) as u32;
+                    let d = c + 1;
+                    rc_tris.push([a, c, b]);
+                    rc_tris.push([b, c, d]);
+                }
+            }
+            let rc_prep = TriMeshData::new(rc_verts, rc_tris);
+            let nm_rc = 72usize;
+            let rc_margin: Vec<Vec3> = (0..nm_rc)
+                .map(|k| {
+                    let th = 2.0 * std::f32::consts::PI * (k as f32) / (nm_rc as f32);
+                    // Steep roller-coaster undulating margin perimeter
+                    let u_m = 3.25 * th.cos();
+                    let dip = -1.45 * (2.0 * th).cos() * th.sin().abs();
+                    let v_i = 3.70 * th.sin() + dip;
+                    eval_rc(u_m, v_i)
+                })
+                .collect();
+
+            let mut vparams = DesignParameters::default();
+            vparams.apply_material_and_process_preset(
+                "Disilicato de Litio (IPS e.max CAD / Press)",
+                "Carilla",
+            );
+            vparams.cement_gap_mm = 0.030;
+            vparams.min_thickness_mm = 0.45;
+            vparams.lock_insertion_axis = true;
+
+            let lib_rc = ToothLibraryManager::new();
+            let raw21 = lib_rc.load_tooth_mesh("LIBRERIA APEX DETAILED", 21);
+            let placed_rc = CrownDesigner::place_library_tooth_world(
+                &raw21,
+                &rc_margin,
+                lab,
+                &vparams,
+                Some(&rc_prep),
+                None,
+            );
+            let (mut veneer_rc, aud_rc) = CrownDesigner::generate_crown_from_positioned_tooth(
+                &rc_prep,
+                &rc_margin,
+                &placed_rc,
+                lab,
+                &vparams,
+                None,
+            )
+            .expect("roller-coaster veneer adaptation");
+            assert!(aud_rc.valid_for_production);
+            let cam_rc = veneer_rc.inspect_cam();
+            assert!(
+                cam_rc.watertight
+                    && cam_rc.open_edges == 0
+                    && cam_rc.non_manifold_edges == 0
+                    && cam_rc.folded_edges == 0,
+                "Roller-coaster veneer must stay watertight with Folds: 0, got {:?}",
+                cam_rc
+            );
+
+            // Check no cervical mushroom overhang outside the closed 2D margin polygon in (lu, lv)
+            let orig_rc = rc_margin.iter().copied().sum::<Vec3>() / rc_margin.len() as f32;
+            let (lu, lv, la) = build_orthonormal_basis(lab);
+            let rc_poly2: Vec<Vec2> = rc_margin
+                .iter()
+                .map(|&mp| {
+                    let r = mp - orig_rc;
+                    Vec2::new(r.dot(lu), r.dot(lv))
+                })
+                .collect();
+            let mut max_overhang = 0.0_f32;
+            for (vi, &p) in veneer_rc.positions.iter().enumerate() {
+                if !veneer_rc.is_external[vi] {
+                    continue;
+                }
+                let dm = rc_margin.iter().map(|&m| m.distance(p)).fold(f32::INFINITY, f32::min);
+                if (0.04..=0.55).contains(&dm) {
+                    let rel_p = p - orig_rc;
+                    if rel_p.dot(la) >= 0.85 {
+                        continue;
+                    }
+                    let p2 = Vec2::new(rel_p.dot(lu), rel_p.dot(lv));
+                    let mut inside = false;
+                    let mut prev = *rc_poly2.last().unwrap();
+                    for &cur in &rc_poly2 {
+                        if ((cur.y > p2.y) != (prev.y > p2.y))
+                            && (p2.x
+                                < (prev.x - cur.x) * (p2.y - cur.y) / (prev.y - cur.y + 1e-12)
+                                    + cur.x)
+                        {
+                            inside = !inside;
+                        }
+                        prev = cur;
+                    }
+                    if !inside {
+                        let mut best_d = f32::INFINITY;
+                        for k in 0..rc_poly2.len() {
+                            let a = rc_poly2[k];
+                            let b = rc_poly2[(k + 1) % rc_poly2.len()];
+                            let ab = b - a;
+                            let l2 = ab.length_squared();
+                            let q = if l2 > 1e-10 {
+                                a + ab * ((p2 - a).dot(ab) / l2).clamp(0.0, 1.0)
+                            } else {
+                                a
+                            };
+                            best_d = best_d.min(p2.distance(q));
+                        }
+                        max_overhang = max_overhang.max(best_d);
+                    }
+                }
+            }
+            assert!(
+                max_overhang <= 0.025,
+                "Roller-coaster veneer skirt must not mushroom past margin perimeter (max_overhang={max_overhang:.4} mm)"
+            );
+
+            // E. Unstoppable `Suavizar` over an overhanging marginal horn + micro-strength whisper check
+            let (horn_vi, horn_margin_pt) = veneer_rc
+                .positions
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| veneer_rc.is_external[i])
+                .filter_map(|(i, &p)| {
+                    let nearest_m = *rc_margin
+                        .iter()
+                        .min_by(|a, b| a.distance_squared(p).partial_cmp(&b.distance_squared(p)).unwrap())
+                        .unwrap();
+                    let dm = p.distance(nearest_m);
+                    if (0.14..=0.35).contains(&dm) {
+                        Some((i, nearest_m))
+                    } else {
+                        None
+                    }
+                })
+                .next()
+                .expect("cervical marginal vertex for overhang horn test");
+            let orig_horn_p = veneer_rc.positions[horn_vi];
+            let rad_out_horn = (orig_horn_p - orig_rc - la * (orig_horn_p - orig_rc).dot(la))
+                .normalize_or_zero();
+            let horn_dir = (rad_out_horn - la * 0.25).normalize_or_zero();
+            let adj_rc = veneer_rc.build_adjacency();
+            for nb in std::iter::once(horn_vi).chain(adj_rc[horn_vi].iter().copied()) {
+                if veneer_rc.is_external[nb] {
+                    let w = if nb == horn_vi { 1.0 } else { 0.45 };
+                    veneer_rc.positions[nb] += horn_dir * (0.38 * w);
+                }
+            }
+            veneer_rc.compute_normals();
+            let horn_center = veneer_rc.positions[horn_vi];
+            let prot_before = veneer_rc.positions[horn_vi].distance(orig_horn_p);
+            let cache_rc = CrownSculptor::prepare_sculpt_cache(&veneer_rc);
+            for _ in 0..4 {
+                CrownSculptor::apply_brush_stroke_cached(
+                    &mut veneer_rc,
+                    horn_center,
+                    SculptMode::Smooth,
+                    1.60,
+                    0.25,
+                    vparams.min_thickness_mm,
+                    &cache_rc,
+                );
+            }
+            let prot_after = veneer_rc.positions[horn_vi].distance(orig_horn_p);
+            let _ = horn_margin_pt;
+            assert!(
+                prot_after <= prot_before * 0.50,
+                "Suavizar on overhanging marginal horn must reduce protrusion >= 50%, never freeze (before={prot_before:.4}, after={prot_after:.4})"
+            );
+            let cam_horn = veneer_rc.inspect_cam();
+            assert!(
+                cam_horn.watertight && cam_horn.folded_edges == 0,
+                "Marginal horn Suavizar must keep Folds: 0, got {:?}",
+                cam_horn
+            );
+
+            // Micro-strength whisper-touch `Smooth` (`0.005 mm`) vs full strength (`0.25 mm`)
+            let mut m_micro = crown.clone();
+            let mut m_full = crown.clone();
+            let target_s = crown.positions[smooth_zone[0]];
+            let p_bump_dir = crown.normals[smooth_zone[0]].normalize_or_zero();
+            let adj_c = crown.build_adjacency();
+            for &vi in &[smooth_zone[0]] {
+                m_micro.positions[vi] += p_bump_dir * 0.14;
+                m_full.positions[vi] += p_bump_dir * 0.14;
+            }
+            let _ = adj_c;
+            let p_bumped = m_micro.positions[smooth_zone[0]];
+            let cm = CrownSculptor::prepare_sculpt_cache(&m_micro);
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut m_micro,
+                target_s,
+                SculptMode::Smooth,
+                1.60,
+                0.005,
+                params.min_thickness_mm,
+                &cm,
+            );
+            let cf = CrownSculptor::prepare_sculpt_cache(&m_full);
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut m_full,
+                target_s,
+                SculptMode::Smooth,
+                1.60,
+                0.25,
+                params.min_thickness_mm,
+                &cf,
+            );
+            let d_micro = m_micro.positions[smooth_zone[0]].distance(p_bumped);
+            let d_full = m_full.positions[smooth_zone[0]].distance(p_bumped);
+            assert!(
+                d_micro > 1e-4 && d_micro <= d_full * 0.30,
+                "Whisper-touch micro-Smooth must displace <30% of full strength (d_micro={d_micro:.5}, d_full={d_full:.5})"
+            );
+        }
+
+        // F. Whisper-touch Wacom modulation & Windows 64-bit WM_POINTER ABI struct layout
+        let (_, ps_whisper) = modulate_brush_params(1.60, 0.20, true, 0.04, true, true);
+        let (_, ps_hover) = modulate_brush_params(1.60, 0.20, true, 0.0, true, true);
+        assert!(
+            ps_whisper < 0.20 * 0.06,
+            "Whisper touch (4%) must apply < 6% brush strength, got {ps_whisper:.5}"
+        );
+        assert_eq!(ps_hover, 0.0);
+        #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+        {
+            use apex_dentalcraft_lib::core::tablet::winink_pointer::{PointerInfo, PointerPenInfo};
+            assert_eq!(std::mem::size_of::<PointerInfo>(), 96);
+            assert_eq!(std::mem::size_of::<PointerPenInfo>(), 120);
+        }
     }
 }

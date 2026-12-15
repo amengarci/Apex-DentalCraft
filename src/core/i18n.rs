@@ -93,6 +93,8 @@ pub fn tr_process_type_for(lang: AppLanguage, raw: &str) -> String {
         Some(tr_for(lang, "Incrustación (Inlay / Onlay)", "Inlay / Onlay", "Inlay / Onlay"))
     } else if raw.contains("Cofia") {
         Some(tr_for(lang, "Cofia / Estructura", "Coping / Framework", "Coping / Infraestrutura"))
+    } else if crate::core::case_manager::is_anatomical_core_str(raw) {
+        Some(tr_for(lang, "Núcleo Anatómico", "Anatomical Core", "Núcleo Anatômico"))
     } else if raw.contains("Encerado")
         || raw.contains("Enceramento")
         || raw.contains("Wax-Up")

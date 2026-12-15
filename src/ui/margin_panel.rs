@@ -84,6 +84,8 @@ pub struct MarginPanelState {
     pub show_ant: bool,
     pub ant_opacity: f32,
     pub show_scan_colors: bool,
+    pub model_color_mandible: [f32; 3],
+    pub model_color_maxilla: [f32; 3],
 
     pub selected_node: Option<usize>,
     pub hovered_node: Option<usize>,
@@ -106,6 +108,7 @@ pub struct MarginPanelState {
     die_roi_cache: Option<(Vec3, TriMeshData, MeshCollider)>,
 
     pub undo_stack: Vec<(Vec<[f32; 3]>, [f32; 3], bool, ImplantCrownConfig)>,
+    pub redo_stack: Vec<(Vec<[f32; 3]>, [f32; 3], bool, ImplantCrownConfig)>,
 }
 
 impl Default for MarginPanelState {
@@ -138,6 +141,8 @@ impl Default for MarginPanelState {
             show_ant: false,
             ant_opacity: 0.45,
             show_scan_colors: true,
+            model_color_mandible: [0.94, 0.89, 0.81],
+            model_color_maxilla: [0.85, 0.80, 0.89],
             selected_node: None,
             hovered_node: None,
             grabbed_node: None,
@@ -153,6 +158,7 @@ impl Default for MarginPanelState {
             margin_audit: MarginAuditResult::default(),
             die_roi_cache: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 }
@@ -191,6 +197,10 @@ impl MarginPanelState {
         self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
         self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
         self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
+        self.model_color_mandible = settings.model_color_mandible;
+        self.model_color_maxilla = settings.model_color_maxilla;
         if changed {
             self.margin_rev = self.bump();
             self.other_margins_rev = self.bump();
@@ -453,6 +463,7 @@ impl MarginPanelState {
 
     pub fn load_case(&mut self, case: &mut DentalCase, case_manager: &CaseManager) {
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.selected_node = None;
         self.hovered_node = None;
         self.grabbed_node = None;
@@ -859,6 +870,7 @@ impl MarginPanelState {
 
     fn load_margin_from_case(&mut self, case: &DentalCase) {
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.selected_node = None;
         self.hovered_node = None;
         self.grabbed_node = None;
@@ -889,7 +901,7 @@ impl MarginPanelState {
         self.refresh_undercut_map(case);
     }
 
-    pub fn push_undo(&mut self, case: &DentalCase) {
+    fn capture_undo_snap(&self, case: &DentalCase) -> (Vec<[f32; 3]>, [f32; 3], bool, ImplantCrownConfig) {
         let snap: Vec<[f32; 3]> = self
             .margin_ctrl
             .control_points
@@ -904,28 +916,36 @@ impl MarginPanelState {
             .get_active_unit()
             .map(|u| u.implant_config.clone())
             .unwrap_or_default();
-        self.undo_stack
-            .push((snap, case.insertion_axis, ax_set, imp_cfg));
+        (snap, case.insertion_axis, ax_set, imp_cfg)
+    }
+
+    pub fn push_undo(&mut self, case: &DentalCase) {
+        let entry = self.capture_undo_snap(case);
+        self.undo_stack.push(entry);
         if self.undo_stack.len() > 40 {
             self.undo_stack.remove(0);
         }
+        self.redo_stack.clear();
     }
 
-    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
-        let Some((prev, prev_ax, prev_ax_set, prev_imp_cfg)) = self.undo_stack.pop() else {
-            return false;
-        };
+    fn apply_margin_snapshot(
+        &mut self,
+        snap: (Vec<[f32; 3]>, [f32; 3], bool, ImplantCrownConfig),
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+    ) {
+        let (pts, ax, ax_set, imp_cfg) = snap;
         self.grabbed_node = None;
         self.hovered_node = None;
         self.dragging_chimney_sphere = None;
         self.dragging_axis_sphere = None;
         self.pad_drag_undo_pushed = false;
-        self.margin_ctrl.load_points(&prev);
-        case.insertion_axis = prev_ax;
+        self.margin_ctrl.load_points(&pts);
+        case.insertion_axis = ax;
         if let Some(u) = case.restorations.get_mut(&case.tooth_number) {
-            u.insertion_axis = prev_ax;
-            u.insertion_axis_set = prev_ax_set;
-            u.implant_config = prev_imp_cfg;
+            u.insertion_axis = ax;
+            u.insertion_axis_set = ax_set;
+            u.implant_config = imp_cfg;
         }
         self.selected_node = self.margin_ctrl.control_points.len().checked_sub(1);
         self.margin_rev = self.bump();
@@ -936,10 +956,36 @@ impl MarginPanelState {
         self.refresh_audit(case, false);
         self.refresh_undercut_map(case);
         self.persist_margin(case, case_manager);
+    }
+
+    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_undo_snap(case);
+        self.redo_stack.push(cur);
+        if self.redo_stack.len() > 40 {
+            self.redo_stack.remove(0);
+        }
+        self.apply_margin_snapshot(prev, case, case_manager);
+        true
+    }
+
+    pub fn redo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_undo_snap(case);
+        self.undo_stack.push(cur);
+        if self.undo_stack.len() > 40 {
+            self.undo_stack.remove(0);
+        }
+        self.apply_margin_snapshot(next, case, case_manager);
         true
     }
 
     pub fn persist_margin(&self, case: &mut DentalCase, case_manager: &CaseManager) {
+        case.ensure_restorations_initialized();
         if case.get_active_unit().map(|u| u.is_pontic()).unwrap_or(false) {
             let _ = case_manager.save_case(case);
             return;
@@ -1108,11 +1154,15 @@ impl MarginPanelState {
                 let rect = ui.available_rect_before_wrap();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
 
-        let prim_down = ui.input(|i| i.pointer.primary_down());
-                let prim_pressed = ui.input(|i| i.pointer.primary_pressed());
-                let prim_released = ui.input(|i| i.pointer.primary_released());
+                let stylus_nav = self.camera.is_stylus_nav_override(ui);
+                let prim_down = ui.input(|i| i.pointer.primary_down()) && !stylus_nav;
+                let prim_pressed = ui.input(|i| i.pointer.primary_pressed()) && !stylus_nav;
+                let prim_released = ui.input(|i| i.pointer.primary_released()) && !stylus_nav;
                 let sec_down = ui.input(|i| i.pointer.secondary_down());
                 let both_down = prim_down && sec_down;
+                if stylus_nav {
+                    self.press_start_pos = None;
+                }
                 if !both_down {
                     self.chord_delete_consumed = false;
                 }
@@ -1447,8 +1497,7 @@ impl MarginPanelState {
                 self.camera.handle_navigation_input(&resp, ui, rect, true);
 
                 // Release sin arrastre (<= 5 px) = Puro Clic en muñón
-                let primary_released = ui.input(|i| i.pointer.primary_released());
-                if primary_released
+                if prim_released
                     && !both_down
                     && !self.chord_delete_consumed
                     && !active_is_pontic
@@ -1496,7 +1545,7 @@ impl MarginPanelState {
                             }
                         }
                     }
-                } else if primary_released {
+                } else if prim_released {
                     self.press_start_pos = None;
                 }
 
@@ -1538,11 +1587,16 @@ impl MarginPanelState {
                                 sp.specular = 0.30;
                                 layers.push(sp);
                             } else {
+                                let prep_tint = if case.prep_arch == "maxilla" {
+                                    self.model_color_maxilla
+                                } else {
+                                    self.model_color_mandible
+                                };
                                 let (gk, cmap, mut sp) = RenderLayerSpec::solid_or_mesh_color(
                                     "m3_prep",
                                     *rev,
                                     prep,
-                                    [0.94, 0.89, 0.81],
+                                    prep_tint,
                                     self.prep_opacity,
                                     self.show_scan_colors,
                                 );
@@ -1554,11 +1608,16 @@ impl MarginPanelState {
                     }
                     if self.show_ant {
                         if let Some((ant, rev)) = &self.ant_mesh {
+                            let ant_tint = if case.prep_arch == "maxilla" {
+                                self.model_color_mandible
+                            } else {
+                                self.model_color_maxilla
+                            };
                             let (gk, cmap, sp) = RenderLayerSpec::solid_or_mesh_color(
                                 "m3_ant",
                                 *rev,
                                 ant,
-                                [0.85, 0.80, 0.89],
+                                ant_tint,
                                 self.ant_opacity,
                                 self.show_scan_colors,
                             );
@@ -3094,6 +3153,30 @@ impl MarginPanelState {
         } else {
             self.margin_ctrl.control_points.len() >= 4 && !self.margin_audit.blocks_design
         };
+        // Botones sutiles Undo / Redo en el centro inferior (se elevan si la alerta de margen está activa)
+        let has_m3_alert = !active_is_pontic_card
+            && self.margin_ctrl.control_points.len() >= 4
+            && (self.margin_audit.blocks_design || self.margin_audit.has_undercut_warning);
+        let m3_pill_y = if has_m3_alert { -82.0 } else { -34.0 };
+        let (m3_undo, m3_redo) = theme::show_subtle_undo_redo_pill_offset(
+            ctx,
+            "m3_undo_redo_pill",
+            !self.undo_stack.is_empty(),
+            !self.redo_stack.is_empty(),
+            self.undo_stack.len(),
+            self.redo_stack.len(),
+            m3_pill_y,
+        );
+        if m3_undo && self.undo(case, case_manager) {
+            action = MarginAction::StatusMessage(
+                tr("↺ Deshacer aplicado en Margen.", "↺ Undo applied in Margin.", "↺ Desfazer aplicado no Término.").to_string(),
+            );
+        } else if m3_redo && self.redo(case, case_manager) {
+            action = MarginAction::StatusMessage(
+                tr("↻ Rehacer aplicado en Margen.", "↻ Redo applied in Margin.", "↻ Refazer aplicado no Término.").to_string(),
+            );
+        }
+
         Area::new(egui::Id::new("m3_next_bar"))
             .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -34.0))
             .order(Order::Foreground)

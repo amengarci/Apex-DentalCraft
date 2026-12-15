@@ -52,6 +52,7 @@ pub enum DesignToolMode {
 pub enum CrownColorMode {
     Ceramic,       // Acabado Cerámico / Zirconia
     DiagnosticWax, // Cera Diagnóstica
+    Custom,        // Color Personalizado (Menú Color)
 }
 
 impl CrownColorMode {
@@ -66,6 +67,11 @@ impl CrownColorMode {
                 "🕯 Cera Diagnóstica",
                 "🕯 Diagnostic Wax",
                 "🕯 Cera Diagnóstica",
+            ),
+            Self::Custom => tr(
+                "🎨 Personalizado",
+                "🎨 Custom",
+                "🎨 Personalizado",
             ),
         }
     }
@@ -488,6 +494,7 @@ pub struct DesignPanelState {
     pub ant_collider: Option<MeshCollider>,
     pub crown_mesh: Option<(TriMeshData, u64)>,
     pub crown_collider: Option<MeshCollider>,
+    pub crown_ext_collider: Option<MeshCollider>,
     pub base_generated_crown: Option<TriMeshData>,
     /// Malla del diente libre exactamente en la posición, rotación, escala y esculpido
     /// definidos por el usuario antes de sellar al margen (jamás se resetea al cambiar herramienta).
@@ -524,6 +531,11 @@ pub struct DesignPanelState {
     pub brush_strength_mm: f32,
     pub morph_radius_mm: f32,
     pub morph_normal_only: bool,
+    pub tablet_state: crate::core::tablet::TabletFrameSnapshot,
+    pub tablet_enabled: bool,
+    pub tablet_pressure_strength: bool,
+    pub tablet_pressure_radius: bool,
+    pub tablet_settings_dirty: bool,
 
     // Smart Tools sliders (mm)
     pub smart_occ_clearance_mm: f32,
@@ -559,6 +571,13 @@ pub struct DesignPanelState {
     pub default_op_min_thick: f32,
 
     pub color_mode: CrownColorMode,
+    pub custom_color_popup_open: bool,
+    pub custom_color_scope_all: bool,
+    pub custom_restoration_color_all: [f32; 3],
+    pub custom_restoration_color_all_applied: bool,
+    pub custom_restoration_colors_per_tooth: BTreeMap<i32, [f32; 3]>,
+    pub model_color_mandible: [f32; 3],
+    pub model_color_maxilla: [f32; 3],
     pub clinical_analysis: ClinicalAnalysisMode,
     pub analysis_scope: AnalysisScope,
     pub proximity_range_mm: f32,
@@ -600,6 +619,7 @@ pub struct DesignPanelState {
     // Interacción 3D: Esculpido libre
     pub is_sculpting: bool,
     pub last_sculpt_pt: Option<Vec3>,
+    pub last_sculpt_pressure: f32,
     pub stroke_adjacency: Option<Vec<Vec<usize>>>,
     pub sculpt_cache: Option<SculptStrokeCache>,
     pub contra_sculpt_cache: Option<(i32, SculptStrokeCache)>,
@@ -612,6 +632,7 @@ pub struct DesignPanelState {
 
     // Deshacer (Ctrl+Z)
     undo_stack: Vec<DesignUndoSnapshot>,
+    redo_stack: Vec<DesignUndoSnapshot>,
 }
 
 impl Default for DesignPanelState {
@@ -624,6 +645,7 @@ impl Default for DesignPanelState {
             ant_collider: None,
             crown_mesh: None,
             crown_collider: None,
+            crown_ext_collider: None,
             base_generated_crown: None,
             positioned_source_mesh: None,
             cement_spacer_mesh: None,
@@ -653,6 +675,11 @@ impl Default for DesignPanelState {
             brush_strength_mm: 0.14,
             morph_radius_mm: 2.40,
             morph_normal_only: false,
+            tablet_state: crate::core::tablet::TabletFrameSnapshot::default(),
+            tablet_enabled: true,
+            tablet_pressure_strength: true,
+            tablet_pressure_radius: false,
+            tablet_settings_dirty: false,
             smart_occ_clearance_mm: 0.00,
             smart_prox_clearance_mm: -0.02,
             smart_emergence_mm: 0.12,
@@ -683,6 +710,13 @@ impl Default for DesignPanelState {
             default_vis_min_thick: true,
             default_op_min_thick: 0.45,
             color_mode: CrownColorMode::Ceramic,
+            custom_color_popup_open: false,
+            custom_color_scope_all: true,
+            custom_restoration_color_all: [0.96, 0.94, 0.87],
+            custom_restoration_color_all_applied: false,
+            custom_restoration_colors_per_tooth: BTreeMap::new(),
+            model_color_mandible: [0.90, 0.84, 0.75],
+            model_color_maxilla: [0.85, 0.80, 0.89],
             clinical_analysis: ClinicalAnalysisMode::None,
             analysis_scope: AnalysisScope::ActiveUnit,
             proximity_range_mm: 1.20,
@@ -716,6 +750,7 @@ impl Default for DesignPanelState {
             morph_cursor_3d: None,
             is_sculpting: false,
             last_sculpt_pt: None,
+            last_sculpt_pressure: 0.0,
             stroke_adjacency: None,
             sculpt_cache: None,
             contra_sculpt_cache: None,
@@ -726,6 +761,7 @@ impl Default for DesignPanelState {
             occlusal_map_dirty: true,
             thickness_map_dirty: true,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 }
@@ -764,6 +800,7 @@ impl DesignPanelState {
 
     fn set_crown_mesh(&mut self, mesh: TriMeshData, _axis: Vec3) {
         self.crown_collider = MeshCollider::from_mesh(&mesh);
+        self.crown_ext_collider = CrownSculptor::build_exterior_collider(&mesh);
         self.occlusal_map_dirty = true;
         self.thickness_map_dirty = true;
         let rev = self.bump();
@@ -782,6 +819,10 @@ impl DesignPanelState {
             .crown_mesh
             .as_ref()
             .and_then(|(m, _)| MeshCollider::from_mesh(m));
+        self.crown_ext_collider = self
+            .crown_mesh
+            .as_ref()
+            .and_then(|(m, _)| CrownSculptor::build_exterior_collider(m));
     }
 
     fn margin_vec3(case: &DentalCase) -> Vec<Vec3> {
@@ -943,14 +984,19 @@ impl DesignPanelState {
         };
 
         let mut is_margin_rim = vec![false; n];
+        let mut dot_prep = vec![0.0_f32; n];
         for (i, &p) in crown.positions.iter().enumerate() {
             let (closest_prep, d_prep) = prep_col.closest_point_and_dist(p);
             thick[i] = d_prep;
+            let to_prep = (closest_prep - p).normalize_or_zero();
+            let v_norm = crown.normals.get(i).copied().unwrap_or(Vec3::ZERO);
+            let dp = v_norm.dot(to_prep);
+            dot_prep[i] = dp;
             let d2_seg = dist_sq_poly(p, margin);
-            if d2_seg <= 0.038 * 0.038 {
+            if d2_seg <= 0.024 * 0.024 {
                 is_ext[i] = false;
                 is_margin_rim[i] = true;
-            } else if d2_seg > 0.055 * 0.055 && d_prep < 0.18 {
+            } else if d2_seg > 0.025 * 0.025 && d_prep < 0.18 {
                 let inside_margin = if let Some((c, ax, u, v, min_h, poly)) = &poly_ctx {
                     let rel = p - *c;
                     let h = rel.dot(*ax);
@@ -970,11 +1016,76 @@ impl DesignPanelState {
                 } else {
                     true
                 };
-                if inside_margin {
-                    let to_prep = (closest_prep - p).normalize_or_zero();
-                    let v_norm = crown.normals.get(i).copied().unwrap_or(Vec3::ZERO);
-                    if v_norm.dot(to_prep) > 0.24 {
-                        is_ext[i] = false;
+                if inside_margin && dp > 0.24 {
+                    is_ext[i] = false;
+                }
+            }
+        }
+        // En restauraciones cerradas de producción (`n >= 500`), separar topológicamente
+        // los componentes conectados a través de `is_margin_rim` para jamás bloquear bordes
+        // externos delgados en márgenes escarpados de carillas o coronas.
+        if n >= 500 {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for &[a, b, c] in &crown.indices {
+                let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                if ia < n && ib < n && ic < n {
+                    adj[ia].push(ib);
+                    adj[ia].push(ic);
+                    adj[ib].push(ia);
+                    adj[ib].push(ic);
+                    adj[ic].push(ia);
+                    adj[ic].push(ib);
+                }
+            }
+            let mut comp_id = vec![usize::MAX; n];
+            let mut comp_stats: Vec<(usize, f32, f32)> = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            for start in 0..n {
+                if is_margin_rim[start] || comp_id[start] != usize::MAX {
+                    continue;
+                }
+                let cid = comp_stats.len();
+                comp_id[start] = cid;
+                queue.clear();
+                queue.push_back(start);
+                let mut cnt = 0usize;
+                let mut sum_d = 0.0_f32;
+                let mut sum_dp = 0.0_f32;
+                while let Some(u) = queue.pop_front() {
+                    cnt += 1;
+                    sum_d += thick[u];
+                    sum_dp += dot_prep[u];
+                    for &v in &adj[u] {
+                        if !is_margin_rim[v] && comp_id[v] == usize::MAX {
+                            comp_id[v] = cid;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+                let inv = 1.0 / cnt.max(1) as f32;
+                comp_stats.push((cnt, sum_d * inv, sum_dp * inv));
+            }
+            if comp_stats.len() >= 2 {
+                let mut is_int_comp = vec![false; comp_stats.len()];
+                let mut max_int_d = -1.0_f32;
+                for (cid, &(_, md, mdp)) in comp_stats.iter().enumerate() {
+                    if md < 0.12 && mdp > 0.15 {
+                        is_int_comp[cid] = true;
+                        max_int_d = max_int_d.max(md);
+                    }
+                }
+                if max_int_d >= 0.0 {
+                    if let Some((outer_c, &(_, outer_md, _))) = comp_stats
+                        .iter()
+                        .enumerate()
+                        .filter(|&(cid, _)| !is_int_comp[cid])
+                        .max_by_key(|&(_, &(cnt, _, _))| cnt)
+                    {
+                        if outer_md > max_int_d + 0.10 {
+                            for i in 0..n {
+                                is_ext[i] = !is_margin_rim[i] && comp_id[i] == outer_c;
+                            }
+                        }
                     }
                 }
             }
@@ -1023,6 +1134,34 @@ impl DesignPanelState {
         self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
         self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
         self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
+        self.conn_pane_cam_a.nav_preset = settings.camera_nav_preset;
+        self.conn_pane_cam_b.nav_preset = settings.camera_nav_preset;
+        self.conn_pane_cam_c.nav_preset = settings.camera_nav_preset;
+        self.tablet_enabled = settings.tablet_enabled;
+        self.tablet_pressure_strength = settings.tablet_pressure_strength;
+        self.tablet_pressure_radius = settings.tablet_pressure_radius;
+        self.model_color_mandible = settings.model_color_mandible;
+        self.model_color_maxilla = settings.model_color_maxilla;
+        if !self.custom_restoration_color_all_applied {
+            self.custom_restoration_color_all = settings.custom_restoration_color;
+        }
+    }
+
+    /// Devuelve el color personalizado vigente para la pieza `fdi` cuando `Estética == Personalizado`.
+    pub fn custom_tint_for_unit(&self, fdi: i32) -> Option<[f32; 3]> {
+        if self.color_mode != CrownColorMode::Custom {
+            return None;
+        }
+        if let Some(&per_tooth) = self.custom_restoration_colors_per_tooth.get(&fdi) {
+            return Some(per_tooth);
+        }
+        if self.custom_restoration_color_all_applied || self.custom_color_scope_all {
+            Some(self.custom_restoration_color_all)
+        } else {
+            None
+        }
     }
 
     pub fn load_case(
@@ -1046,6 +1185,8 @@ impl DesignPanelState {
                 self.rebuild_auxiliary_shells(case);
                 if self.is_adapted_to_margin {
                     let _ = self.generate_crown_now(case, case_manager, library_manager);
+                } else {
+                    self.place_approximate_tooth(case, library_manager, false);
                 }
             }
             self.rebuild_connectors(case);
@@ -1063,6 +1204,7 @@ impl DesignPanelState {
         self.sculpt_cache = None;
         self.sculpt_dab_count = 0;
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.tool_mode = DesignToolMode::Transform;
 
         self.vis_restorations = true;
@@ -1873,15 +2015,32 @@ impl DesignPanelState {
 
             if let Some(cpath) = disk_path {
                 if let Ok(mut loaded) = TriMeshData::load_from_path(&cpath) {
-                    if !unit.requires_margin() {
-                        loaded = ensure_pontic_closed(&loaded);
-                        loaded.is_external = vec![true; loaded.positions.len()];
+                    let (lmn, lmx) = loaded.bounds();
+                    let lspan = lmx - lmn;
+                    let max_unit_dim = lspan.x.max(lspan.y).max(lspan.z);
+                    let stretched_corrupt = unit.requires_margin() && max_unit_dim > 24.0;
+                    if stretched_corrupt {
+                        let _ = std::fs::remove_file(&cpath);
+                        if let Some(u_mut) = case.restorations.get_mut(&fdi) {
+                            u_mut.crown_design_path = None;
+                        }
                     } else {
-                        let um: Vec<Vec3> = unit.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
-                        Self::classify_external_vertices(&mut loaded, same_prep, &um);
+                        if !unit.requires_margin() {
+                            loaded = ensure_pontic_closed(&loaded);
+                            loaded.is_external = vec![true; loaded.positions.len()];
+                        } else {
+                            let um: Vec<Vec3> = if unit.margin_points.len() >= 4 {
+                                unit.margin_points.iter().map(|p| Vec3::from_array(*p)).collect()
+                            } else if fdi == case.tooth_number && case.margin_points.len() >= 4 {
+                                case.margin_points.iter().map(|p| Vec3::from_array(*p)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            Self::classify_external_vertices(&mut loaded, same_prep, &um);
+                        }
+                        built_map.insert(fdi, (loaded.clone(), Some(loaded.clone()), Some(loaded), true));
+                        continue;
                     }
-                    built_map.insert(fdi, (loaded.clone(), Some(loaded.clone()), Some(loaded), true));
-                    continue;
                 }
             }
 
@@ -1927,7 +2086,17 @@ impl DesignPanelState {
                 } else {
                     library_manager.load_tooth_mesh(&unit.design_params.library_id, fdi)
                 };
-                let um: Vec<Vec3> = unit.margin_points.iter().map(|p| Vec3::from_array(*p)).collect();
+                let um: Vec<Vec3> = if unit.margin_points.len() >= 4 {
+                    unit.margin_points.iter().map(|p| Vec3::from_array(*p)).collect()
+                } else if fdi == case.tooth_number && case.margin_points.len() >= 4 {
+                    if let Some(u_mut) = case.restorations.get_mut(&fdi) {
+                        u_mut.margin_points = case.margin_points.clone();
+                        u_mut.margin_control_points = case.margin_control_points.clone();
+                    }
+                    case.margin_points.iter().map(|p| Vec3::from_array(*p)).collect()
+                } else {
+                    Vec::new()
+                };
                 let uax = Vec3::from_array(unit.insertion_axis);
                 let placed = CrownDesigner::place_library_tooth_world(
                     &lib_tooth,
@@ -1944,6 +2113,7 @@ impl DesignPanelState {
         self.other_restorations.clear();
         self.crown_mesh = None;
         self.crown_collider = None;
+        self.crown_ext_collider = None;
         self.base_generated_crown = None;
         self.positioned_source_mesh = None;
 
@@ -2023,6 +2193,7 @@ impl DesignPanelState {
         self.hovered_handle = None;
         self.hover_cursor_3d = None;
         self.undo_stack.clear();
+        self.redo_stack.clear();
 
         // Guardar pieza saliente en `other_restorations` y en disco si ya fue adaptada / póntico
         let old_fdi = case.tooth_number;
@@ -2559,38 +2730,35 @@ impl DesignPanelState {
         true
     }
 
-    fn push_undo(&mut self, case: &DentalCase) {
-        self.design_dirty_for_bridge = true;
-        if let Some((crown, _)) = &self.crown_mesh {
-            let other_meshes = if case.has_diagnostic_waxup()
-                && (case.waxup_config.chain_mode || case.waxup_config.bilateral_symmetry)
-            {
-                self.other_restorations
-                    .iter()
-                    .map(|(&k, st)| (k, st.mesh.clone()))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            };
-            self.undo_stack.push(DesignUndoSnapshot {
-                crown_mesh: crown.clone(),
-                base_crown: self.base_generated_crown.clone(),
-                positioned_source: self.positioned_source_mesh.clone(),
-                is_adapted: self.is_adapted_to_margin,
-                params: case.design_params.clone(),
-                other_meshes,
-                bridge_connectors: case.bridge_connectors.clone(),
-            });
-            if self.undo_stack.len() > 25 {
-                self.undo_stack.remove(0);
-            }
-        }
+    fn capture_undo_snapshot(&self, case: &DentalCase) -> Option<DesignUndoSnapshot> {
+        let (crown, _) = self.crown_mesh.as_ref()?;
+        let other_meshes = if case.has_diagnostic_waxup()
+            && (case.waxup_config.chain_mode || case.waxup_config.bilateral_symmetry)
+        {
+            self.other_restorations
+                .iter()
+                .map(|(&k, st)| (k, st.mesh.clone()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        Some(DesignUndoSnapshot {
+            crown_mesh: crown.clone(),
+            base_crown: self.base_generated_crown.clone(),
+            positioned_source: self.positioned_source_mesh.clone(),
+            is_adapted: self.is_adapted_to_margin,
+            params: case.design_params.clone(),
+            other_meshes,
+            bridge_connectors: case.bridge_connectors.clone(),
+        })
     }
 
-    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
-        let Some(snap) = self.undo_stack.pop() else {
-            return false;
-        };
+    fn apply_design_snapshot(
+        &mut self,
+        snap: DesignUndoSnapshot,
+        case: &mut DentalCase,
+        case_manager: &CaseManager,
+    ) {
         case.design_params = snap.params;
         case.bridge_connectors = snap.bridge_connectors;
         self.is_adapted_to_margin = snap.is_adapted;
@@ -2623,6 +2791,44 @@ impl DesignPanelState {
                 tr("Colocación Libre (Gizmo, sin sellar aún)", "Free Placement (Gizmo, not adapted yet)", "Posicionamento Livre (Gizmo, ainda não adaptado)")
             );
         }
+    }
+
+    fn push_undo(&mut self, case: &DentalCase) {
+        self.design_dirty_for_bridge = true;
+        if let Some(snap) = self.capture_undo_snapshot(case) {
+            self.undo_stack.push(snap);
+            if self.undo_stack.len() > 25 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+    }
+
+    pub fn undo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some(snap) = self.undo_stack.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.capture_undo_snapshot(case) {
+            self.redo_stack.push(cur);
+            if self.redo_stack.len() > 25 {
+                self.redo_stack.remove(0);
+            }
+        }
+        self.apply_design_snapshot(snap, case, case_manager);
+        true
+    }
+
+    pub fn redo(&mut self, case: &mut DentalCase, case_manager: &CaseManager) -> bool {
+        let Some(snap) = self.redo_stack.pop() else {
+            return false;
+        };
+        if let Some(cur) = self.capture_undo_snapshot(case) {
+            self.undo_stack.push(cur);
+            if self.undo_stack.len() > 25 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.apply_design_snapshot(snap, case, case_manager);
         true
     }
 
@@ -2852,10 +3058,43 @@ impl DesignPanelState {
         Self::sync_lock_insertion_axis(case);
         let ax = Vec3::from_array(case.insertion_axis);
 
+        let m_ctr = margin.iter().copied().sum::<Vec3>() / margin.len() as f32;
+        let ax_n = ax.normalize_or_zero();
+        let m_rad = margin
+            .iter()
+            .map(|&p| {
+                let d = p - m_ctr;
+                (d - ax_n * d.dot(ax_n)).length()
+            })
+            .fold(2.5_f32, f32::max);
+        let is_stranded_off_die = |m: &TriMeshData| -> bool {
+            let d = m.center() - m_ctr;
+            let lat = (d - ax_n * d.dot(ax_n)).length();
+            lat > (m_rad * 1.45).max(5.5)
+        };
+
         let source_tooth = if !self.is_adapted_to_margin {
             if let Some((cur, _)) = &self.crown_mesh {
-                self.positioned_source_mesh = Some(cur.clone());
-                cur.clone()
+                if !is_stranded_off_die(cur) {
+                    self.positioned_source_mesh = Some(cur.clone());
+                    cur.clone()
+                } else {
+                    let lib_tooth = if let Some(ov) = &self.custom_override_mesh {
+                        ov.clone()
+                    } else {
+                        library_manager.load_tooth_mesh(&case.design_params.library_id, case.tooth_number)
+                    };
+                    let re_placed = CrownDesigner::place_library_tooth_world(
+                        &lib_tooth,
+                        &margin,
+                        ax,
+                        &case.design_params,
+                        Some(&prep),
+                        self.ant_mesh.as_ref().map(|(m, _)| m),
+                    );
+                    self.positioned_source_mesh = Some(re_placed.clone());
+                    re_placed
+                }
             } else {
                 let lib_tooth = if let Some(ov) = &self.custom_override_mesh {
                     ov.clone()
@@ -2962,9 +3201,46 @@ impl DesignPanelState {
         if !self.is_unit_visible(active_fdi) {
             return None;
         }
-        let col = self.crown_collider.as_ref()?;
+        let ext_col = self
+            .crown_ext_collider
+            .as_ref()
+            .or(self.crown_collider.as_ref())?;
         let (ro, rd) = self.camera.screen_ray(pos, rect);
-        col.cast_ray(ro, rd, 500.0).map(|(_, hit)| hit)
+        CrownSculptor::pick_exterior_brush_hit(
+            ext_col,
+            self.crown_collider.as_ref(),
+            ro,
+            rd,
+            self.brush_radius_mm,
+            None,
+        )
+        .map(|(hit, _)| hit)
+    }
+
+    fn pick_on_crown_sculpt(
+        &self,
+        pos: Pos2,
+        rect: egui::Rect,
+        active_fdi: i32,
+        anchor_hint: Option<Vec3>,
+    ) -> Option<Vec3> {
+        if !self.is_unit_visible(active_fdi) {
+            return None;
+        }
+        let ext_col = self
+            .crown_ext_collider
+            .as_ref()
+            .or(self.crown_collider.as_ref())?;
+        let (ro, rd) = self.camera.screen_ray(pos, rect);
+        CrownSculptor::pick_exterior_brush_hit(
+            ext_col,
+            self.crown_collider.as_ref(),
+            ro,
+            rd,
+            self.brush_radius_mm,
+            anchor_hint,
+        )
+        .map(|(hit, _)| hit)
     }
 
     fn pick_closest_visible_restoration(
@@ -3247,8 +3523,10 @@ impl DesignPanelState {
                     }
                 }
 
-                // Press inicial sobre el lienzo 3D (Clic Izquierdo = Solo acción, nunca cámara)
-                if ui.input(|i| i.pointer.primary_pressed()) && resp.hovered() {
+                // Press inicial sobre el lienzo 3D (Clic Izquierdo = Solo acción; si Der está pulsado es acorde de paneo)
+                let stylus_nav = self.camera.is_stylus_nav_override(ui);
+                let chord_pan_active = ui.input(|i| i.pointer.secondary_down());
+                if ui.input(|i| i.pointer.primary_pressed()) && !chord_pan_active && !stylus_nav && resp.hovered() {
                     if let Some(p_pos) = ui.input(|i| i.pointer.interact_pos()) {
                         match self.tool_mode {
                             DesignToolMode::Connector => {
@@ -3388,7 +3666,12 @@ impl DesignPanelState {
                             }
                             DesignToolMode::Add | DesignToolMode::Remove | DesignToolMode::Smooth => {
                                 if active_visible {
-                                    if let Some(picked) = self.pick_on_crown(p_pos, rect, case.tooth_number) {
+                                    if let Some(picked) = self.pick_on_crown_sculpt(
+                                        p_pos,
+                                        rect,
+                                        case.tooth_number,
+                                        self.hover_cursor_3d,
+                                    ) {
                                         let cache = self
                                             .crown_mesh
                                             .as_ref()
@@ -3410,9 +3693,19 @@ impl DesignPanelState {
                                         self.push_undo(case);
                                         self.is_sculpting = true;
                                         self.last_sculpt_pt = Some(picked);
+                                        let pen_active_here =
+                                            self.tablet_enabled && self.tablet_state.pen_active;
+                                        let eff_p = self.tablet_state.effective_pressure;
+                                        let (_, init_s) =
+                                            self.effective_brush_params(pen_active_here, eff_p);
+                                        self.last_sculpt_pressure =
+                                            if pen_active_here { eff_p } else { 0.0 };
                                         self.sculpt_dab_count = 0;
                                         self.sculpt_cache = cache;
-                                        self.apply_brush_dab(picked, case);
+                                        if init_s > 0.0005 {
+                                            self.apply_brush_dab(picked, case);
+                                            self.sculpt_dab_count = 1;
+                                        }
                                     } else if let Some((hit_fdi, _)) =
                                         self.pick_closest_visible_restoration(case.tooth_number, p_pos, rect)
                                     {
@@ -3430,8 +3723,8 @@ impl DesignPanelState {
                     }
                 }
 
-                // Movimiento / Arrastre activo (exclusivo Clic Izquierdo)
-                let is_primary_down = ui.input(|i| i.pointer.primary_down());
+                // Movimiento / Arrastre activo (exclusivo Clic Izquierdo, nunca durante acorde de paneo Izq+Der)
+                let is_primary_down = ui.input(|i| i.pointer.primary_down() && !i.pointer.secondary_down()) && !stylus_nav;
                 if is_primary_down {
                     if let Some(curr_pos) = ui.input(|i| i.pointer.interact_pos()) {
                         if let Some((ci, ni)) = self.active_conn_node {
@@ -3617,20 +3910,85 @@ impl DesignPanelState {
                                     self.occlusal_map_dirty = true;
                                 }
                             } else if self.is_sculpting {
-                                if let Some(picked) = self.pick_on_crown(curr_pos, rect, case.tooth_number) {
+                                if self.tablet_enabled && self.tablet_state.stroke_samples.len() > 1 {
+                                    let samples = self.tablet_state.stroke_samples.clone();
+                                    for sample in samples {
+                                        if !rect.contains(sample.pos) {
+                                            continue;
+                                        }
+                                        if let Some(picked) = self.pick_on_crown_sculpt(
+                                            sample.pos,
+                                            rect,
+                                            case.tooth_number,
+                                            self.last_sculpt_pt,
+                                        ) {
+                                            let (eff_r, eff_s) = self.effective_brush_params(true, sample.pressure);
+                                            self.hover_cursor_3d = Some(picked);
+                                            self.cursor_rev = self.bump();
+                                            if eff_s <= 0.0005 {
+                                                continue;
+                                            }
+                                            let min_step = if self.tool_mode == DesignToolMode::Smooth {
+                                                (eff_r * 0.05).clamp(0.02, 0.09)
+                                            } else {
+                                                (eff_r * 0.09).clamp(0.03, 0.16)
+                                            };
+                                            let dist_ok = self
+                                                .last_sculpt_pt
+                                                .map(|lp| lp.distance(picked) >= min_step)
+                                                .unwrap_or(true);
+                                            let press_bump = sample.pressure >= self.last_sculpt_pressure + 0.07;
+                                            if dist_ok || press_bump {
+                                                self.last_sculpt_pt = Some(picked);
+                                                self.last_sculpt_pressure = sample.pressure;
+                                                self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
+                                                self.sculpt_dab_count += 1;
+                                                if self.sculpt_dab_count % 3 == 0 {
+                                                    self.refresh_crown_collider();
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if let Some(picked) = self.pick_on_crown_sculpt(
+                                    curr_pos,
+                                    rect,
+                                    case.tooth_number,
+                                    self.last_sculpt_pt,
+                                ) {
+                                    let pen_active_here = self.tablet_enabled && self.tablet_state.pen_active;
+                                    let eff_p = if pen_active_here {
+                                        self.tablet_state.effective_pressure
+                                    } else {
+                                        0.0
+                                    };
+                                    let (eff_r, eff_s) = self.effective_brush_params(
+                                        pen_active_here,
+                                        self.tablet_state.effective_pressure,
+                                    );
                                     self.hover_cursor_3d = Some(picked);
                                     self.cursor_rev = self.bump();
-                                    let min_step = (self.brush_radius_mm * 0.16).max(0.07);
-                                    let should_apply = self
-                                        .last_sculpt_pt
-                                        .map(|lp| lp.distance(picked) >= min_step)
-                                        .unwrap_or(true);
-                                    if should_apply {
-                                        self.last_sculpt_pt = Some(picked);
-                                        self.apply_brush_dab(picked, case);
-                                        self.sculpt_dab_count += 1;
-                                        if self.sculpt_dab_count % 6 == 0 {
-                                            self.refresh_crown_collider();
+                                    if eff_s > 0.0005 {
+                                        let min_step = if self.tool_mode == DesignToolMode::Smooth {
+                                            (eff_r * 0.05).clamp(0.02, 0.09)
+                                        } else {
+                                            (eff_r * 0.09).clamp(0.03, 0.16)
+                                        };
+                                        let dist_ok = self
+                                            .last_sculpt_pt
+                                            .map(|lp| lp.distance(picked) >= min_step)
+                                            .unwrap_or(true);
+                                        let press_bump =
+                                            pen_active_here && eff_p >= self.last_sculpt_pressure + 0.07;
+                                        if dist_ok || press_bump {
+                                            self.last_sculpt_pt = Some(picked);
+                                            if pen_active_here {
+                                                self.last_sculpt_pressure = eff_p;
+                                            }
+                                            self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
+                                            self.sculpt_dab_count += 1;
+                                            if self.sculpt_dab_count % 3 == 0 {
+                                                self.refresh_crown_collider();
+                                            }
                                         }
                                     }
                                 }
@@ -3764,6 +4122,7 @@ impl DesignPanelState {
                         let contra_key = self.contra_sculpt_cache.take().map(|(k, _)| k);
                         self.is_sculpting = false;
                         self.last_sculpt_pt = None;
+                        self.last_sculpt_pressure = 0.0;
                         self.stroke_adjacency = None;
                         self.sculpt_cache = None;
                         self.sculpt_dab_count = 0;
@@ -3796,13 +4155,23 @@ impl DesignPanelState {
                 let mut layers = Vec::new();
                 if let Ok(mut guard) = renderer.lock() {
                     // 1. El Modelo (Muñón)
+                    let prep_tint = if case.prep_arch == "maxilla" {
+                        self.model_color_maxilla
+                    } else {
+                        self.model_color_mandible
+                    };
+                    let ant_tint = if case.prep_arch == "maxilla" {
+                        self.model_color_mandible
+                    } else {
+                        self.model_color_maxilla
+                    };
                     if self.vis_model {
                         if let Some((prep, rev)) = &self.prep_mesh {
                             let (gk, cmap, mut sp) = RenderLayerSpec::solid_or_mesh_color(
                                 "d4_prep",
                                 *rev,
                                 prep,
-                                [0.90, 0.84, 0.75],
+                                prep_tint,
                                 self.op_model,
                                 self.show_scan_colors,
                             );
@@ -3832,7 +4201,7 @@ impl DesignPanelState {
                                 "d4_ant",
                                 *rev,
                                 ant,
-                                [0.85, 0.80, 0.89],
+                                ant_tint,
                                 self.op_antagonist,
                                 self.show_scan_colors,
                             );
@@ -3931,10 +4300,18 @@ impl DesignPanelState {
                             )
                         };
                         guard.ensure_mesh_uploaded(&key, st.rev, &st.mesh, cmap);
+                        let custom_other = if !use_vc {
+                            self.custom_tint_for_unit(fdi)
+                        } else {
+                            None
+                        };
                         let use_wax_shade = !use_vc
+                            && custom_other.is_none()
                             && (self.color_mode == CrownColorMode::DiagnosticWax
                                 || (is_wax && case.waxup_config.wax_visual_finish));
-                        let (tint, spec, shin) = if use_wax_shade {
+                        let (tint, spec, shin) = if let Some(ct) = custom_other {
+                            (ct, 0.48, 30.0)
+                        } else if use_wax_shade {
                             ([0.90, 0.81, 0.60], 0.34, 20.0)
                         } else if st.is_adapted_to_margin {
                             ([0.97, 0.95, 0.88], 0.50, 32.0)
@@ -3973,12 +4350,20 @@ impl DesignPanelState {
                                     ),
                                 };
                                 guard.ensure_mesh_uploaded(key, *rev, crown, cmap);
+                                let custom_act = if !use_vc {
+                                    self.custom_tint_for_unit(case.tooth_number)
+                                } else {
+                                    None
+                                };
                                 let use_wax_shade = !use_vc
+                                    && custom_act.is_none()
                                     && (self.color_mode == CrownColorMode::DiagnosticWax
                                         || (active_is_waxup
                                             && case.waxup_config.wax_visual_finish
                                             && self.color_mode == CrownColorMode::Ceramic));
-                                let (tint, spec, shin) = if use_wax_shade {
+                                let (tint, spec, shin) = if let Some(ct) = custom_act {
+                                    (ct, 0.52, 34.0)
+                                } else if use_wax_shade {
                                     ([0.94, 0.86, 0.65], 0.36, 22.0)
                                 } else if self.is_adapted_to_margin {
                                     ([1.0, 0.99, 0.97], 0.58, 38.0)
@@ -4192,23 +4577,50 @@ impl DesignPanelState {
                         }
                     }
 
-                    // Esfera cursor de Morphing 3D o Pincel de Esculpido (solo si visible)
+                    // Anillo circular proyectado sobre la superficie exterior (Morphing 3D o Pincel de Esculpido)
                     if active_visible {
                         let cur_pt = self.morph_cursor_3d.or(self.hover_cursor_3d);
                         if let Some(cp) = cur_pt {
-                            let (rad, col) = match self.tool_mode {
-                                DesignToolMode::Morph => (self.morph_radius_mm * 0.36, [0.78, 0.49, 1.0]),
-                                DesignToolMode::Add => (self.brush_radius_mm * 0.36, [0.20, 0.83, 0.60]),
-                                DesignToolMode::Remove => (self.brush_radius_mm * 0.36, [0.96, 0.25, 0.37]),
-                                DesignToolMode::Smooth => (self.brush_radius_mm * 0.36, [0.22, 0.74, 0.97]),
+                            let disp_r = if self.tablet_enabled && self.tablet_state.pen_active && self.is_sculpting {
+                                self.effective_brush_params(true, self.tablet_state.effective_pressure).0
+                            } else {
+                                self.brush_radius_mm
+                            };
+                            let (ring_r, col) = match self.tool_mode {
+                                DesignToolMode::Morph => (self.morph_radius_mm, [0.78, 0.49, 1.0]),
+                                DesignToolMode::Add => (disp_r, [0.14, 0.82, 0.98]),
+                                DesignToolMode::Remove => (disp_r, [0.98, 0.30, 0.38]),
+                                DesignToolMode::Smooth => (disp_r, [0.22, 0.90, 0.56]),
                                 DesignToolMode::Transform | DesignToolMode::Connector => (0.0, [1.0, 1.0, 1.0]),
                             };
-                            if rad > 0.0 {
+                            if ring_r > 0.0 {
                                 if !guard.is_mesh_current("d4_cursor", self.cursor_rev) {
-                                    let sph = build_uv_sphere(cp, rad, 12, 16);
-                                    guard.ensure_mesh_uploaded("d4_cursor", self.cursor_rev, &sph, ColorMapKind::Solid);
+                                    let ext_col = self
+                                        .crown_ext_collider
+                                        .as_ref()
+                                        .or(self.crown_collider.as_ref());
+                                    let cam_f = self.camera.forward();
+                                    let hit_n = ext_col
+                                        .map(|ec| {
+                                            let (_, _, tn) = ec.closest_point_dist_and_tri_normal(cp);
+                                            if tn.dot(cam_f) > 0.0 { -tn } else { tn }
+                                        })
+                                        .unwrap_or(-cam_f);
+                                    let ring_mesh = CrownSculptor::build_projected_brush_ring(
+                                        cp,
+                                        hit_n,
+                                        ring_r,
+                                        ext_col,
+                                    );
+                                    guard.ensure_mesh_uploaded(
+                                        "d4_cursor",
+                                        self.cursor_rev,
+                                        &ring_mesh,
+                                        ColorMapKind::Solid,
+                                    );
                                 }
-                                let mut sp = RenderLayerSpec::solid("d4_cursor", self.cursor_rev, col, 0.38);
+                                let mut sp = RenderLayerSpec::solid("d4_cursor", self.cursor_rev, col, 0.92);
+                                sp.unlit = true;
                                 sp.clip_affected = false;
                                 layers.push(sp);
                             }
@@ -4441,6 +4853,37 @@ impl DesignPanelState {
                                 )
                                 .wrap(),
                             );
+                            let active_is_core = case
+                                .get_active_unit()
+                                .map(|u| u.is_anatomical_core())
+                                .unwrap_or(false);
+                            let active_is_cb = case
+                                .get_active_unit()
+                                .map(|u| u.is_cutback())
+                                .unwrap_or(false);
+                            if active_is_core || active_is_cb {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if active_is_core {
+                                            tr(
+                                                "★ Núcleo Anatómico: diseña aquí el contorno base; la reducción a núcleo se aplica y ajusta en 5. Diseño Libre.",
+                                                "★ Anatomical Core: design full contour here; core reduction is applied and refined in 5. Free Design.",
+                                                "★ Núcleo Anatômico: modele o contorno base aqui; a redução a núcleo é aplicada em 5. Desenho Livre.",
+                                            )
+                                        } else {
+                                            tr(
+                                                "✂ Cutback Anterior: diseña aquí la corona completa; el recorte vestibular/incisal se aplica en 5. Diseño Libre.",
+                                                "✂ Anterior Cutback: design full crown here; vestibular/incisal cutback is applied in 5. Free Design.",
+                                                "✂ Cutback Anterior: modele a coroa completa aqui; o recorte vestibular/incisal é aplicado em 5. Desenho Livre.",
+                                            )
+                                        })
+                                        .size(9.5)
+                                        .color(theme::accent_amber()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
                     });
 
@@ -4635,7 +5078,7 @@ impl DesignPanelState {
                 // Fila 2: Esculpido sin conflictos
                 ui.horizontal_wrapped(|ui| {
                     for (mode, lbl) in [
-                        (DesignToolMode::Add, tr("➕ Aumentar", "➕ Add", "➕ Adicionar")),
+                        (DesignToolMode::Add, tr("➕ Agregar", "➕ Add", "➕ Adicionar")),
                         (DesignToolMode::Remove, tr("➖ Quitar", "➖ Remove", "➖ Remover")),
                         (DesignToolMode::Smooth, tr("≈ Suavizar", "≈ Smooth", "≈ Suavizar")),
                     ] {
@@ -4740,6 +5183,15 @@ impl DesignPanelState {
                             ui.add(egui::Slider::new(&mut self.brush_strength_mm, 0.02..=0.50).show_value(false));
                             ui.label(RichText::new(format!("{:.2} mm", self.brush_strength_mm)).strong().size(10.5).color(theme::accent_emerald()));
                         });
+                        if crate::core::tablet::draw_brush_tablet_controls(
+                            ui,
+                            &self.tablet_state,
+                            self.tablet_enabled,
+                            &mut self.tablet_pressure_strength,
+                            &mut self.tablet_pressure_radius,
+                        ) {
+                            self.tablet_settings_dirty = true;
+                        }
                     }
                     DesignToolMode::Connector => {
                         if self.connectors.is_empty() || case.bridge_connectors.is_empty() {
@@ -4915,7 +5367,7 @@ impl DesignPanelState {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let can_undo = !self.undo_stack.is_empty();
-                    if ui.add_enabled(can_undo, egui::Button::new(tr("↶ Deshacer (Ctrl+Z)", "↶ Undo (Ctrl+Z)", "↶ Desfazer (Ctrl+Z)"))).clicked() {
+                    if ui.add_enabled(can_undo, egui::Button::new(tr("↺ Deshacer (Ctrl+Z)", "↺ Undo (Ctrl+Z)", "↺ Desfazer (Ctrl+Z)"))).clicked() {
                         self.undo(case, case_manager);
                     }
                     if ui.button(tr("⟲ Reiniciar", "⟲ Reset", "⟲ Redefinir")).clicked() {
@@ -5333,6 +5785,8 @@ impl DesignPanelState {
                         "Inlay"
                     } else if proc.to_lowercase().contains("onlay") {
                         "Onlay"
+                    } else if crate::core::case_manager::is_anatomical_core_str(&proc) {
+                        tr("Núcleo", "Core", "Núcleo")
                     } else if proc.to_lowercase().contains("cofia") {
                         "Cofia"
                     } else {
@@ -5412,22 +5866,59 @@ impl DesignPanelState {
                             .strong()
                             .color(theme::text_muted()),
                     );
+                    let combo_w = if self.color_mode == CrownColorMode::Custom {
+                        (ui.available_width() - 34.0).max(96.0)
+                    } else {
+                        (ui.available_width() - 4.0).max(120.0)
+                    };
                     egui::ComboBox::from_id_salt("d4_color_mode")
-                        .width((ui.available_width() - 4.0).max(120.0))
+                        .width(combo_w)
                         .selected_text(self.color_mode.label())
                         .show_ui(ui, |ui| {
                             for m in [
                                 CrownColorMode::Ceramic,
                                 CrownColorMode::DiagnosticWax,
+                                CrownColorMode::Custom,
                             ] {
                                 ui.selectable_value(&mut self.color_mode, m, m.label());
                             }
                         });
+                    if self.color_mode == CrownColorMode::Custom {
+                        let cur_preview = self
+                            .custom_tint_for_unit(case.tooth_number)
+                            .unwrap_or(self.custom_restoration_color_all);
+                        let p32 = Color32::from_rgb(
+                            (cur_preview[0] * 255.0).round() as u8,
+                            (cur_preview[1] * 255.0).round() as u8,
+                            (cur_preview[2] * 255.0).round() as u8,
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("●").size(13.0).color(p32))
+                                    .min_size(egui::vec2(24.0, 20.0)),
+                            )
+                            .on_hover_text(tr(
+                                "Abrir Menú Color personalizado",
+                                "Open Custom Color Menu",
+                                "Abrir Menu de Cor personalizado",
+                            ))
+                            .clicked()
+                        {
+                            self.custom_color_popup_open = !self.custom_color_popup_open;
+                        }
+                    }
                 });
-                if self.color_mode != prev_cmode && active_is_waxup {
-                    case.waxup_config.wax_visual_finish =
-                        self.color_mode == CrownColorMode::DiagnosticWax;
-                    let _ = case_manager.save_case(case);
+                if self.color_mode != prev_cmode {
+                    if self.color_mode == CrownColorMode::Custom {
+                        self.custom_color_popup_open = true;
+                    } else {
+                        self.custom_color_popup_open = false;
+                    }
+                    if active_is_waxup {
+                        case.waxup_config.wax_visual_finish =
+                            self.color_mode == CrownColorMode::DiagnosticWax;
+                        let _ = case_manager.save_case(case);
+                    }
                 }
 
                 ui.checkbox(&mut self.cross_section, tr("Corte Transversal 50%", "50% Cross-Section", "Corte Transversal 50%"));
@@ -5441,6 +5932,86 @@ impl DesignPanelState {
                 );
             },
         );
+
+        // ==================================================================
+        // VENTANA EMERGENTE: Menú Color Personalizado (Módulo 4)
+        // ==================================================================
+        if self.color_mode == CrownColorMode::Custom && self.custom_color_popup_open {
+            let mut open = self.custom_color_popup_open;
+            let active_fdi = case.tooth_number;
+            egui::Window::new(tr(
+                "🎨 Menú Color — Restauraciones",
+                "🎨 Color Menu — Restorations",
+                "🎨 Menu de Cor — Restaurações",
+            ))
+            .id(egui::Id::new("d4_custom_color_menu_popup"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(268.0)
+            .default_pos(egui::Pos2::new(
+                (ctx.screen_rect().right() - 570.0).max(40.0),
+                115.0,
+            ))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr("Aplicar color a:", "Apply color to:", "Aplicar cor a:"))
+                        .strong()
+                        .size(10.5)
+                        .color(theme::accent_cyan()),
+                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.custom_color_scope_all,
+                        true,
+                        tr("Todas las piezas", "All restorations", "Todas as peças"),
+                    );
+                    ui.selectable_value(
+                        &mut self.custom_color_scope_all,
+                        false,
+                        format!(
+                            "{} #{}",
+                            tr("Solo selección", "Selection only", "Só seleção"),
+                            active_fdi
+                        ),
+                    );
+                });
+                ui.separator();
+
+                let mut active_rgb = if self.custom_color_scope_all {
+                    self.custom_restoration_color_all
+                } else {
+                    self.custom_restoration_colors_per_tooth
+                        .get(&active_fdi)
+                        .copied()
+                        .unwrap_or(self.custom_restoration_color_all)
+                };
+
+                if theme::draw_dental_color_palette_controls(ui, &mut active_rgb) {
+                    if self.custom_color_scope_all {
+                        self.custom_restoration_color_all = active_rgb;
+                        self.custom_restoration_color_all_applied = true;
+                        self.custom_restoration_colors_per_tooth.clear();
+                    } else {
+                        self.custom_restoration_colors_per_tooth
+                            .insert(active_fdi, active_rgb);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(tr("↺ Restaurar colores", "↺ Reset colors", "↺ Restaurar cores"))
+                        .clicked()
+                    {
+                        self.custom_restoration_color_all = [0.96, 0.94, 0.87];
+                        self.custom_restoration_color_all_applied = false;
+                        self.custom_restoration_colors_per_tooth.clear();
+                    }
+                });
+            });
+            self.custom_color_popup_open = open;
+        }
 
         // ==================================================================
         // VENTANA FLOTANTE DER 1: Análisis Clínico Desacoplado (Proximidad / Grosores / Alcance)
@@ -5749,8 +6320,33 @@ impl DesignPanelState {
             }
         }
 
+        // Botones sutiles Undo / Redo en el centro inferior (se elevan si la barra colapsada de conectores está visible)
+        if !self.is_3shape_connector_dock_open() {
+            let has_collapsed_conn_bar =
+                self.tool_mode == DesignToolMode::Connector && !self.connectors.is_empty();
+            let d4_pill_y = if has_collapsed_conn_bar { -72.0 } else { -34.0 };
+            let (d4_undo, d4_redo) = theme::show_subtle_undo_redo_pill_offset(
+                ctx,
+                "d4_undo_redo_pill",
+                !self.undo_stack.is_empty(),
+                !self.redo_stack.is_empty(),
+                self.undo_stack.len(),
+                self.redo_stack.len(),
+                d4_pill_y,
+            );
+            if d4_undo && self.undo(case, case_manager) {
+                action = DesignAction::StatusMessage(
+                    tr("↺ Deshacer aplicado en Diseño.", "↺ Undo applied in Design.", "↺ Desfazer aplicado no Desenho.").to_string(),
+                );
+            } else if d4_redo && self.redo(case, case_manager) {
+                action = DesignAction::StatusMessage(
+                    tr("↻ Rehacer aplicado en Diseño.", "↻ Redo applied in Design.", "↻ Refazer aplicado no Desenho.").to_string(),
+                );
+            }
+        }
+
         // ==================================================================
-        // BOTÓN FLOTANTE INFERIOR DERECHO: Validar CAM y Exportar STL
+        // BOTÓN FLOTANTE INFERIOR DERECHO: Siguiente (5. Diseño Libre o Exportar STL)
         // (Cuando el dock de conectores está abierto, el botón se integra en su barra superior
         // para no superponerse nunca con "Herramientas Inteligentes".)
         // ==================================================================
@@ -5788,8 +6384,8 @@ impl DesignPanelState {
                                     "Mock-Up Fusion & STL Export  →",
                                     "Fusão Mock-Up e Exportar STL  →",
                                 )
-                            } else if case.has_bridge() {
-                                tr("Siguiente: Esculpir Puente Unido  →", "Next: Final Bridge Sculpting  →", "Próximo: Escultura Final da Ponte  →")
+                            } else if case.needs_free_design_stage() {
+                                tr("Siguiente: 5. Diseño Libre  →", "Next: 5. Free Design  →", "Próximo: 5. Desenho Livre  →")
                             } else {
                                 tr("Validar CAM y Exportar STL Final  →", "CAM Check & Export Final STL  →", "Validar CAM e Exportar STL Final  →")
                             };
@@ -7140,7 +7736,33 @@ impl DesignPanelState {
         }
     }
 
+    #[inline]
+    pub fn effective_brush_params(&self, pen_active: bool, pressure: f32) -> (f32, f32) {
+        crate::core::tablet::modulate_brush_params(
+            self.brush_radius_mm,
+            self.brush_strength_mm,
+            pen_active,
+            pressure,
+            self.tablet_pressure_strength,
+            self.tablet_pressure_radius,
+        )
+    }
+
     pub fn apply_brush_dab(&mut self, center: Vec3, case: &DentalCase) {
+        let (r, s) = self.effective_brush_params(
+            self.tablet_enabled && self.tablet_state.pen_active,
+            self.tablet_state.effective_pressure,
+        );
+        self.apply_brush_dab_with_params(center, r, s, case);
+    }
+
+    pub fn apply_brush_dab_with_params(
+        &mut self,
+        center: Vec3,
+        brush_radius_mm: f32,
+        brush_strength_mm: f32,
+        case: &DentalCase,
+    ) {
         let mode = match self.tool_mode {
             DesignToolMode::Add => SculptMode::Add,
             DesignToolMode::Remove => SculptMode::Remove,
@@ -7155,8 +7777,8 @@ impl DesignPanelState {
                 &mut crown,
                 center,
                 mode,
-                self.brush_radius_mm,
-                self.brush_strength_mm,
+                brush_radius_mm,
+                brush_strength_mm,
                 case.design_params.min_thickness_mm,
                 sc,
             );
@@ -7165,8 +7787,8 @@ impl DesignPanelState {
                 &mut crown,
                 center,
                 mode,
-                self.brush_radius_mm,
-                self.brush_strength_mm,
+                brush_radius_mm,
+                brush_strength_mm,
                 case.design_params.min_thickness_mm,
                 self.stroke_adjacency.as_deref(),
             );
@@ -7184,7 +7806,7 @@ impl DesignPanelState {
                     .as_ref()
                     .map(|col| {
                         let p = col.project_point(raw_m);
-                        if p.distance(raw_m) <= self.brush_radius_mm * 1.45 {
+                        if p.distance(raw_m) <= brush_radius_mm * 1.45 {
                             p
                         } else {
                             raw_m
@@ -7195,8 +7817,8 @@ impl DesignPanelState {
                     &mut cst.mesh,
                     snap_m,
                     mode,
-                    self.brush_radius_mm,
-                    self.brush_strength_mm,
+                    brush_radius_mm,
+                    brush_strength_mm,
                     case.design_params.min_thickness_mm,
                     &ccache,
                 );

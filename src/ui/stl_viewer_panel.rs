@@ -254,6 +254,8 @@ impl StlViewerPanelState {
         self.camera.rotate_sensitivity = settings.camera_rotate_sensitivity;
         self.camera.zoom_sensitivity = settings.camera_zoom_sensitivity;
         self.camera.invert_zoom = settings.camera_invert_zoom;
+        self.camera.nav_preset = settings.camera_nav_preset;
+        self.camera.tablet_pen_alt_nav = settings.tablet_pen_alt_navigation;
     }
 
     fn infer_role_and_style(name: &str) -> (SceneRole, [f32; 3], f32) {
@@ -269,13 +271,13 @@ impl StlViewerPanelState {
         {
             (SceneRole::Restoration, [0.96, 0.94, 0.87], 1.00)
         } else if low.contains("antag") || low.contains("upper") || low.contains("oppos") {
-            (SceneRole::Antagonist, [0.85, 0.80, 0.90], 0.55)
+            (SceneRole::Antagonist, [0.85, 0.80, 0.90], 1.00)
         } else if low.contains("cement") {
-            (SceneRole::CementSpace, [0.06, 0.78, 0.88], 0.55)
+            (SceneRole::CementSpace, [0.06, 0.78, 0.88], 1.00)
         } else if low.contains("grosor") || low.contains("thick") {
-            (SceneRole::MinThickness, [0.95, 0.60, 0.08], 0.45)
+            (SceneRole::MinThickness, [0.95, 0.60, 0.08], 1.00)
         } else if low.contains("encia") || low.contains("gingiv") || low.contains("gum") {
-            (SceneRole::ModelDie, [0.88, 0.58, 0.64], 0.85)
+            (SceneRole::ModelDie, [0.88, 0.58, 0.64], 1.00)
         } else if low.contains("modelo")
             || low.contains("mand")
             || low.contains("maxil")
@@ -284,7 +286,7 @@ impl StlViewerPanelState {
             || low.contains("lower")
             || low.contains("bite")
         {
-            (SceneRole::ModelDie, [0.91, 0.85, 0.75], 0.85)
+            (SceneRole::ModelDie, [0.91, 0.85, 0.75], 1.00)
         } else {
             (SceneRole::GenericStl, [0.96, 0.94, 0.87], 1.00)
         }
@@ -437,7 +439,7 @@ impl StlViewerPanelState {
                     role,
                     mesh,
                     item.tint,
-                    item.opacity,
+                    1.00,
                     item.visible,
                 );
                 if matches!(item.role, ImportedMeshRole::Restoration | ImportedMeshRole::Framework)
@@ -546,7 +548,7 @@ impl StlViewerPanelState {
                         SceneRole::ModelDie,
                         m,
                         [0.91, 0.85, 0.75],
-                        0.85,
+                        1.00,
                         true,
                     );
                     loaded_count += 1;
@@ -564,7 +566,7 @@ impl StlViewerPanelState {
                         SceneRole::Antagonist,
                         m,
                         [0.85, 0.80, 0.90],
-                        0.45,
+                        1.00,
                         true,
                     );
                     loaded_count += 1;
@@ -582,7 +584,7 @@ impl StlViewerPanelState {
                         SceneRole::GenericStl,
                         m,
                         [0.78, 0.84, 0.90],
-                        0.35,
+                        1.00,
                         false,
                     );
                     loaded_count += 1;
@@ -766,7 +768,7 @@ impl StlViewerPanelState {
                     SceneRole::ModelDie,
                     m,
                     [0.91, 0.85, 0.75],
-                    0.80,
+                    1.00,
                     true,
                 );
                 loaded_count += 1;
@@ -781,7 +783,7 @@ impl StlViewerPanelState {
                     SceneRole::Antagonist,
                     m,
                     [0.85, 0.80, 0.90],
-                    0.45,
+                    1.00,
                     false,
                 );
                 loaded_count += 1;
