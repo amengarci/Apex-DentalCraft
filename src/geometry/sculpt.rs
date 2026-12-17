@@ -10,6 +10,9 @@
 //!   corona ya adaptada manteniendo sellado el borde cervical.
 
 use crate::geometry::mesh::{build_orthonormal_basis, smoothstep, wendland_c2, MeshCollider, TriMeshData};
+
+/// Ancho de la franja junto al margen donde `Agregar` pasa de 0 a fuerza completa (mm).
+pub const ADD_MARGIN_GUARD_MM: f32 = 0.10;
 use glam::{Mat3, Quat, Vec2, Vec3};
 use std::sync::Arc;
 
@@ -841,8 +844,11 @@ impl CrownSculptor {
                     }
                 }
                 if has_margin_seam {
-                    let ramp_end = (rad * 0.35).clamp(0.25, 0.70);
-                    smoothstep(0.015, ramp_end, d_margin_seam[k])
+                    // Franja de protección fija y mínima junto al margen (como 3Shape, ~0.1 mm), que NO
+                    // crece con el tamaño del pincel: con una franja proporcional al radio, un pincel
+                    // grande casi no agregaba en la zona marginal y el material terminaba más arriba,
+                    // dejando el margen libre (sobre todo en márgenes ondulados de onlay total).
+                    smoothstep(0.015, ADD_MARGIN_GUARD_MM, d_margin_seam[k])
                 } else {
                     1.0
                 }
@@ -967,7 +973,16 @@ impl CrownSculptor {
                         }
 
                         let boost = (1.0 - 0.30 * (signed_h / denom_h)).clamp(0.55, 1.25);
-                        let disp = strength_mm * falloff[k] * boost + deficit_extra;
+                        // Junto al margen, el relleno hasta el grosor mínimo y la fuerza del pincel no se
+                        // suman (se toma el mayor): con la franja de protección mínima, sumarlos dejaba un
+                        // escalón abultado justo sobre el margen. Lejos del margen se suman como antes.
+                        let stroke = strength_mm * falloff[k] * boost;
+                        let sum_w = if has_margin_seam {
+                            smoothstep(0.10, 0.70, d_margin_seam[k])
+                        } else {
+                            1.0
+                        };
+                        let disp = stroke.max(deficit_extra) * (1.0 - sum_w) + (stroke + deficit_extra) * sum_w;
                         let mut disp_vec = dir * disp;
 
                         // Recortar únicamente la componente descendente hacia el margen
@@ -2600,7 +2615,15 @@ mod tests {
     /// con margen exacto en `z = 0.0 mm` (`!is_external`), intaglio interior en `r = 4.0 mm` (`!is_external`)
     /// y pared exterior editable (`is_external = true`) con grosor `min_th` sobre `z >= 0.24 mm`.
     fn build_cervical_test_crown(min_th: f32) -> TriMeshData {
+        build_cervical_test_crown_wavy(min_th, 0.0)
+    }
+
+    /// Igual que `build_cervical_test_crown`, pero con el margen ondulado ("montaña rusa", como en un
+    /// onlay total): cada columna angular se desplaza en Z `amp * (1 - cos 2θ)`, así el margen sube
+    /// y baja `2 * amp` mm alrededor del diente.
+    fn build_cervical_test_crown_wavy(min_th: f32, amp: f32) -> TriMeshData {
         let n_theta = 56usize;
+        let wave = |ang: f32| amp * (1.0 - (2.0 * ang).cos());
         let r_die = 4.0_f32;
         let int_zs: [f32; 15] = [
             0.0, 0.08, 0.16, 0.24, 0.34, 0.45, 0.60, 0.80, 1.05, 1.35, 1.70, 2.10, 2.55, 3.00, 3.45,
@@ -2618,12 +2641,12 @@ mod tests {
         for &z in &int_zs {
             for ti in 0..n_theta {
                 let ang = (ti as f32 / n_theta as f32) * std::f32::consts::TAU;
-                positions.push(Vec3::new(r_die * ang.cos(), r_die * ang.sin(), z));
+                positions.push(Vec3::new(r_die * ang.cos(), r_die * ang.sin(), z + wave(ang)));
                 is_external.push(false);
             }
         }
         let int_cap_idx = positions.len() as u32;
-        positions.push(Vec3::new(0.0, 0.0, *int_zs.last().unwrap()));
+        positions.push(Vec3::new(0.0, 0.0, *int_zs.last().unwrap() + 2.0 * amp));
         is_external.push(false);
 
         // Anillos exteriores (`is_external = true`)
@@ -2633,7 +2656,7 @@ mod tests {
             let r_ext = r_die + min_th * taper;
             for ti in 0..n_theta {
                 let ang = (ti as f32 / n_theta as f32) * std::f32::consts::TAU;
-                positions.push(Vec3::new(r_ext * ang.cos(), r_ext * ang.sin(), z));
+                positions.push(Vec3::new(r_ext * ang.cos(), r_ext * ang.sin(), z + wave(ang)));
                 is_external.push(true);
             }
         }
@@ -2700,6 +2723,68 @@ mod tests {
         mesh.is_external = is_external;
         mesh.compute_normals();
         mesh
+    }
+
+    #[test]
+    fn test_agregar_reaches_wavy_margin_with_large_brush() {
+        // Onlay total con margen en "montaña rusa" (sube y baja 2.4 mm) y pared que ya cumple el grosor
+        // mínimo (min_thickness = 0 en el trazo: sin relleno de déficit). Con pincel chico y grande,
+        // `Agregar` debe crecer también en la zona marginal, no solo más arriba dejando el margen libre.
+        let wall = 0.50_f32;
+        for (amp, rad) in [(0.0_f32, 1.2_f32), (0.0, 2.5), (1.2, 1.2), (1.2, 2.5)] {
+            let mut mesh = build_cervical_test_crown_wavy(wall, amp);
+            let before = mesh.positions.clone();
+            let cache = CrownSculptor::prepare_sculpt_cache(&mesh);
+            let seam = cache.margin_seam_grid.as_ref().expect("margin seam grid");
+            // Pincel en el flanco del margen (θ = 45°), donde el margen sube en pendiente
+            let ang = std::f32::consts::FRAC_PI_4;
+            let zc = amp * (1.0 - (2.0 * ang).cos());
+            let c = Vec3::new(4.0 * ang.cos(), 4.0 * ang.sin(), zc);
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut mesh,
+                c,
+                SculptMode::Add,
+                rad,
+                0.18,
+                0.0,
+                &cache,
+            );
+
+            let (mut near, mut n_near, mut far, mut n_far) = (0.0_f32, 0usize, 0.0_f32, 0usize);
+            for i in 0..mesh.positions.len() {
+                if !mesh.is_external[i] {
+                    assert_eq!(
+                        mesh.positions[i], before[i],
+                        "amp={amp} rad={rad}: el margen y el intaglio no se mueven"
+                    );
+                    continue;
+                }
+                let p0 = before[i];
+                if p0.distance(c) > rad * 0.6 {
+                    continue;
+                }
+                let d = seam.nearest(p0).0;
+                let p1 = mesh.positions[i];
+                let g = p1.x.hypot(p1.y) - p0.x.hypot(p0.y);
+                if (0.15..0.35).contains(&d) {
+                    near += g;
+                    n_near += 1;
+                } else if d > 0.70 {
+                    far += g;
+                    n_far += 1;
+                }
+            }
+            assert!(
+                n_near > 0 && n_far > 0,
+                "amp={amp} rad={rad}: faltan vértices de control"
+            );
+            let (near, far) = (near / n_near as f32, far / n_far as f32);
+            assert!(
+                near >= 0.8 * far,
+                "amp={amp} rad={rad}: Agregar debe llegar a la zona marginal \
+                 (0.15-0.35 mm del margen: {near:.3} mm; > 0.70 mm: {far:.3} mm)"
+            );
+        }
     }
 
     #[test]
