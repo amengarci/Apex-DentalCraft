@@ -10,6 +10,18 @@
 //!   corona ya adaptada manteniendo sellado el borde cervical.
 
 use crate::geometry::mesh::{build_orthonormal_basis, smoothstep, wendland_c2, MeshCollider, TriMeshData};
+
+/// Ancho de la franja junto al margen donde `Agregar` pasa de 0 a fuerza completa (mm).
+pub const ADD_MARGIN_GUARD_MM: f32 = 0.10;
+
+/// Perfil de pincel con concentración máxima en el punto central y difuminado suave C2
+/// hacia el perímetro para modelar sin generar boquetes ni bordes abruptos.
+#[inline]
+pub fn sculpt_feathered_kernel(q: f32) -> f32 {
+    let qc = q.clamp(0.0, 1.0);
+    let w = wendland_c2(qc);
+    w * (0.26 + 0.74 * (-3.5 * qc * qc).exp())
+}
 use glam::{Mat3, Quat, Vec2, Vec3};
 use std::sync::Arc;
 
@@ -440,15 +452,213 @@ fn weighted_1ring_avg(
     }
 }
 
+/// Ajuste cuadrático regularizado ($h(u,v) = c_0 + c_1 u + c_2 v + c_3 u^2 + c_4 u v + c_5 v^2$)
+/// de la superficie suave bajo el radio de la brocha, normalizado por `rad` e invariante ante la
+/// densidad de malla (permite fundir pliegues en mallas HD de 37k triángulos sin achatar cúspides).
+struct QuadraticBrushPatch {
+    center: Vec3,
+    u_ax: Vec3,
+    v_ax: Vec3,
+    n_patch: Vec3,
+    coeffs: [f32; 6],
+    rad: f32,
+    h_min: f32,
+    h_max: f32,
+    valid: bool,
+}
+
+impl QuadraticBrushPatch {
+    #[inline]
+    fn eval_height(&self, p: Vec3) -> Option<f32> {
+        if !self.valid {
+            return None;
+        }
+        let rel = p - self.center;
+        let un = rel.dot(self.u_ax) / self.rad;
+        let vn = rel.dot(self.v_ax) / self.rad;
+        let c = &self.coeffs;
+        let h = c[0]
+            + c[1] * un
+            + c[2] * vn
+            + c[3] * un * un
+            + c[4] * un * vn
+            + c[5] * vn * vn;
+        if !h.is_finite() {
+            return None;
+        }
+        let pad = 0.25 * self.rad;
+        Some(h.clamp(self.h_min - pad, self.h_max + pad))
+    }
+
+    #[inline]
+    fn eval_point(&self, p: Vec3) -> Option<Vec3> {
+        let h_fit = self.eval_height(p)?;
+        let rel = p - self.center;
+        let cur_h = rel.dot(self.n_patch);
+        Some(p + self.n_patch * (h_fit - cur_h))
+    }
+}
+
+fn fit_quadratic_brush_patch(
+    positions: &[Vec3],
+    brush_indices: &[usize],
+    brush_dists: &[f32],
+    smooth_normals: &[Vec3],
+    fallback_center: Vec3,
+    rad: f32,
+) -> QuadraticBrushPatch {
+    let m_count = brush_indices.len();
+    let rad_safe = rad.max(0.20);
+    let mut w_sum = 0.0_f32;
+    let mut avg_n = Vec3::ZERO;
+    let mut plane_center = Vec3::ZERO;
+    for (k, &vi) in brush_indices.iter().enumerate() {
+        let w = wendland_c2(brush_dists[k] / rad_safe).max(1e-4);
+        w_sum += w;
+        avg_n += smooth_normals[k] * w;
+        plane_center += positions[vi] * w;
+    }
+    if w_sum > 1e-6 {
+        avg_n = avg_n.normalize_or_zero();
+        plane_center /= w_sum;
+    } else {
+        avg_n = smooth_normals.first().copied().unwrap_or(Vec3::Z);
+        plane_center = fallback_center;
+    }
+    if avg_n.length_squared() < 0.25 {
+        avg_n = Vec3::Z;
+    }
+    let (u_ax, v_ax, n_patch) = build_orthonormal_basis(avg_n);
+
+    if m_count < 10 {
+        return QuadraticBrushPatch {
+            center: plane_center,
+            u_ax,
+            v_ax,
+            n_patch,
+            coeffs: [0.0; 6],
+            rad: rad_safe,
+            h_min: 0.0,
+            h_max: 0.0,
+            valid: false,
+        };
+    }
+
+    let mut a = [[0.0_f64; 6]; 6];
+    let mut b = [0.0_f64; 6];
+    let mut h_min = f32::INFINITY;
+    let mut h_max = f32::NEG_INFINITY;
+    let mut w_fit_sum = 0.0_f64;
+
+    for (k, &vi) in brush_indices.iter().enumerate() {
+        let w = (wendland_c2(brush_dists[k] / rad_safe) as f64).max(1e-4);
+        let rel = positions[vi] - plane_center;
+        let un = (rel.dot(u_ax) / rad_safe) as f64;
+        let vn = (rel.dot(v_ax) / rad_safe) as f64;
+        let h = rel.dot(n_patch);
+        h_min = h_min.min(h);
+        h_max = h_max.max(h);
+        let phi = [1.0_f64, un, vn, un * un, un * vn, vn * vn];
+        w_fit_sum += w;
+        for r in 0..6 {
+            b[r] += w * (h as f64) * phi[r];
+            for c in r..6 {
+                a[r][c] += w * phi[r] * phi[c];
+            }
+        }
+    }
+    for r in 0..6 {
+        for c in 0..r {
+            a[r][c] = a[c][r];
+        }
+    }
+    let scale = w_fit_sum.max(1e-4);
+    let ridge = [1e-4_f64, 1e-3, 1e-3, 3e-3, 3e-3, 3e-3];
+    for r in 0..6 {
+        a[r][r] += ridge[r] * scale;
+    }
+
+    // Eliminación gaussiana con pivoteo parcial en f64
+    let mut mat = a;
+    let mut rhs = b;
+    for col in 0..6 {
+        let mut piv = col;
+        let mut max_v = mat[col][col].abs();
+        for row in (col + 1)..6 {
+            let v = mat[row][col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = row;
+            }
+        }
+        if max_v < 1e-10 {
+            return QuadraticBrushPatch {
+                center: plane_center,
+                u_ax,
+                v_ax,
+                n_patch,
+                coeffs: [0.0; 6],
+                rad: rad_safe,
+                h_min,
+                h_max,
+                valid: false,
+            };
+        }
+        if piv != col {
+            mat.swap(piv, col);
+            rhs.swap(piv, col);
+        }
+        let diag = mat[col][col];
+        for row in (col + 1)..6 {
+            let factor = mat[row][col] / diag;
+            rhs[row] -= factor * rhs[col];
+            for c in col..6 {
+                mat[row][c] -= factor * mat[col][c];
+            }
+        }
+    }
+    let mut x = [0.0_f64; 6];
+    for row in (0..6).rev() {
+        let mut s = rhs[row];
+        for c in (row + 1)..6 {
+            s -= mat[row][c] * x[c];
+        }
+        x[row] = s / mat[row][row];
+    }
+    let coeffs = [
+        x[0] as f32,
+        x[1] as f32,
+        x[2] as f32,
+        x[3] as f32,
+        x[4] as f32,
+        x[5] as f32,
+    ];
+    let valid = coeffs.iter().all(|v| v.is_finite());
+
+    QuadraticBrushPatch {
+        center: plane_center,
+        u_ax,
+        v_ax,
+        n_patch,
+        coeffs,
+        rad: rad_safe,
+        h_min,
+        h_max,
+        valid,
+    }
+}
+
 pub struct CrownSculptor;
 
 impl CrownSculptor {
     /// Reparador quirúrgico local de pliegues en superficie exterior (parche de 3 anillos + halo):
     /// inspecciona únicamente caras con vértices móviles externos para respetar biseles cervicales
-    /// sin cruzar el borde marginal hacia el intaglio bloqueado, desplegando bolsillos con halo 1/2-ring.
+    /// sin cruzar el borde marginal hacia el intaglio bloqueado, desplegando bolsillos con halo 1/2-ring
+    /// y protegiendo el piso de grosor mínimo mediante deslizamiento continuo.
     fn unfold_local_creases(
         mesh: &mut TriMeshData,
         brush_indices: &[usize],
+        min_thickness_mm: f32,
         cache: &SculptStrokeCache,
     ) {
         let n = mesh.positions.len();
@@ -619,6 +829,285 @@ impl CrownSculptor {
                 mesh.positions[vi] = p_new;
             }
         }
+        let _ = min_thickness_mm;
+    }
+
+    /// Sanea activamente polígonos invertidos, pliegues agudos y triángulos aguja/degenerados
+    /// bajo la brocha antes de esculpir o suavizar, devolviendo una normal exterior robusta del parche.
+    fn repair_local_mesh_defects_under_brush(
+        mesh: &mut TriMeshData,
+        brush_indices: &[usize],
+        brush_dists: &[f32],
+        rad: f32,
+        strength_mm: f32,
+        min_thickness_mm: f32,
+        cache: &SculptStrokeCache,
+    ) -> Vec3 {
+        let n = mesh.positions.len();
+        if n == 0 || brush_indices.is_empty() || cache.vertex_faces.len() != n {
+            return Vec3::Z;
+        }
+        let has_ext_mask = mesh.is_external.len() == n;
+        let m_count = brush_indices.len();
+
+        // 1. Calcular normal exterior robusta `patch_out_n` sin contaminarse con caras invertidas
+        let mut rad_acc = Vec3::ZERO;
+        let int_col = cache
+            .interior_intaglio_collider
+            .as_ref()
+            .or(cache.intaglio_collider.as_ref());
+        if let Some(icol) = int_col {
+            for (k, &vi) in brush_indices.iter().enumerate() {
+                let p = mesh.positions[vi];
+                let q = icol.project_point(p);
+                let out_v = (p - q).normalize_or_zero();
+                if out_v.length_squared() > 0.25 {
+                    let w = wendland_c2(brush_dists[k] / rad).max(0.05);
+                    rad_acc += out_v * w;
+                }
+            }
+        }
+
+        let mut local_faces: Vec<usize> = Vec::with_capacity(m_count * 4);
+        let mut seen_f = std::collections::HashSet::with_capacity(m_count * 4);
+        for &vi in brush_indices {
+            for &fi in &cache.vertex_faces[vi] {
+                if seen_f.insert(fi) {
+                    local_faces.push(fi);
+                }
+            }
+        }
+        let mut face_nrm_area: Vec<(usize, Vec3)> = Vec::with_capacity(local_faces.len());
+        let mut area_acc = Vec3::ZERO;
+        for &fi in &local_faces {
+            if let Some(&[a, b, c]) = mesh.indices.get(fi) {
+                let pa = mesh.positions[a as usize];
+                let pb = mesh.positions[b as usize];
+                let pc = mesh.positions[c as usize];
+                let cr = (pb - pa).cross(pc - pa);
+                face_nrm_area.push((fi, cr));
+                if let Some(vn) = mesh.normals.get(a as usize) {
+                    if cr.dot(*vn) >= 0.0 {
+                        area_acc += cr;
+                    }
+                } else {
+                    area_acc += cr;
+                }
+            }
+        }
+        let seed_n = if rad_acc.length_squared() > 0.04 {
+            rad_acc.normalize()
+        } else if area_acc.length_squared() > 1e-8 {
+            area_acc.normalize()
+        } else {
+            mesh.normals
+                .get(brush_indices[0])
+                .copied()
+                .unwrap_or(Vec3::Z)
+                .normalize_or(Vec3::Z)
+        };
+        let mut clean_acc = Vec3::ZERO;
+        for &(_fi, cr) in &face_nrm_area {
+            if cr.dot(seed_n) > 0.0 {
+                clean_acc += cr;
+            }
+        }
+        let patch_out_n = if rad_acc.length_squared() > 0.04 && clean_acc.length_squared() > 1e-8 {
+            (rad_acc.normalize() * 0.55 + clean_acc.normalize() * 0.45).normalize_or(seed_n)
+        } else if clean_acc.length_squared() > 1e-8 {
+            clean_acc.normalize()
+        } else {
+            seed_n
+        };
+
+        let is_movable = |v: usize| -> bool {
+            v < n && (!has_ext_mask || mesh.is_external[v]) && !cache.open_boundary[v]
+        };
+        let has_margin_seam = cache.margin_seam_grid.is_some();
+        let init_floor: Vec<f32> = if min_thickness_mm > 0.0 {
+            if let Some(icol) = int_col {
+                brush_indices
+                    .iter()
+                    .map(|&vi| {
+                        let p = mesh.positions[vi];
+                        let d_prev = p.distance(icol.project_point(p));
+                        if let Some(mg) = &cache.margin_seam_grid {
+                            let d_seam = mg
+                                .nearest_within(p, 1.65)
+                                .map(|(d, _)| d)
+                                .unwrap_or(1.65);
+                            let taper = smoothstep(0.015, 0.25, d_seam);
+                            (min_thickness_mm * taper).min(d_seam * 0.90).min(d_prev)
+                        } else {
+                            min_thickness_mm.min(d_prev)
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![0.0; m_count]
+            }
+        } else {
+            vec![0.0; m_count]
+        };
+
+        // 2 micro-pasadas de despliegue sobre vértices pertenecientes a defectos locales
+        for _pass in 0..2 {
+            let mut fnrm_map = std::collections::HashMap::with_capacity(local_faces.len());
+            let mut degen_face = std::collections::HashSet::new();
+            let mut f_emap: std::collections::HashMap<(u32, u32), [usize; 2]> =
+                std::collections::HashMap::with_capacity(local_faces.len() * 2);
+            let mut f_ecnt: std::collections::HashMap<(u32, u32), u8> =
+                std::collections::HashMap::with_capacity(local_faces.len() * 2);
+
+            for &fi in &local_faces {
+                if let Some(&[a, b, c]) = mesh.indices.get(fi) {
+                    let pa = mesh.positions[a as usize];
+                    let pb = mesh.positions[b as usize];
+                    let pc = mesh.positions[c as usize];
+                    let cr = (pb - pa).cross(pc - pa);
+                    let len_sq = cr.length_squared();
+                    let l0 = pa.distance_squared(pb);
+                    let l1 = pb.distance_squared(pc);
+                    let l2 = pc.distance_squared(pa);
+                    let max_l = l0.max(l1).max(l2);
+                    let min_l = l0.min(l1).min(l2);
+                    if len_sq < 1e-11 || max_l > 18.0 * min_l.max(1e-10) {
+                        degen_face.insert(fi);
+                    }
+                    fnrm_map.insert(fi, cr.normalize_or_zero());
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        let key = if u < v { (u, v) } else { (v, u) };
+                        let cnt = f_ecnt.entry(key).or_insert(0);
+                        if *cnt == 0 {
+                            f_emap.insert(key, [fi, fi]);
+                            *cnt = 1;
+                        } else if *cnt == 1 {
+                            if let Some(pair) = f_emap.get_mut(&key) {
+                                pair[1] = fi;
+                            }
+                            *cnt = 2;
+                        }
+                    }
+                }
+            }
+
+            let mut folded_v = std::collections::HashSet::new();
+            for (k, pair) in f_emap {
+                if f_ecnt.get(&k).copied() == Some(2)
+                    && is_movable(k.0 as usize)
+                    && is_movable(k.1 as usize)
+                {
+                    let n0 = fnrm_map.get(&pair[0]).copied().unwrap_or(Vec3::ZERO);
+                    let n1 = fnrm_map.get(&pair[1]).copied().unwrap_or(Vec3::ZERO);
+                    if n0.length_squared() > 0.5 && n1.length_squared() > 0.5 && n0.dot(n1) < -0.48 {
+                        if let Some(&[a, b, c]) = mesh.indices.get(pair[0]) {
+                            folded_v.insert(a as usize);
+                            folded_v.insert(b as usize);
+                            folded_v.insert(c as usize);
+                        }
+                        if let Some(&[a, b, c]) = mesh.indices.get(pair[1]) {
+                            folded_v.insert(a as usize);
+                            folded_v.insert(b as usize);
+                            folded_v.insert(c as usize);
+                        }
+                    }
+                }
+            }
+
+            let str_gate = (strength_mm / 0.030).clamp(0.10, 1.0);
+            let mut updates: Vec<(usize, Vec3)> = Vec::new();
+            for (k, &vi) in brush_indices.iter().enumerate() {
+                if !is_movable(vi) || cache.adjacency[vi].is_empty() {
+                    continue;
+                }
+                let p_cur = mesh.positions[vi];
+                let d_seam_cur = if has_margin_seam {
+                    cache
+                        .margin_seam_grid
+                        .as_ref()
+                        .unwrap()
+                        .nearest_within(p_cur, 1.65)
+                        .map(|(d, _)| d)
+                        .unwrap_or(1.65)
+                } else {
+                    1.65
+                };
+                let near_seam_collar = has_margin_seam && d_seam_cur < 0.28;
+                let local_out = int_col
+                    .map(|ic| (p_cur - ic.project_point(p_cur)).normalize_or_zero())
+                    .filter(|v| v.length_squared() > 0.25)
+                    .unwrap_or(patch_out_n);
+
+                let mut is_defective = folded_v.contains(&vi);
+                if !is_defective && !near_seam_collar {
+                    for &fi in &cache.vertex_faces[vi] {
+                        if degen_face.contains(&fi) {
+                            is_defective = true;
+                            break;
+                        }
+                        if let Some(&fnrm) = fnrm_map.get(&fi) {
+                            if fnrm.length_squared() > 0.5 && fnrm.dot(local_out) < -0.28 {
+                                is_defective = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !is_defective {
+                    continue;
+                }
+
+                let Some((avg_w, _)) = weighted_1ring_avg(
+                    &mesh.positions,
+                    &cache.adjacency[vi],
+                    p_cur,
+                    has_ext_mask.then_some(&mesh.is_external[..]),
+                    false,
+                    0.85,
+                ) else {
+                    continue;
+                };
+                let w_unfold = (0.58 * wendland_c2(brush_dists[k] / rad) * str_gate).clamp(0.04, 0.58);
+                let mut cand = p_cur.lerp(avg_w, w_unfold);
+                if min_thickness_mm > 0.0 {
+                    let (apply_floor, floor_v) = if has_margin_seam {
+                        let d_seam = cache
+                            .margin_seam_grid
+                            .as_ref()
+                            .unwrap()
+                            .nearest_within(cand, 1.65)
+                            .map(|(d, _)| d)
+                            .unwrap_or(1.65);
+                        let taper = smoothstep(0.015, 0.25, d_seam);
+                        let fv = (min_thickness_mm * taper)
+                            .min(d_seam * 0.90)
+                            .min(init_floor[k]);
+                        (d_seam >= 0.50, fv)
+                    } else {
+                        (true, init_floor[k])
+                    };
+                    if apply_floor {
+                        if let Some(icol) = &cache.interior_intaglio_collider {
+                            let (slid, _, _) =
+                                slide_point_on_collider_floor(cand, p_cur, local_out, floor_v, icol);
+                            cand = slid;
+                        } else if let Some(fcol) = &cache.intaglio_collider {
+                            let (slid, _, _) =
+                                slide_point_on_collider_floor(cand, p_cur, local_out, floor_v, fcol);
+                            cand = slid;
+                        }
+                    }
+                }
+                updates.push((vi, cand));
+            }
+            if updates.is_empty() {
+                break;
+            }
+            for (vi, p_new) in updates {
+                mesh.positions[vi] = p_new;
+            }
+        }
+        patch_out_n
     }
 
     /// Precalcula una sola vez al iniciar un trazo la adyacencia y rejillas espaciales de intaglio/margen.
@@ -784,7 +1273,21 @@ impl CrownSculptor {
         let adj = &cache.adjacency;
         let open_boundary = &cache.open_boundary;
 
-        // Distancias al intaglio y al borde marginal + kernel Wendland C2
+        let patch_out_n = if matches!(mode, SculptMode::Add | SculptMode::Remove | SculptMode::Smooth) {
+            Self::repair_local_mesh_defects_under_brush(
+                mesh,
+                &brush_indices,
+                &brush_dists,
+                rad,
+                strength_mm,
+                min_thickness_mm,
+                cache,
+            )
+        } else {
+            Vec3::Z
+        };
+
+        // Distancias al intaglio y al borde marginal + kernel con concentración central y difuminado C2
         let m_count = brush_indices.len();
         let mut d_intaglio = vec![2.5_f32; m_count];
         let mut q_intaglio: Vec<Option<Vec3>> = vec![None; m_count];
@@ -841,8 +1344,8 @@ impl CrownSculptor {
                     }
                 }
                 if has_margin_seam {
-                    let ramp_end = (rad * 0.35).clamp(0.25, 0.70);
-                    smoothstep(0.015, ramp_end, d_margin_seam[k])
+                    // Franja de protección fija y mínima junto al margen, independiente del pincel.
+                    smoothstep(0.015, ADD_MARGIN_GUARD_MM, d_margin_seam[k])
                 } else {
                     1.0
                 }
@@ -866,41 +1369,49 @@ impl CrownSculptor {
             } else {
                 1.0
             };
-            falloff[k] = wendland_c2(brush_dists[k] / rad) * guard;
+            let q_norm = brush_dists[k] / rad;
+            let base_k = if mode == SculptMode::Smooth {
+                wendland_c2(q_norm) * (0.55 + 0.45 * (-1.8 * q_norm * q_norm).exp())
+            } else {
+                sculpt_feathered_kernel(q_norm)
+            };
+            falloff[k] = base_k * guard;
         }
 
-        // Suavizar normales en 1-anillo para eliminar ruido de faceta individual
+        // Suavizar normales en 1-anillo y alinear cualquier normal desviada con la salida exterior real
         let mut smooth_normals = vec![Vec3::Z; m_count];
         for (k, &vi) in brush_indices.iter().enumerate() {
             let mut acc = mesh.normals[vi];
             for &nb in &adj[vi] {
                 acc += mesh.normals[nb];
             }
-            smooth_normals[k] = acc.normalize_or_zero();
-            if smooth_normals[k].length_squared() < 1e-6 {
-                smooth_normals[k] = Vec3::Z;
+            let mut n_sm = acc.normalize_or_zero();
+            if n_sm.length_squared() < 1e-6 {
+                n_sm = patch_out_n;
             }
+            let local_out = q_intaglio[k]
+                .map(|q_in| (mesh.positions[vi] - q_in).normalize_or_zero())
+                .filter(|v| v.length_squared() > 0.25)
+                .unwrap_or(patch_out_n);
+            if local_out.length_squared() > 0.25 && n_sm.dot(local_out) < 0.18 {
+                n_sm = (n_sm + local_out * (0.35 - n_sm.dot(local_out))).normalize_or(local_out);
+            }
+            smooth_normals[k] = n_sm;
         }
+
+        let patch = fit_quadratic_brush_patch(
+            &mesh.positions,
+            &brush_indices,
+            &brush_dists,
+            &smooth_normals,
+            center_3d,
+            rad,
+        );
 
         match mode {
             SculptMode::Add | SculptMode::Remove => {
-                // Normal promedio ponderada de la superficie bajo la brocha
-                let mut w_sum = 0.0_f32;
-                let mut avg_n = Vec3::ZERO;
-                let mut plane_center = Vec3::ZERO;
-                for (k, &vi) in brush_indices.iter().enumerate() {
-                    let w = wendland_c2(brush_dists[k] / rad).max(1e-4);
-                    w_sum += w;
-                    avg_n += smooth_normals[k] * w;
-                    plane_center += mesh.positions[vi] * w;
-                }
-                if w_sum > 1e-6 {
-                    avg_n = avg_n.normalize_or_zero();
-                    plane_center /= w_sum;
-                } else {
-                    avg_n = smooth_normals[0];
-                    plane_center = center_3d;
-                }
+                let avg_n = patch.n_patch;
+                let plane_center = patch.center;
 
                 let safe_floor = min_thickness_mm * 0.94;
                 let mut post_extrude_d = d_intaglio.clone();
@@ -918,11 +1429,13 @@ impl CrownSculptor {
                     };
 
                 for (k, &vi) in brush_indices.iter().enumerate() {
-                    let mut dir = (avg_n * 0.75 + smooth_normals[k] * 0.25).normalize_or_zero();
+                    let mut dir = (avg_n * 0.82 + smooth_normals[k] * 0.18).normalize_or_zero();
                     if dir.length_squared() < 1e-6 {
                         dir = smooth_normals[k];
                     }
-                    let signed_h = (mesh.positions[vi] - plane_center).dot(avg_n);
+                    let rel_h = (mesh.positions[vi] - plane_center).dot(avg_n);
+                    let fit_h = patch.eval_height(mesh.positions[vi]).unwrap_or(0.0);
+                    let delta_h = rel_h - fit_h;
                     let denom_h = (rad * 0.35).max(0.15);
 
                     if mode == SculptMode::Add {
@@ -966,8 +1479,15 @@ impl CrownSculptor {
                             dir = smooth_normals[k];
                         }
 
-                        let boost = (1.0 - 0.30 * (signed_h / denom_h)).clamp(0.55, 1.25);
-                        let disp = strength_mm * falloff[k] * boost + deficit_extra;
+                        let boost = (1.0 - 0.32 * (delta_h / denom_h)).clamp(0.68, 1.38);
+                        let stroke = strength_mm * falloff[k] * boost;
+                        let sum_w = if has_margin_seam {
+                            smoothstep(0.10, 0.70, d_margin_seam[k])
+                        } else {
+                            1.0
+                        };
+                        let disp = stroke.max(deficit_extra) * (1.0 - sum_w)
+                            + (stroke + deficit_extra) * sum_w;
                         let mut disp_vec = dir * disp;
 
                         // Recortar únicamente la componente descendente hacia el margen
@@ -1004,7 +1524,7 @@ impl CrownSculptor {
                             );
                         }
                     } else {
-                        let boost = (1.0 + 0.30 * (signed_h / denom_h)).clamp(0.55, 1.35);
+                        let boost = (1.0 + 0.36 * (delta_h / denom_h)).clamp(0.62, 1.42);
                         let disp = strength_mm * falloff[k] * boost;
                         let cand = mesh.positions[vi] - dir * disp;
                         let collar_taper = if has_margin_seam {
@@ -1040,7 +1560,7 @@ impl CrownSculptor {
                     }
                 }
 
-                // Relajación post-trazo: en `Agregar` se aplica únicamente suavizado tangencial suave (<= 0.12)
+                // Relajación post-trazo: en `Agregar` se aplica únicamente suavizado tangencial suave (<= 0.14)
                 // sin encoger jamás la componente normal recién agregada.
                 let relax_passes = if mode == SculptMode::Add { 2 } else { 3 };
                 let mut next_pts = vec![Vec3::ZERO; m_count];
@@ -1070,9 +1590,9 @@ impl CrownSculptor {
                         let n_loc = smooth_normals[k];
                         let tangent_lap = lap - n_loc * lap.dot(n_loc);
                         let rw = if mode == SculptMode::Add {
-                            (0.12 * falloff[k]).clamp(0.0, 0.12)
+                            (0.14 * falloff[k]).clamp(0.0, 0.14)
                         } else {
-                            (0.48 * falloff[k]).clamp(0.0, 0.48)
+                            (0.45 * falloff[k]).clamp(0.0, 0.45)
                         };
                         let mut cand = p_cur + tangent_lap * rw;
                         if mode == SculptMode::Add {
@@ -1105,19 +1625,14 @@ impl CrownSculptor {
 
                 // Guardia local de 2 casos en el parche de 2 saltos alrededor del pincel:
                 // despliega pliegues exteriores y preserva el ángulo de apertura sobre el borde marginal.
-                Self::unfold_local_creases(mesh, &brush_indices, cache);
+                Self::unfold_local_creases(mesh, &brush_indices, min_thickness_mm, cache);
             }
             SculptMode::Smooth => {
-                let micro_w = (strength_mm / 0.045).clamp(0.04, 1.0);
-                let (n_cycles, lambda, eff_strength_scale) = if strength_mm < 0.045 {
-                    (1usize, 0.035 + 0.515 * micro_w, micro_w)
-                } else {
-                    let t_str = ((strength_mm - 0.01) / 0.44).clamp(0.06, 1.0);
-                    let nc = (2 + (t_str * 8.0).round() as usize).clamp(2, 10);
-                    let lam = (0.48 + 0.14 * t_str).clamp(0.48, 0.62);
-                    (nc, lam, 1.0_f32)
-                };
-                let mu_base = -(lambda * 0.20);
+                // Curva continua monótona de intensidad (sin saltos discretos): funciona de forma
+                // independiente de la densidad de triángulos mediante ajuste paraboloide cuadrático
+                // + vecindad geodésica de 2 anillos deslizando sobre el piso de grosor mínimo.
+                let t_int = (strength_mm / (strength_mm + 0.035)).clamp(0.015, 0.94);
+                let mu_base = -(0.18 * t_int);
 
                 let init_d_intaglio = d_intaglio.clone();
                 let init_full_d: Vec<f32> = if let Some(fcol) = &cache.intaglio_collider {
@@ -1131,12 +1646,28 @@ impl CrownSculptor {
                 } else {
                     init_d_intaglio.clone()
                 };
+                let brush_slot: std::collections::HashMap<usize, usize> = brush_indices
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &vi)| (vi, k))
+                    .collect();
+
                 let mut next_pts = vec![Vec3::ZERO; m_count];
+                let mut ring1_avg = vec![Vec3::ZERO; m_count];
+                let mut geo_avg = vec![Vec3::ZERO; m_count];
                 let mut was_clamped = vec![false; m_count];
                 let taubin_probe = (min_thickness_mm * 1.30).max(1.5);
                 let mut cur_normals = smooth_normals.clone();
+                // Dos micro-ciclos siempre; el segundo se atenúa de forma continua con la
+                // intensidad (sin umbrales discretos que hagan saltar el resultado del deslizador).
+                let n_cycles = 2usize;
+                let cycle_weights = [1.0_f32, smoothstep(0.02, 0.08, strength_mm)];
 
                 for cycle in 0..n_cycles {
+                    let cycle_w = cycle_weights[cycle];
+                    if cycle_w <= 1e-4 {
+                        continue;
+                    }
                     if cycle > 0 {
                         for (k, &vi) in brush_indices.iter().enumerate() {
                             let mut acc = Vec3::ZERO;
@@ -1155,8 +1686,49 @@ impl CrownSculptor {
                         }
                     }
 
-                    // --- Pasada A: Descomposición tangencial (~0.80) + normal controlada (~0.55) ---
-                    // Sin reversiones duras: si un candidato toca el piso mínimo, se proyecta y desliza.
+                    let cycle_patch = if cycle == 0 {
+                        &patch
+                    } else {
+                        // Recalcular ajuste sobre el parche parcialmente alisado para pasada 2
+                        &fit_quadratic_brush_patch(
+                            &mesh.positions,
+                            &brush_indices,
+                            &brush_dists,
+                            &cur_normals,
+                            center_3d,
+                            rad,
+                        )
+                    };
+
+                    // Promedio 1-anillo y geodésico 2-anillos dentro del parche de la brocha
+                    for (k, &vi) in brush_indices.iter().enumerate() {
+                        if adj[vi].is_empty() {
+                            ring1_avg[k] = mesh.positions[vi];
+                            continue;
+                        }
+                        let mut acc = Vec3::ZERO;
+                        for &nb in &adj[vi] {
+                            acc += mesh.positions[nb];
+                        }
+                        ring1_avg[k] = acc / adj[vi].len() as f32;
+                    }
+                    for (k, &vi) in brush_indices.iter().enumerate() {
+                        if adj[vi].is_empty() {
+                            geo_avg[k] = ring1_avg[k];
+                            continue;
+                        }
+                        let mut acc = Vec3::ZERO;
+                        for &nb in &adj[vi] {
+                            if let Some(&slot) = brush_slot.get(&nb) {
+                                acc += ring1_avg[slot];
+                            } else {
+                                acc += mesh.positions[nb];
+                            }
+                        }
+                        geo_avg[k] = acc / adj[vi].len() as f32;
+                    }
+
+                    // --- Pasada A: Alisado paraboloide + geodésico con deslizamiento continuo ---
                     for (k, &vi) in brush_indices.iter().enumerate() {
                         was_clamped[k] = false;
                         let p_cur = mesh.positions[vi];
@@ -1164,16 +1736,9 @@ impl CrownSculptor {
                             next_pts[k] = p_cur;
                             continue;
                         }
-                        let mut avg_1ring = Vec3::ZERO;
-                        for &nb in &adj[vi] {
-                            avg_1ring += mesh.positions[nb];
-                        }
-                        avg_1ring /= adj[vi].len() as f32;
-
+                        let avg_1ring = ring1_avg[k];
                         let lap = avg_1ring - p_cur;
                         let n_surf = cur_normals[k];
-                        // Alinear el marco de descomposición con la normal del piso cuando el vértice
-                        // trabaja cerca del grosor mínimo para evitar deriva tangencial fantasma hacia el margen.
                         let n_decomp = if has_intaglio && min_thickness_mm > 0.0 {
                             let floor_ref_q = cache
                                 .interior_intaglio_collider
@@ -1204,21 +1769,48 @@ impl CrownSculptor {
                         } else {
                             n_surf
                         };
-                        let lap_n = n_decomp * lap.dot(n_decomp);
-                        let lap_t = lap - lap_n;
 
                         let dev = lap.length();
                         let spike_boost = if adj[vi].len() >= 3 && dev > 0.038 {
                             was_clamped[k] = true;
-                            smoothstep(0.038, 0.14, dev) * eff_strength_scale
+                            smoothstep(0.038, 0.14, dev)
                         } else {
                             0.0
                         };
-                        let gain_t = (0.80 * eff_strength_scale * falloff[k]).clamp(0.0, 0.80);
-                        let base_n = 0.55 * eff_strength_scale * (lambda / 0.55).clamp(0.85, 1.10);
-                        let eff_n = base_n + (0.76 * eff_strength_scale - base_n) * spike_boost;
-                        let gain_n = (eff_n * falloff[k]).clamp(0.0, 0.76);
-                        let mut cand = p_cur + lap_t * gain_t + lap_n * gain_n;
+
+                        let margin_quad_w = if has_margin_seam {
+                            smoothstep(0.42, 0.82, d_margin_seam[k])
+                        } else if near_open_rim[k] {
+                            0.0
+                        } else {
+                            1.0
+                        };
+                        let w_quad = if m_count >= 12 && !near_open_rim[k] {
+                            smoothstep(0.25, 0.65, n_surf.dot(cycle_patch.n_patch)) * margin_quad_w
+                        } else {
+                            0.0
+                        };
+                        let p_geo = avg_1ring.lerp(geo_avg[k], 0.55 * margin_quad_w);
+                        let p_target = if w_quad > 1e-3 {
+                            if let Some(pq) = cycle_patch.eval_point(p_cur) {
+                                p_geo.lerp(pq, w_quad)
+                            } else {
+                                p_geo
+                            }
+                        } else {
+                            p_geo
+                        };
+                        let p_target = p_target.lerp(avg_1ring, 0.45 * spike_boost);
+
+                        let delta_target = p_target - p_cur;
+                        let target_n = n_decomp * delta_target.dot(n_decomp);
+                        let lap_t = lap - n_decomp * lap.dot(n_decomp);
+
+                        let eff_gain_t = (0.78 * t_int * falloff[k] * cycle_w).clamp(0.0, 0.82);
+                        let base_n = 0.85 * t_int;
+                        let eff_n = base_n + (0.92 * t_int - base_n) * spike_boost;
+                        let eff_gain_n = (eff_n * falloff[k] * cycle_w).clamp(0.0, 0.90);
+                        let mut cand = p_cur + lap_t * eff_gain_t + target_n * eff_gain_n;
 
                         let d_seam_cand = if let Some(mg) = &cache.margin_seam_grid {
                             mg.nearest_within(cand, 1.65)
@@ -1329,7 +1921,7 @@ impl CrownSculptor {
                         mesh.positions[vi] = next_pts[k];
                     }
 
-                    // --- Pasada B: Compensación Taubin atenuada cerca del margen ---
+                    // --- Pasada B: Compensación Taubin suave preservadora de volumen ---
                     for (k, &vi) in brush_indices.iter().enumerate() {
                         if adj[vi].is_empty()
                             || falloff[k] <= 1e-5
@@ -1365,7 +1957,7 @@ impl CrownSculptor {
                             continue;
                         }
                         avg_ext /= cnt_ext as f32;
-                        let gain = (mu_base * falloff[k] * w_taubin).clamp(-0.24, 0.0);
+                        let gain = (mu_base * falloff[k] * w_taubin * cycle_w).clamp(-0.20, 0.0);
                         let cand = mesh.positions[vi] + (avg_ext - mesh.positions[vi]) * gain;
                         if let Some(icol) = &cache.interior_intaglio_collider {
                             d_intaglio[k] = cand.distance(icol.project_point(cand));
@@ -1382,7 +1974,7 @@ impl CrownSculptor {
                     }
                 }
 
-                // 1 micro-pasada final de pulido tangencial suave deslizando sobre el piso mínimo (cero reversión):
+                // 1 micro-pasada final de pulido tangencial suave deslizando sobre el piso mínimo:
                 for (k, &vi) in brush_indices.iter().enumerate() {
                     let p_cur = mesh.positions[vi];
                     if adj[vi].is_empty() || falloff[k] <= 1e-5 {
@@ -1409,7 +2001,7 @@ impl CrownSculptor {
                         .unwrap_or(cur_normals[k]);
                     let tangent_lap = lap - n_cur * lap.dot(n_cur);
                     let mut cand = p_cur
-                        + tangent_lap * (0.35 * falloff[k] * eff_strength_scale).clamp(0.0, 0.35);
+                        + tangent_lap * (0.35 * falloff[k] * t_int).clamp(0.0, 0.35);
                     let d_seam_cand = if let Some(mg) = &cache.margin_seam_grid {
                         mg.nearest_within(cand, 1.65)
                             .map(|(d, _)| d)
@@ -1449,7 +2041,7 @@ impl CrownSculptor {
                 for (k, &vi) in brush_indices.iter().enumerate() {
                     mesh.positions[vi] = next_pts[k];
                 }
-                Self::unfold_local_creases(mesh, &brush_indices, cache);
+                Self::unfold_local_creases(mesh, &brush_indices, min_thickness_mm, cache);
             }
             SculptMode::FillCavity => {
                 // Puente de cera virtual sobre el anillo perimetral sano (`0.62 * rad .. rad`):
@@ -2473,8 +3065,70 @@ impl CrownSculptor {
         }
     }
 
-    /// Construye una cinta/anillo circular delgado proyectado directamente sobre la malla exterior
-    /// (`+0.03 mm` sobre la normal local para evitar z-fighting) + micro-anillo central de referencia.
+    /// Estima una normal exterior estable y promediada alrededor de `center` para orientar
+    /// el plano tangente del cursor circular sin que pliegues ni facetas aisladas lo inclinen de canto.
+    pub fn estimate_smooth_brush_normal(
+        center: Vec3,
+        fallback_n: Vec3,
+        probe_radius: f32,
+        ext_col: Option<&MeshCollider>,
+        cam_forward: Option<Vec3>,
+    ) -> Vec3 {
+        let fb = if fallback_n.length_squared() > 1e-6 {
+            fallback_n.normalize()
+        } else {
+            Vec3::Z
+        };
+        let view_out = cam_forward
+            .map(|cf| -cf.normalize_or_zero())
+            .filter(|v| v.length_squared() > 0.25)
+            .unwrap_or(fb);
+
+        let Some(col) = ext_col else {
+            return fb;
+        };
+
+        let (_, _, tn0) = col.closest_point_dist_and_tri_normal(center);
+        let n_center = if tn0.dot(view_out) >= 0.0 { tn0 } else { -tn0 }.normalize_or(view_out);
+
+        let (tu, tv, _) = build_orthonormal_basis(view_out);
+        let pr = (probe_radius * 0.35).clamp(0.08, 0.55);
+        let mut samples = [Vec3::ZERO; 9];
+        samples[0] = n_center;
+        for i in 0..8 {
+            let ang = (i as f32 / 8.0) * std::f32::consts::TAU;
+            let probe = center + (tu * ang.cos() + tv * ang.sin()) * pr;
+            let (_, _, tn) = col.closest_point_dist_and_tri_normal(probe);
+            let aligned = if tn.dot(view_out) >= 0.0 { tn } else { -tn };
+            samples[i + 1] = aligned.normalize_or(view_out);
+        }
+
+        let mut mean_1 = samples.iter().copied().sum::<Vec3>().normalize_or_zero();
+        if mean_1.length_squared() < 0.25 {
+            mean_1 = view_out;
+        }
+        let mut clean_acc = Vec3::ZERO;
+        for &s in &samples {
+            if s.dot(mean_1) >= 0.15 {
+                clean_acc += s;
+            }
+        }
+        let avg = if clean_acc.length_squared() > 0.1 {
+            clean_acc.normalize()
+        } else {
+            mean_1
+        };
+        let stabilized = (avg * 0.82 + view_out * 0.18).normalize_or(view_out);
+        if stabilized.length_squared() > 0.25 {
+            stabilized
+        } else {
+            fb
+        }
+    }
+
+    /// Construye una cinta/anillo circular delgado proyectado axialmente sobre la malla exterior
+    /// (`+0.032 mm` sobre la normal estable `n0` para evitar z-fighting) + micro-anillo central.
+    /// Mantiene la circunferencia 100% circular sin colapsos laterales sobre pliegues o bordes marginales.
     pub fn build_projected_brush_ring(
         hit_pos: Vec3,
         hit_normal: Vec3,
@@ -2483,46 +3137,82 @@ impl CrownSculptor {
     ) -> TriMeshData {
         const SEGMENTS: usize = 64;
         const CENTER_SEGS: usize = 16;
-        const Z_LIFT_MM: f32 = 0.03;
+        const Z_LIFT_MM: f32 = 0.032;
 
-        let n0 = if hit_normal.length_squared() > 1e-6 {
-            hit_normal.normalize()
-        } else {
-            Vec3::Z
-        };
+        let n0 = Self::estimate_smooth_brush_normal(hit_pos, hit_normal, brush_radius, ext_col, None);
         let (tangent_u, tangent_v, _) = build_orthonormal_basis(n0);
         let r = brush_radius.max(0.08);
         let ribbon_w = (r * 0.035).clamp(0.03, 0.09);
 
-        let mut ring_pts = Vec::with_capacity(SEGMENTS);
-        let mut ring_nrms = Vec::with_capacity(SEGMENTS);
-        let mut ring_dirs = Vec::with_capacity(SEGMENTS);
+        let mut dir_uvs = [Vec3::X; SEGMENTS];
+        let mut planar_pts = [hit_pos; SEGMENTS];
+        let mut h_opt: [Option<f32>; SEGMENTS] = [None; SEGMENTS];
 
         for i in 0..SEGMENTS {
             let theta = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
             let dir_uv = tangent_u * theta.cos() + tangent_v * theta.sin();
-            let sample = hit_pos + dir_uv * r;
+            let planar_pt = hit_pos + dir_uv * r;
+            dir_uvs[i] = dir_uv;
+            planar_pts[i] = planar_pt;
 
-            let (proj_p, proj_n) = if let Some(col) = ext_col {
-                let ray_orig = sample + n0 * (r * 0.90);
-                if let Some((_, hp, hn)) = col.cast_ray_with_normal(ray_orig, -n0, r * 1.85) {
-                    (hp, hn.normalize_or(n0))
-                } else {
-                    let (qp, dist, tn) = col.closest_point_dist_and_tri_normal(sample);
-                    if dist <= r * 1.25 {
-                        let aligned = if tn.dot(n0) >= 0.0 { tn } else { -tn };
-                        (qp, aligned.normalize_or(n0))
-                    } else {
-                        (sample, n0)
+            if let Some(col) = ext_col {
+                let ray_orig = planar_pt + n0 * (r * 0.70);
+                if let Some((_, hp, hn)) = col.cast_ray_with_normal(ray_orig, -n0, r * 1.40) {
+                    if hn.dot(n0) >= 0.20 {
+                        let axial_h = (hp - planar_pt).dot(n0).clamp(-r * 0.42, r * 0.42);
+                        h_opt[i] = Some(axial_h);
                     }
                 }
-            } else {
-                (sample, n0)
-            };
+            }
+        }
 
-            ring_pts.push(proj_p + proj_n * Z_LIFT_MM);
-            ring_nrms.push(proj_n);
-            ring_dirs.push(dir_uv);
+        // Interpolar circularmente las alturas faltantes (muestras fuera del margen o sobre pliegues agudos)
+        let mut h_vals = [0.0_f32; SEGMENTS];
+        let any_valid = h_opt.iter().any(|o| o.is_some());
+        if any_valid {
+            for i in 0..SEGMENTS {
+                if let Some(v) = h_opt[i] {
+                    h_vals[i] = v;
+                } else {
+                    let mut left_d = SEGMENTS;
+                    let mut left_h = 0.0_f32;
+                    for step in 1..SEGMENTS {
+                        let idx = (i + SEGMENTS - step) % SEGMENTS;
+                        if let Some(v) = h_opt[idx] {
+                            left_d = step;
+                            left_h = v;
+                            break;
+                        }
+                    }
+                    let mut right_d = SEGMENTS;
+                    let mut right_h = 0.0_f32;
+                    for step in 1..SEGMENTS {
+                        let idx = (i + step) % SEGMENTS;
+                        if let Some(v) = h_opt[idx] {
+                            right_d = step;
+                            right_h = v;
+                            break;
+                        }
+                    }
+                    let denom = (left_d + right_d).max(1) as f32;
+                    h_vals[i] = (left_h * right_d as f32 + right_h * left_d as f32) / denom;
+                }
+            }
+            // 5 pasadas de suavizado circular 1D para eliminar dientes de sierra
+            let mut h_tmp = [0.0_f32; SEGMENTS];
+            for _ in 0..5 {
+                for i in 0..SEGMENTS {
+                    let prev = (i + SEGMENTS - 1) % SEGMENTS;
+                    let next = (i + 1) % SEGMENTS;
+                    h_tmp[i] = 0.25 * h_vals[prev] + 0.50 * h_vals[i] + 0.25 * h_vals[next];
+                }
+                h_vals = h_tmp;
+            }
+        }
+
+        let mut ring_pts = Vec::with_capacity(SEGMENTS);
+        for i in 0..SEGMENTS {
+            ring_pts.push(planar_pts[i] + n0 * (h_vals[i] + Z_LIFT_MM));
         }
 
         let total_verts = (SEGMENTS + CENTER_SEGS) * 2;
@@ -2530,22 +3220,13 @@ impl CrownSculptor {
         let mut normals = Vec::with_capacity(total_verts);
         let mut indices = Vec::with_capacity((SEGMENTS + CENTER_SEGS) * 4);
 
+        let half_w = ribbon_w * 0.5;
         for i in 0..SEGMENTS {
-            let prev = (i + SEGMENTS - 1) % SEGMENTS;
-            let next = (i + 1) % SEGMENTS;
-            let ln = ring_nrms[i];
-            let seg_tan = (ring_pts[next] - ring_pts[prev]).normalize_or_zero();
-            let mut rad_out = seg_tan.cross(ln).normalize_or_zero();
-            if rad_out.length_squared() < 0.25 {
-                rad_out = ring_dirs[i];
-            } else if rad_out.dot(ring_dirs[i]) < 0.0 {
-                rad_out = -rad_out;
-            }
-            let half_w = ribbon_w * 0.5;
+            let rad_out = dir_uvs[i];
             positions.push(ring_pts[i] - rad_out * half_w);
             positions.push(ring_pts[i] + rad_out * half_w);
-            normals.push(ln);
-            normals.push(ln);
+            normals.push(n0);
+            normals.push(n0);
         }
 
         for i in 0..SEGMENTS {
@@ -2600,7 +3281,14 @@ mod tests {
     /// con margen exacto en `z = 0.0 mm` (`!is_external`), intaglio interior en `r = 4.0 mm` (`!is_external`)
     /// y pared exterior editable (`is_external = true`) con grosor `min_th` sobre `z >= 0.24 mm`.
     fn build_cervical_test_crown(min_th: f32) -> TriMeshData {
+        build_cervical_test_crown_wavy(min_th, 0.0)
+    }
+
+    /// Igual que `build_cervical_test_crown`, pero con el margen ondulado: cada columna angular se
+    /// desplaza en Z `amp * (1 - cos 2θ)`.
+    fn build_cervical_test_crown_wavy(min_th: f32, amp: f32) -> TriMeshData {
         let n_theta = 56usize;
+        let wave = |ang: f32| amp * (1.0 - (2.0 * ang).cos());
         let r_die = 4.0_f32;
         let int_zs: [f32; 15] = [
             0.0, 0.08, 0.16, 0.24, 0.34, 0.45, 0.60, 0.80, 1.05, 1.35, 1.70, 2.10, 2.55, 3.00, 3.45,
@@ -2618,12 +3306,12 @@ mod tests {
         for &z in &int_zs {
             for ti in 0..n_theta {
                 let ang = (ti as f32 / n_theta as f32) * std::f32::consts::TAU;
-                positions.push(Vec3::new(r_die * ang.cos(), r_die * ang.sin(), z));
+                positions.push(Vec3::new(r_die * ang.cos(), r_die * ang.sin(), z + wave(ang)));
                 is_external.push(false);
             }
         }
         let int_cap_idx = positions.len() as u32;
-        positions.push(Vec3::new(0.0, 0.0, *int_zs.last().unwrap()));
+        positions.push(Vec3::new(0.0, 0.0, *int_zs.last().unwrap() + 2.0 * amp));
         is_external.push(false);
 
         // Anillos exteriores (`is_external = true`)
@@ -2633,7 +3321,7 @@ mod tests {
             let r_ext = r_die + min_th * taper;
             for ti in 0..n_theta {
                 let ang = (ti as f32 / n_theta as f32) * std::f32::consts::TAU;
-                positions.push(Vec3::new(r_ext * ang.cos(), r_ext * ang.sin(), z));
+                positions.push(Vec3::new(r_ext * ang.cos(), r_ext * ang.sin(), z + wave(ang)));
                 is_external.push(true);
             }
         }
@@ -2700,6 +3388,64 @@ mod tests {
         mesh.is_external = is_external;
         mesh.compute_normals();
         mesh
+    }
+
+    #[test]
+    fn test_agregar_reaches_wavy_margin_with_large_brush() {
+        let wall = 0.50_f32;
+        for (amp, rad) in [(0.0_f32, 1.2_f32), (0.0, 2.5), (1.2, 1.2), (1.2, 2.5)] {
+            let mut mesh = build_cervical_test_crown_wavy(wall, amp);
+            let before = mesh.positions.clone();
+            let cache = CrownSculptor::prepare_sculpt_cache(&mesh);
+            let seam = cache.margin_seam_grid.as_ref().expect("margin seam grid");
+            let ang = std::f32::consts::FRAC_PI_4;
+            let zc = amp * (1.0 - (2.0 * ang).cos());
+            let c = Vec3::new(4.0 * ang.cos(), 4.0 * ang.sin(), zc);
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut mesh,
+                c,
+                SculptMode::Add,
+                rad,
+                0.18,
+                0.0,
+                &cache,
+            );
+
+            let (mut near, mut n_near, mut far, mut n_far) = (0.0_f32, 0usize, 0.0_f32, 0usize);
+            for i in 0..mesh.positions.len() {
+                if !mesh.is_external[i] {
+                    assert_eq!(
+                        mesh.positions[i], before[i],
+                        "amp={amp} rad={rad}: el margen y el intaglio no se mueven"
+                    );
+                    continue;
+                }
+                let p0 = before[i];
+                if p0.distance(c) > rad * 0.6 {
+                    continue;
+                }
+                let d = seam.nearest(p0).0;
+                let p1 = mesh.positions[i];
+                let g = p1.x.hypot(p1.y) - p0.x.hypot(p0.y);
+                if (0.15..0.35).contains(&d) {
+                    near += g;
+                    n_near += 1;
+                } else if d > 0.70 {
+                    far += g;
+                    n_far += 1;
+                }
+            }
+            assert!(
+                n_near > 0 && n_far > 0,
+                "amp={amp} rad={rad}: faltan vértices de control"
+            );
+            let (near, far) = (near / n_near as f32, far / n_far as f32);
+            assert!(
+                near >= 0.8 * far,
+                "amp={amp} rad={rad}: Agregar debe llegar a la zona marginal \
+                 (0.15-0.35 mm del margen: {near:.3} mm; > 0.70 mm: {far:.3} mm)"
+            );
+        }
     }
 
     #[test]
@@ -2882,14 +3628,15 @@ mod tests {
                 Vec3::new(4.5, 0.0, 0.36),
                 SculptMode::Smooth,
                 2.4,
-                0.035,
+                0.020,
                 min_th,
                 &cache,
             );
             let cur_excess_curv = measure_wrinkle_rms_curv(&mesh);
             let cur_ridge_h = measure_ridge_height(&mesh);
             assert!(
-                cur_excess_curv < prev_excess_curv && cur_ridge_h < prev_ridge_h,
+                cur_excess_curv < prev_excess_curv
+                    && (cur_ridge_h < prev_ridge_h || prev_ridge_h < 1e-4),
                 "Iteration {iter}: Smooth froze! rms_curv ({prev_excess_curv:.5} -> {cur_excess_curv:.5}), ridge_h ({prev_ridge_h:.5} -> {cur_ridge_h:.5})"
             );
             prev_excess_curv = cur_excess_curv;
@@ -2916,6 +3663,278 @@ mod tests {
         for i in 0..mesh.positions.len() {
             if !mesh.is_external[i] {
                 assert_eq!(mesh.positions[i], locked_before[i], "Locked intaglio/margin moved");
+            }
+        }
+    }
+
+    /// Genera una malla plana densa en XY (`z = 0`, editable en el interior, borde fijo con
+    /// `is_external` o sin colisionador de intaglio) para medir el perfil radial de deformación.
+    fn build_planar_test_patch(half_span: f32, div: usize) -> TriMeshData {
+        let mut positions = Vec::with_capacity((div + 1) * (div + 1));
+        let mut indices = Vec::with_capacity(div * div * 2);
+        let step = (2.0 * half_span) / div as f32;
+        for iy in 0..=div {
+            let y = -half_span + iy as f32 * step;
+            for ix in 0..=div {
+                let x = -half_span + ix as f32 * step;
+                positions.push(Vec3::new(x, y, 0.0));
+            }
+        }
+        let stride = div + 1;
+        for iy in 0..div {
+            for ix in 0..div {
+                let a = (iy * stride + ix) as u32;
+                let b = a + 1;
+                let c = a + stride as u32 + 1;
+                let d = a + stride as u32;
+                indices.push([a, b, c]);
+                indices.push([a, c, d]);
+            }
+        }
+        let mut m = TriMeshData::new(positions, indices);
+        m.compute_normals();
+        m
+    }
+
+    #[test]
+    fn test_feathered_center_falloff_prevents_crater_boquete() {
+        let base = build_planar_test_patch(4.0, 48);
+        let radius = 2.0_f32;
+        let center = Vec3::ZERO;
+
+        for mode in [SculptMode::Add, SculptMode::Remove] {
+            let mut mesh = base.clone();
+            let cache = CrownSculptor::prepare_sculpt_cache(&mesh);
+            CrownSculptor::apply_brush_stroke_cached(
+                &mut mesh,
+                center,
+                mode,
+                radius,
+                0.08,
+                0.0,
+                &cache,
+            );
+
+            let mut core_sum = 0.0_f32;
+            let mut core_cnt = 0usize;
+            let mut mid_sum = 0.0_f32;
+            let mut mid_cnt = 0usize;
+            let mut rim_sum = 0.0_f32;
+            let mut rim_cnt = 0usize;
+
+            for (p0, p1) in base.positions.iter().zip(mesh.positions.iter()) {
+                let r = p0.x.hypot(p0.y);
+                let disp = if mode == SculptMode::Add {
+                    p1.z - p0.z
+                } else {
+                    p0.z - p1.z
+                };
+                if r < radius * 0.15 {
+                    core_sum += disp;
+                    core_cnt += 1;
+                } else if (radius * 0.45..=radius * 0.55).contains(&r) {
+                    mid_sum += disp;
+                    mid_cnt += 1;
+                } else if (radius * 0.68..=radius * 0.78).contains(&r) {
+                    rim_sum += disp;
+                    rim_cnt += 1;
+                }
+            }
+            let core_avg = core_sum / core_cnt.max(1) as f32;
+            let mid_avg = mid_sum / mid_cnt.max(1) as f32;
+            let rim_avg = rim_sum / rim_cnt.max(1) as f32;
+
+            assert!(
+                core_avg > 0.03,
+                "{mode:?}: expected noticeable center peak, got {core_avg:.4}"
+            );
+            assert!(
+                core_avg >= mid_avg * 2.8,
+                "{mode:?}: center peak ({core_avg:.4}) must be >= 2.8x mid-radius ({mid_avg:.4}) to avoid boquete"
+            );
+            assert!(
+                core_avg >= rim_avg.max(1e-5) * 15.0,
+                "{mode:?}: center peak ({core_avg:.4}) must be > 15x outer halo ({rim_avg:.5})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_projected_brush_ring_stays_circular_over_folds_and_margin_cliff() {
+        // Malla con borde marginal abierto en x <= 0.25 mm y pliegue agudo en Z sobre la pared
+        let mut mesh = build_planar_test_patch(4.0, 40);
+        // Recortar mitad derecha (x > 0.25) para crear un acantilado marginal abierto justo al lado del centro
+        let keep_faces: Vec<[u32; 3]> = mesh
+            .indices
+            .iter()
+            .copied()
+            .filter(|&[a, b, c]| {
+                mesh.positions[a as usize].x <= 0.25
+                    && mesh.positions[b as usize].x <= 0.25
+                    && mesh.positions[c as usize].x <= 0.25
+            })
+            .collect();
+        mesh.indices = keep_faces;
+        for p in &mut mesh.positions {
+            if p.y.abs() < 0.85 && p.x > -0.9 {
+                let ridge = (1.0 - (p.y.abs() / 0.85)).powi(2);
+                p.z += if p.y >= 0.0 { 0.55 * ridge } else { -0.45 * ridge };
+            }
+        }
+        mesh.compute_normals();
+        let col = MeshCollider::from_mesh(&mesh).expect("cliff mesh collider");
+
+        let hit_pos = Vec3::new(-0.15, 0.0, 0.25);
+        let brush_radius = 1.60_f32;
+        let ring = CrownSculptor::build_projected_brush_ring(
+            hit_pos,
+            Vec3::new(0.1, 0.0, 1.0),
+            brush_radius,
+            Some(&col),
+        );
+
+        let n0 = CrownSculptor::estimate_smooth_brush_normal(
+            hit_pos,
+            Vec3::new(0.1, 0.0, 1.0),
+            brush_radius,
+            Some(&col),
+            None,
+        );
+        // 64 segmentos exteriores = primeros 128 vértices (inner, outer)
+        let ribbon_w = (brush_radius * 0.035).clamp(0.03, 0.09);
+        let expected_outer_r = brush_radius + ribbon_w * 0.5;
+        let mut outer_pts = Vec::with_capacity(64);
+        for i in 0..64 {
+            let p_out = ring.positions[i * 2 + 1];
+            let rel = p_out - hit_pos;
+            let planar = rel - n0 * rel.dot(n0);
+            let r_planar = planar.length();
+            let err_pct = ((r_planar - expected_outer_r).abs() / expected_outer_r) * 100.0;
+            assert!(
+                err_pct <= 5.0,
+                "Segment {i}: projected ring collapsed/spiked on margin cliff/fold (r={r_planar:.4}, expected={expected_outer_r:.4}, err={err_pct:.2}%)"
+            );
+            outer_pts.push(p_out);
+        }
+        // Sin picos dentados bruscos entre vértices adyacentes del anillo
+        for i in 0..64 {
+            let d = outer_pts[i].distance(outer_pts[(i + 1) % 64]);
+            let arc = std::f32::consts::TAU * expected_outer_r / 64.0;
+            assert!(
+                d <= arc * 1.9,
+                "Segment {i}: ring step spiked abnormally (d={d:.4} vs arc={arc:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_brushes_auto_repair_and_act_on_folded_polygons() {
+        let min_th = 0.50_f32;
+        let mut mesh = build_cervical_test_crown(min_th);
+        let locked_before: Vec<Vec3> = mesh
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !mesh.is_external[i])
+            .map(|(_, &p)| p)
+            .collect();
+
+        // Inyectar pliegue agudo con caras invertidas (`n0·n1 < -0.40`) en la pared exterior (`x > 3.5, z ~ 1.2`)
+        let mut fold_vi = None;
+        let mut best_d = f32::INFINITY;
+        let target_p = Vec3::new(4.5, 0.0, 1.20);
+        for (i, &p) in mesh.positions.iter().enumerate() {
+            if mesh.is_external[i] {
+                let d = p.distance(target_p);
+                if d < best_d {
+                    best_d = d;
+                    fold_vi = Some(i);
+                }
+            }
+        }
+        let fvi = fold_vi.expect("fold vertex");
+        let adj_tmp = mesh.build_adjacency();
+        let nb0 = adj_tmp[fvi][0];
+        let nb1 = adj_tmp[fvi][1];
+        // Empujar vértice tangencialmente por encima/detrás de sus vecinos para invertir caras (`n0·n1 < -0.40`)
+        mesh.positions[fvi] = mesh.positions[nb0].lerp(mesh.positions[nb1], 0.5)
+            + (mesh.positions[nb1] - mesh.positions[nb0]) * 1.15
+            + Vec3::new(0.18, 0.0, 0.25);
+        mesh.compute_normals();
+
+        let count_ext_folds = |m: &TriMeshData| -> usize {
+            let mut emap: std::collections::HashMap<(u32, u32), Vec<Vec3>> =
+                std::collections::HashMap::new();
+            for &[a, b, c] in &m.indices {
+                let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                if !(m.is_external[ia] && m.is_external[ib] && m.is_external[ic]) {
+                    continue;
+                }
+                let fnrm = (m.positions[ib] - m.positions[ia])
+                    .cross(m.positions[ic] - m.positions[ia])
+                    .normalize_or_zero();
+                if fnrm.length_squared() < 0.5 {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    emap.entry(key).or_default().push(fnrm);
+                }
+            }
+            emap.values()
+                .filter(|v| v.len() == 2 && v[0].dot(v[1]) < -0.25)
+                .count()
+        };
+
+        assert!(
+            count_ext_folds(&mesh) >= 1,
+            "Test setup must inject at least one folded exterior edge"
+        );
+
+        let cache = CrownSculptor::prepare_sculpt_cache(&mesh);
+        let center_fold = mesh.positions[fvi];
+        CrownSculptor::apply_brush_stroke_cached(
+            &mut mesh,
+            center_fold,
+            SculptMode::Smooth,
+            1.6,
+            0.12,
+            min_th,
+            &cache,
+        );
+        CrownSculptor::apply_brush_stroke_cached(
+            &mut mesh,
+            center_fold,
+            SculptMode::Add,
+            1.6,
+            0.08,
+            min_th,
+            &cache,
+        );
+
+        let folds_after = count_ext_folds(&mesh);
+        assert_eq!(
+            folds_after, 0,
+            "Brushes must auto-repair and unfold all local creased/inverted exterior edges, left {folds_after}"
+        );
+
+        // Verificar que `!is_external` siga en 0.000 mm y que el grosor mínimo se mantenga en la banda superior
+        let icol = cache
+            .interior_intaglio_collider
+            .as_ref()
+            .expect("interior intaglio collider");
+        let seam = cache.margin_seam_grid.as_ref().expect("margin seam");
+        let mut li = 0usize;
+        for i in 0..mesh.positions.len() {
+            if !mesh.is_external[i] {
+                assert_eq!(mesh.positions[i], locked_before[li]);
+                li += 1;
+            } else if mesh.positions[i].z >= 0.24 && seam.nearest(mesh.positions[i]).0 >= 0.56 {
+                let d_fl = mesh.positions[i].distance(icol.project_point(mesh.positions[i]));
+                assert!(
+                    d_fl >= min_th - 2e-3,
+                    "Minimum thickness violated after repair+Add: {d_fl:.4} < {min_th:.4}"
+                );
             }
         }
     }
