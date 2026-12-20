@@ -1480,6 +1480,7 @@ impl CrownSculptor {
                         }
 
                         let boost = (1.0 - 0.32 * (delta_h / denom_h)).clamp(0.68, 1.38);
+                       // Junto al margen se prioriza el relleno del grosor mínimo para evitar un escalón.
                         let stroke = strength_mm * falloff[k] * boost;
                         let sum_w = if has_margin_seam {
                             smoothstep(0.10, 0.70, d_margin_seam[k])
@@ -3392,6 +3393,7 @@ mod tests {
 
     #[test]
     fn test_agregar_reaches_wavy_margin_with_large_brush() {
+        // El margen sube y baja 2.4 mm; el crecimiento debe llegar cerca del borde con ambos radios.
         let wall = 0.50_f32;
         for (amp, rad) in [(0.0_f32, 1.2_f32), (0.0, 2.5), (1.2, 1.2), (1.2, 2.5)] {
             let mut mesh = build_cervical_test_crown_wavy(wall, amp);

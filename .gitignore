@@ -1,5 +1,6 @@
-# Rust / Cargo build artifacts
-/target/
+# Rust / Cargo build artifacts (any target/ folder, including thumb-shell-ext/target/)
+target/
+*.o
 **/*.rs.bk
 *.pdb
 

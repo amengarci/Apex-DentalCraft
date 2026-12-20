@@ -86,6 +86,7 @@ Todas las descargas oficiales se publican en **[GitHub Releases](https://github.
 - **Corrección posterior de esculpido (2026-12-17, PR #7)**: `Agregar` utiliza una franja fija de protección marginal de **0.10 mm**, independiente del tamaño del pincel, y evita sumar el relleno de grosor mínimo al trazo junto al margen.
 - **Precisión de Esculpido, Sensibilidad Fina de Tableta y Anillo Indeformable (`v0.6.7`, 2026-12-17)**: perfil de difuminado central $C^2$ sin boquetes (`sculpt_feathered_kernel`), calibración fina de fuerza (`0.005–0.240 mm` a 3 decimales) y paso diferencial de presión, auto-calibración de contacto + protección contra reseteos de ratón sintético en Windows Ink + curva cúbica progresiva, reparación activa de polígonos plegados/invertidos bajo el pincel y cursor circular de proyección axial inmune a pliegues y márgenes. **Verificación local:** `cargo test --release` (**69/69 pruebas aprobadas: 6 librería + 63 binario, 0 fallidas, 0 advertencias**) y compilación release Windows (`apex-dentalcraft.exe` + `apex-3d-viewer.exe` + paquete portable USB).
 - **Ajuste fino de Carillas y control de `Suavizar` (`v0.6.7`, 2026-12-19)**: la pared exterior de la **Carilla** sigue ahora el rayo radial de la carta estereográfica hasta `margin_local` (se eliminó la mezcla axial que plegaba la banda cervical y dejaba un escalón de ~0.7 mm en el borde); el domo del intaglio muestrea el **colisionador completo de la preparación** en vez del parche vestibular parcial (cuyos huecos producían un hundimiento falso que rompía el **Grosor Mínimo** y acercaba la malla a la pared palatina). Verificado: **0 pliegues**, malla estanca y sin envolver la pared palatina. **`Suavizar`** escala de forma continua con la intensidad: se quitó el piso interno de `0.45` y el umbral discreto de 2.º micro-ciclo; el segundo ciclo se desvanece suavemente entre `0.02` y `0.08 mm` de fuerza (toque leve proporcional). **Verificación local:** `cargo test --release` **69/69** (6 librería + 63 binario, 0 fallidas, 0 advertencias); 2/2 en `thumb_shell_ext`; ejecutables release Windows y paquete portable USB regenerados.
+- **Continuación experimental `v0.6.7` (2026-12-19)**: refina el contorno de Carillas, el control gradual de `Suavizar`, la reparación de malla bajo el pincel y la respuesta de presión de tableta. **Pruebas actuales:** `cargo test` (perfil debug), **70/70** (6 de biblioteca + 64 del binario, 0 fallidas).
 - **`v0.6.6` (2026-12-06)**: soporte `.eoff`/`.off`, librerías `upperjaw`/`lowerjaw`, lector de proyectos XML y escenas, **auto-actualizador en la barra superior** (Windows/Linux/macOS) y compilación nativa **macOS Apple Silicon ARM64**.
 - **`v0.6.5` (2026-12-06)**: eje de inserción libre con mapa de socavados en vivo, colores reales PLY/OBJ con interruptor, miniaturas 3D transparentes en Windows y Linux, y botones Discord/Ko-fi.
 - **`v0.6.2` (2026-12-02)**: primer AppImage nativo para Linux x86_64, mejoras de Wax-Up y alineación oclusal 3D.
@@ -99,6 +100,10 @@ Todas las descargas oficiales se publican en **[GitHub Releases](https://github.
 ### Overview
 
 **Apex DentalCraft** is a **100% native Rust / OpenGL 3.3 Core (`glow`) + `parry3d` BVH** dental CAD/CAM suite and 3D mesh viewer designed for high speed, low memory usage, and **completely offline, portable operation** across **Windows**, **Linux AppImage**, and **macOS Apple Silicon (ARM64 — M1/M2/M3/M4/Neo)**.
+
+### Experimental `v0.6.7` Follow-up (2026-12-19)
+
+This continuation refines veneer contours, gradual `Smooth` control, local mesh repair under the brush, and tablet pressure response. **Current tests:** `cargo test` (debug profile), **70/70** (6 library + 64 binary, 0 failed).
 
 ### Key Features (`v0.6.7`)
 

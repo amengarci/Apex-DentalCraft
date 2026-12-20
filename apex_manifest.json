@@ -178,7 +178,7 @@
     }
   ],
   "verification": {
-    "apex_dentalcraft_tests_passed": 69,
+    "apex_dentalcraft_tests_passed": 70,
     "apex_dentalcraft_tests_failed": 0,
     "thumb_shell_ext_tests_passed": 2,
     "thumb_shell_ext_tests_failed": 0,
@@ -186,6 +186,14 @@
     "compiler_warnings": 0
   },
   "changelog": [
+    {
+      "version": "0.6.7",
+      "date": "2026-12-19",
+      "summary": "Experimental 0.6.7 continuation: veneer contour, sculpt control, local mesh repair, and tablet pressure refinements.",
+      "changes": [
+        "Current branch verification: cargo test (debug profile), 70 passed and 0 failed (6 library tests + 64 binary tests). The existing release-build verification remains historical; no new release package was generated for this continuation."
+      ]
+    },
     {
       "version": "0.6.7",
       "date": "2026-12-17",
