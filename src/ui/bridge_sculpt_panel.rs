@@ -130,7 +130,7 @@ impl Default for BridgeSculptPanelState {
             active_bridge_idx: 0,
             tool_mode: BridgeToolMode::Morph,
             brush_radius_mm: 1.60,
-            brush_strength_mm: 0.14,
+            brush_strength_mm: 0.028,
             morph_radius_mm: 2.60,
             morph_normal_only: false,
             tablet_state: crate::core::tablet::TabletFrameSnapshot::default(),
@@ -1164,6 +1164,42 @@ impl BridgeSculptPanelState {
         self.apply_brush_dab_with_params(center, r, s, case);
     }
 
+    fn apply_sculpt_segment_dabs(
+        &mut self,
+        bi: usize,
+        prev_pt: Option<Vec3>,
+        picked: Vec3,
+        min_step: f32,
+        brush_radius_mm: f32,
+        brush_strength_mm: f32,
+        case: &DentalCase,
+    ) {
+        let steps = prev_pt
+            .map(|lp| ((lp.distance(picked) / min_step.max(0.02)).floor() as usize).clamp(1, 6))
+            .unwrap_or(1);
+        for s_idx in 1..=steps {
+            let t = s_idx as f32 / steps as f32;
+            let raw_pt = match prev_pt {
+                Some(lp) if s_idx < steps => lp.lerp(picked, t),
+                _ => picked,
+            };
+            let proj_pt = if s_idx < steps {
+                self.bridges
+                    .get(bi)
+                    .and_then(|b| b.collider.as_ref())
+                    .map(|col| col.project_point(raw_pt))
+                    .unwrap_or(raw_pt)
+            } else {
+                picked
+            };
+            self.apply_brush_dab_with_params(proj_pt, brush_radius_mm, brush_strength_mm, case);
+            self.sculpt_dab_count += 1;
+            if self.sculpt_dab_count % 2 == 0 {
+                self.refresh_active_bridge_collider_and_audit(bi, false);
+            }
+        }
+    }
+
     fn apply_brush_dab_with_params(
         &mut self,
         center: Vec3,
@@ -1238,7 +1274,8 @@ impl BridgeSculptPanelState {
                         if self.tool_mode == BridgeToolMode::Morph {
                             self.morph_radius_mm = (self.morph_radius_mm + scroll.signum() * 0.20).clamp(0.50, 5.50);
                         } else {
-                            self.brush_radius_mm = (self.brush_radius_mm + scroll.signum() * 0.18).clamp(0.35, 4.50);
+                            let step = if self.brush_radius_mm < 1.0 { 0.08 } else { 0.15 };
+                            self.brush_radius_mm = (self.brush_radius_mm + scroll.signum() * step).clamp(0.20, 4.50);
                         }
                         self.cursor_rev = self.bump();
                         ctrl_handled_scroll = true;
@@ -1334,7 +1371,7 @@ impl BridgeSculptPanelState {
                                 self.set_active_bridge_mesh_fast(bi, deformed);
                             }
                         } else if self.is_sculpting {
-                            if self.tablet_enabled && self.tablet_state.stroke_samples.len() > 1 {
+                            if self.tablet_enabled && !self.tablet_state.stroke_samples.is_empty() {
                                 let samples = self.tablet_state.stroke_samples.clone();
                                 for sample in samples {
                                     if !rect.contains(sample.pos) {
@@ -1352,23 +1389,25 @@ impl BridgeSculptPanelState {
                                             continue;
                                         }
                                         let min_step = if self.tool_mode == BridgeToolMode::Smooth {
-                                            (eff_r * 0.05).clamp(0.02, 0.09)
+                                            (eff_r * 0.13).clamp(0.035, 0.22)
                                         } else {
-                                            (eff_r * 0.09).clamp(0.03, 0.16)
+                                            (eff_r * 0.17).clamp(0.04, 0.28)
                                         };
                                         let dist_ok = self
                                             .last_sculpt_pt
                                             .map(|lp| lp.distance(picked) >= min_step)
                                             .unwrap_or(true);
-                                        let press_bump = sample.pressure >= self.last_sculpt_pressure + 0.07;
+                                        let press_bump = sample.pressure >= self.last_sculpt_pressure + 0.16;
                                         if dist_ok || press_bump {
+                                            let dab_s = if dist_ok {
+                                                eff_s
+                                            } else {
+                                                eff_s * (sample.pressure - self.last_sculpt_pressure).clamp(0.10, 0.65)
+                                            };
+                                            let prev_pt = self.last_sculpt_pt;
                                             self.last_sculpt_pt = Some(picked);
                                             self.last_sculpt_pressure = sample.pressure;
-                                            self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
-                                            self.sculpt_dab_count += 1;
-                                            if self.sculpt_dab_count % 3 == 0 {
-                                                self.refresh_active_bridge_collider_and_audit(bi, false);
-                                            }
+                                            self.apply_sculpt_segment_dabs(bi, prev_pt, picked, min_step, eff_r, dab_s, case);
                                         }
                                     }
                                 }
@@ -1391,26 +1430,28 @@ impl BridgeSculptPanelState {
                                 self.cursor_rev = self.bump();
                                 if eff_s > 0.0005 {
                                     let min_step = if self.tool_mode == BridgeToolMode::Smooth {
-                                        (eff_r * 0.05).clamp(0.02, 0.09)
+                                        (eff_r * 0.13).clamp(0.035, 0.22)
                                     } else {
-                                        (eff_r * 0.09).clamp(0.03, 0.16)
+                                        (eff_r * 0.17).clamp(0.04, 0.28)
                                     };
                                     let dist_ok = self
                                         .last_sculpt_pt
                                         .map(|lp| lp.distance(picked) >= min_step)
                                         .unwrap_or(true);
                                     let press_bump =
-                                        pen_active_here && eff_p >= self.last_sculpt_pressure + 0.07;
+                                        pen_active_here && eff_p >= self.last_sculpt_pressure + 0.16;
                                     if dist_ok || press_bump {
+                                        let dab_s = if dist_ok {
+                                            eff_s
+                                        } else {
+                                            eff_s * (eff_p - self.last_sculpt_pressure).clamp(0.10, 0.65)
+                                        };
+                                        let prev_pt = self.last_sculpt_pt;
                                         self.last_sculpt_pt = Some(picked);
                                         if pen_active_here {
                                             self.last_sculpt_pressure = eff_p;
                                         }
-                                        self.apply_brush_dab_with_params(picked, eff_r, eff_s, case);
-                                        self.sculpt_dab_count += 1;
-                                        if self.sculpt_dab_count % 3 == 0 {
-                                            self.refresh_active_bridge_collider_and_audit(bi, false);
-                                        }
+                                        self.apply_sculpt_segment_dabs(bi, prev_pt, picked, min_step, eff_r, dab_s, case);
                                     }
                                 }
                             }
@@ -1587,12 +1628,19 @@ impl BridgeSculptPanelState {
                                     .get(self.active_bridge_idx)
                                     .and_then(|b| b.collider.as_ref());
                                 let cam_f = self.camera.forward();
-                                let hit_n = ext_col
+                                let fallback_n = ext_col
                                     .map(|ec| {
                                         let (_, _, tn) = ec.closest_point_dist_and_tri_normal(cp);
                                         if tn.dot(cam_f) > 0.0 { -tn } else { tn }
                                     })
                                     .unwrap_or(-cam_f);
+                                let hit_n = CrownSculptor::estimate_smooth_brush_normal(
+                                    cp,
+                                    fallback_n,
+                                    ring_r,
+                                    ext_col,
+                                    Some(cam_f),
+                                );
                                 let ring_mesh = CrownSculptor::build_projected_brush_ring(
                                     cp,
                                     hit_n,
@@ -1935,14 +1983,20 @@ impl BridgeSculptPanelState {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = 88.0;
                             ui.label(RichText::new(tr("Radio:", "Radius:", "Raio:")).strong().size(10.5));
-                            ui.add(egui::Slider::new(&mut self.brush_radius_mm, 0.35..=4.50).show_value(false));
+                            ui.add(egui::Slider::new(&mut self.brush_radius_mm, 0.20..=4.50).show_value(false));
                             ui.label(RichText::new(format!("{:.2} mm", self.brush_radius_mm)).strong().size(10.5).color(theme::accent_emerald()));
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = 88.0;
-                            ui.label(RichText::new(tr("Fuerza:", "Strength:", "Força:")).strong().size(10.5));
-                            ui.add(egui::Slider::new(&mut self.brush_strength_mm, 0.03..=0.45).show_value(false));
-                            ui.label(RichText::new(format!("{:.2} mm", self.brush_strength_mm)).strong().size(10.5).color(theme::text_primary()));
+                            ui.label(RichText::new(tr("Intensidad:", "Strength:", "Intensidade:")).strong().size(10.5));
+                            let mut pct = crate::core::tablet::strength_mm_to_percent(self.brush_strength_mm);
+                            if ui
+                                .add(egui::Slider::new(&mut pct, 1.0..=100.0).step_by(1.0).show_value(false))
+                                .changed()
+                            {
+                                self.brush_strength_mm = crate::core::tablet::percent_to_strength_mm(pct);
+                            }
+                            ui.label(RichText::new(format!("{:.0}%", pct.round())).strong().size(10.5).color(theme::text_primary()));
                         });
                         if crate::core::tablet::draw_brush_tablet_controls(
                             ui,

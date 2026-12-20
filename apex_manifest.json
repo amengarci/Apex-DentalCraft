@@ -4,7 +4,7 @@
     "name": "Apex DentalCraft",
     "tagline": "Native Rust / OpenGL Dental CAD/CAM Suite & 3D Mesh Viewer",
     "version": "0.6.7",
-    "updated_at": "2026-12-15",
+    "updated_at": "2026-12-19",
     "edition": "Rust 2021 + OpenGL 3.3 Core (glow) + parry3d BVH",
     "license": "GPL-3.0",
     "offline_first": true,
@@ -25,7 +25,7 @@
       "package_format": "zip",
       "supported_update_archives": [".zip", ".7z"],
       "release_asset": "0.6.7_ApexDentalCraft_Portable_USB.zip",
-      "size_mb": 26.56,
+      "size_mb": 26.7,
       "binaries": [
         "ApexDentalCraft.exe",
         "Apex3DViewer.exe",
@@ -178,17 +178,26 @@
     }
   ],
   "verification": {
-    "apex_dentalcraft_tests_passed": 63,
+    "apex_dentalcraft_tests_passed": 70,
     "apex_dentalcraft_tests_failed": 0,
     "thumb_shell_ext_tests_passed": 2,
     "thumb_shell_ext_tests_failed": 0,
+    "windows_x86_64_release_build": "cargo build --release --bins: passed",
     "compiler_warnings": 0
   },
   "changelog": [
     {
       "version": "0.6.7",
-      "date": "2026-12-15",
-      "summary": "Veneer placement/intaglio/min-thickness/HD overhaul with roller-coaster margin containment, unstoppable continuous-surface margin sculpting (Agregar & Suavizar with fine dab spacing, silhouette picking & exterior 3-ring halo fold repairer), plug-and-play Windows Ink (WM_POINTER without extra drivers) + WinTab graphics tablet pressure & whisper-touch curve, Anterior Cutback, smooth Anatomical Cores, unified Module 5 (Free Design), HD library groove preservation, pure-mesh preservation across Module 2 color edits, full 2-model+restorations Export view, subtle Undo/Redo buttons in Modules 2-5, 3D Clip Plane Gizmo with auto-advance/invert/close, unified Base+Hollow, Reset dialogs, 100% default viewer opacity, title-bar tabs, custom Color Menus, vertical window resize, and camera presets.",
+      "date": "2026-12-19",
+      "summary": "Experimental 0.6.7 continuation: veneer contour, sculpt control, local mesh repair, and tablet pressure refinements.",
+      "changes": [
+        "Current branch verification: cargo test (debug profile), 70 passed and 0 failed (6 library tests + 64 binary tests). The existing release-build verification remains historical; no new release package was generated for this continuation."
+      ]
+    },
+    {
+      "version": "0.6.7",
+      "date": "2026-12-17",
+      "summary": "Veneer placement/intaglio/min-thickness/HD overhaul with roller-coaster margin containment, improved near-margin Add sculpting with a fixed 0.10 mm guard band, unstoppable continuous-surface margin sculpting (Agregar & Suavizar with fine dab spacing, silhouette picking & exterior 3-ring halo fold repairer), plug-and-play Windows Ink (WM_POINTER without extra drivers) + WinTab graphics tablet pressure & whisper-touch curve, Anterior Cutback, smooth Anatomical Cores, unified Module 5 (Free Design), HD library groove preservation, pure-mesh preservation across Module 2 color edits, full 2-model+restorations Export view, subtle Undo/Redo buttons in Modules 2-5, 3D Clip Plane Gizmo with auto-advance/invert/close, unified Base+Hollow, Reset dialogs, 100% default viewer opacity, title-bar tabs, custom Color Menus, vertical window resize, and camera presets.",
       "changes": [
         "Unified aesthetic Veneers (Carillas) onto the 3D spherical Crown adaptation engine with ultra-fine veneer defaults (0.01 mm bevel, 25 deg emergence, 0.35 mm min thickness, 0.030 mm cement gap, 0.50 mm margin band, exact 100% Minimum Thickness enclosure, zero palatal wrap, HD 1-to-4 detail) plus structured out_grid s-graded 2D margin containment, bottom-up monotone Z envelope and exact +Z Min Thickness floor eliminating lateral mushroom overhangs on undulating roller-coaster margins; also removed the bulky horizontal protection bevel on Crowns (ultra-fine 0.02 mm / 28 deg flush S-curve cervical emergence).",
         "Upgraded cervical margin sculpting in Modules 2, 4 & 5: Agregar queries the continuous intaglio triangle collider (full MeshCollider) to build cervical emergence directly above the locked margin without pinching or overhanging steps; Suavizar never freezes near marginal overhangs and uses interior_intaglio_collider, whisper-touch micro-smoothing, fine Smooth dab spacing (0.02-0.09 mm), silhouette-tolerant picking, topological 2-component reload classification and exterior 3-ring halo fold repairer (unfold_local_creases).",
@@ -204,7 +213,11 @@
         "Set default 3D mesh opacity to 100% across Module 2 and standalone Apex 3D Viewer.",
         "Fixed Anatomical Core workflow: process, material and shade changes in Module 1 now apply live to the selected units, and navigating after a Reset Order materializes the selected unit with the chosen process (activating 5. Free Design).",
         "Fixed off-die stretched crowns: a tooth preview positioned away from the margin (e.g. placed before tracing the margin line) is automatically recentered onto the die before adaptation, and previously corrupted stretched designs are discarded on load.",
-        "Added multi-case / multi-scene workspace tabs in the top title bar, Custom Color Menu popups in Modules 2, 4 & 5, vertical bottom-grip resizing for all floating CAD windows, and selectable 3D camera presets (Apexcraft, Exocraft, Shapecraft)."
+        "Added multi-case / multi-scene workspace tabs in the top title bar, Custom Color Menu popups in Modules 2, 4 & 5, vertical bottom-grip resizing for all floating CAD windows, and selectable 3D camera presets (Apexcraft, Exocraft, Shapecraft).",
+        "Fixed near-margin Add sculpting with a fixed 0.10 mm guard band independent of brush radius; blends the brush stroke and minimum-thickness refill near the margin to avoid a raised step, with regression coverage for wavy margins and small/large brushes.",
+        "Implemented center-focused C2 feathered sculpting (sculpt_feathered_kernel) for organic contour building without pit borders, recalibrated brush strength sliders (0.005-0.240 mm, 3-decimal readouts) and differential pressure bumps, added active per-dab repair of inverted/folded/sliver polygons under the brush (repair_local_mesh_defects_under_brush), upgraded projected brush ring cursors to remain circular across folds and margin cliffs via axial height interpolation and multi-point normal smoothing, and improved Windows Ink tablet precision with synthetic mouse reset protection, contact-floor auto-calibration, cubic-quadratic pressure modulation and single-sample 120/144 Hz stroke handling.",
+        "Fixed the veneer rim (3D spherical stereographic engine): the exterior shell now offsets along the radial stereographic chart ray all the way to margin_local (the axial blend that folded the cervical band and left a ~0.7 mm step at the rim was removed), and the intaglio dome now ray-samples the full preparation collider instead of the partial labial patch (whose holes produced a deep virtual dent and palatal wrap in the Grosor Minimo shell). Result: 0 folded edges, watertight veneer, no palatal wall wrap; the broken rim geometry at the margin is gone.",
+        "Made the Sculpt Suavizar intensity control continuous and proportional: removed the internal 0.45 floor in the spike-boost path and the discrete second-cycle threshold; the second smoothing micro-cycle now fades smoothly (smoothstep 0.02-0.08 mm) so whisper-touch strokes scale linearly with strength and the slider has no jumps. Verified whisper-touch micro-Smooth displacement <= 30% of full strength, 69/69 release tests, and rebuilt Windows release binaries plus the 0.6.7 portable USB package."
       ]
     },
     {

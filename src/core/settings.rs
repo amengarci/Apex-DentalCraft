@@ -140,7 +140,7 @@ impl Default for AppSettings {
             tablet_enabled: true,
             tablet_pressure_strength: true,
             tablet_pressure_radius: false,
-            tablet_pressure_curve: 1.0,
+            tablet_pressure_curve: 1.20,
             tablet_pen_alt_navigation: true,
         }
     }

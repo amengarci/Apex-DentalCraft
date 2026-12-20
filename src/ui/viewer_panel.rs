@@ -202,7 +202,7 @@ impl Default for ViewerPanelState {
             model_sculpt_enabled: false,
             model_sculpt_mode: SculptMode::Remove,
             model_sculpt_radius_mm: 1.80,
-            model_sculpt_strength_mm: 0.18,
+            model_sculpt_strength_mm: 0.032,
             is_model_sculpting: false,
             last_model_sculpt_pt: None,
             last_model_sculpt_pressure: 0.0,
@@ -400,6 +400,51 @@ impl ViewerPanelState {
             .map(|(_, c)| c)?;
         let fb_col = self.occ_collider_cache.get(key).map(|(_, c)| c);
         CrownSculptor::pick_exterior_brush_hit(ext_col, fb_col, ro, rd, brush_radius, anchor_hint)
+    }
+
+    fn apply_model_sculpt_segment_dabs(
+        &mut self,
+        arch_key: &str,
+        prev_pt: Option<Vec3>,
+        hit_pt: Vec3,
+        min_spacing: f32,
+        rad: f32,
+        dab_s: f32,
+    ) {
+        let mode = self.model_sculpt_mode;
+        let steps = prev_pt
+            .map(|lp| ((lp.distance(hit_pt) / min_spacing.max(0.02)).floor() as usize).clamp(1, 6))
+            .unwrap_or(1);
+        let mut pts = Vec::with_capacity(steps);
+        for s_idx in 1..=steps {
+            let t = s_idx as f32 / steps as f32;
+            let pt = if s_idx < steps {
+                let raw = prev_pt.unwrap_or(hit_pt).lerp(hit_pt, t);
+                self.ext_sculpt_collider_cache
+                    .get(arch_key)
+                    .or_else(|| self.occ_collider_cache.get(arch_key))
+                    .map(|(_, c)| c.project_point(raw))
+                    .unwrap_or(raw)
+            } else {
+                hit_pt
+            };
+            pts.push(pt);
+        }
+        let rev_new = self.bump_rev();
+        if let (Some((_, ref scache)), Some((mesh, rev))) = (
+            self.model_sculpt_cache.as_ref(),
+            self.meshes.get_mut(arch_key),
+        ) {
+            for &pt in &pts {
+                CrownSculptor::apply_brush_stroke_cached(
+                    mesh, pt, mode, rad, dab_s, 0.0, scache,
+                );
+            }
+            *rev = rev_new;
+        }
+        for pt in pts {
+            self.model_sculpt_dabs.push((pt, mode, rad, dab_s));
+        }
     }
 
     pub fn refresh_occlusion_analysis(&mut self, case: &DentalCase) {
@@ -1520,7 +1565,7 @@ impl ViewerPanelState {
                     }
 
                     if primary_down && self.is_model_sculpting {
-                        if self.tablet_enabled && self.tablet_state.stroke_samples.len() > 1 {
+                        if self.tablet_enabled && !self.tablet_state.stroke_samples.is_empty() {
                             let samples = self.tablet_state.stroke_samples.clone();
                             for sample in samples {
                                 if !rect.contains(sample.pos) {
@@ -1549,31 +1594,33 @@ impl ViewerPanelState {
                                         continue;
                                     }
                                     let min_spacing = if self.model_sculpt_mode == SculptMode::Smooth {
-                                        (rad * 0.05).clamp(0.02, 0.09)
+                                        (rad * 0.13).clamp(0.035, 0.22)
                                     } else {
-                                        (rad * 0.09).clamp(0.03, 0.16)
+                                        (rad * 0.17).clamp(0.04, 0.28)
                                     };
                                     let dist_ok = self
                                         .last_model_sculpt_pt
                                         .map(|lp| hit_pt.distance(lp) >= min_spacing)
                                         .unwrap_or(true);
                                     let press_bump =
-                                        sample.pressure >= self.last_model_sculpt_pressure + 0.07;
+                                        sample.pressure >= self.last_model_sculpt_pressure + 0.16;
                                     if dist_ok || press_bump {
-                                        let mode = self.model_sculpt_mode;
-                                        let rev_new = self.bump_rev();
-                                        if let (Some((_, ref scache)), Some((mesh, rev))) = (
-                                            self.model_sculpt_cache.as_ref(),
-                                            self.meshes.get_mut(&sculpt_arch_key),
-                                        ) {
-                                            CrownSculptor::apply_brush_stroke_cached(
-                                                mesh, hit_pt, mode, rad, str_mm, 0.0, scache,
-                                            );
-                                            *rev = rev_new;
-                                        }
+                                        let dab_s = if dist_ok {
+                                            str_mm
+                                        } else {
+                                            str_mm * (sample.pressure - self.last_model_sculpt_pressure).clamp(0.10, 0.65)
+                                        };
+                                        let prev_pt = self.last_model_sculpt_pt;
                                         self.last_model_sculpt_pt = Some(hit_pt);
                                         self.last_model_sculpt_pressure = sample.pressure;
-                                        self.model_sculpt_dabs.push((hit_pt, mode, rad, str_mm));
+                                        self.apply_model_sculpt_segment_dabs(
+                                            &sculpt_arch_key,
+                                            prev_pt,
+                                            hit_pt,
+                                            min_spacing,
+                                            rad,
+                                            dab_s,
+                                        );
                                     }
                                 }
                             }
@@ -1605,33 +1652,35 @@ impl ViewerPanelState {
                                 self.model_sculpt_cursor_rev = self.bump_rev();
                                 if str_mm > 0.0005 {
                                     let min_spacing = if self.model_sculpt_mode == SculptMode::Smooth {
-                                        (rad * 0.05).clamp(0.02, 0.09)
+                                        (rad * 0.13).clamp(0.035, 0.22)
                                     } else {
-                                        (rad * 0.09).clamp(0.03, 0.16)
+                                        (rad * 0.17).clamp(0.04, 0.28)
                                     };
                                     let dist_ok = self
                                         .last_model_sculpt_pt
                                         .map(|lp| hit_pt.distance(lp) >= min_spacing)
                                         .unwrap_or(true);
                                     let press_bump =
-                                        pen_active && eff_p >= self.last_model_sculpt_pressure + 0.07;
+                                        pen_active && eff_p >= self.last_model_sculpt_pressure + 0.16;
                                     if dist_ok || press_bump {
-                                        let mode = self.model_sculpt_mode;
-                                        let rev_new = self.bump_rev();
-                                        if let (Some((_, ref scache)), Some((mesh, rev))) = (
-                                            self.model_sculpt_cache.as_ref(),
-                                            self.meshes.get_mut(&sculpt_arch_key),
-                                        ) {
-                                            CrownSculptor::apply_brush_stroke_cached(
-                                                mesh, hit_pt, mode, rad, str_mm, 0.0, scache,
-                                            );
-                                            *rev = rev_new;
-                                        }
+                                        let dab_s = if dist_ok {
+                                            str_mm
+                                        } else {
+                                            str_mm * (eff_p - self.last_model_sculpt_pressure).clamp(0.10, 0.65)
+                                        };
+                                        let prev_pt = self.last_model_sculpt_pt;
                                         self.last_model_sculpt_pt = Some(hit_pt);
                                         if pen_active {
                                             self.last_model_sculpt_pressure = eff_p;
                                         }
-                                        self.model_sculpt_dabs.push((hit_pt, mode, rad, str_mm));
+                                        self.apply_model_sculpt_segment_dabs(
+                                            &sculpt_arch_key,
+                                            prev_pt,
+                                            hit_pt,
+                                            min_spacing,
+                                            rad,
+                                            dab_s,
+                                        );
                                     }
                                 }
                             }
@@ -1845,9 +1894,16 @@ impl ViewerPanelState {
                                     .get(&sculpt_arch_key)
                                     .or_else(|| self.occ_collider_cache.get(&sculpt_arch_key))
                                     .map(|(_, c)| c);
-                                let ring_mesh = CrownSculptor::build_projected_brush_ring(
+                                let smooth_hn = CrownSculptor::estimate_smooth_brush_normal(
                                     cp,
                                     self.model_sculpt_hover_normal,
+                                    disp_r,
+                                    ext_col,
+                                    Some(self.camera.forward()),
+                                );
+                                let ring_mesh = CrownSculptor::build_projected_brush_ring(
+                                    cp,
+                                    smooth_hn,
                                     disp_r,
                                     ext_col,
                                 );
@@ -2695,17 +2751,25 @@ impl ViewerPanelState {
                 ui.add_space(2.0);
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.model_sculpt_radius_mm, 0.30..=5.00)
+                        egui::Slider::new(&mut self.model_sculpt_radius_mm, 0.20..=5.00)
                             .text(tr("Radio (mm)", "Radius (mm)", "Raio (mm)")),
                     )
                     .changed()
                 {
                     self.model_sculpt_cursor_rev = self.bump_rev();
                 }
-                ui.add(
-                    egui::Slider::new(&mut self.model_sculpt_strength_mm, 0.02..=0.50)
-                        .text(tr("Intensidad (mm)", "Strength (mm)", "Intensidade (mm)")),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = 110.0;
+                    ui.label(RichText::new(tr("Intensidad:", "Strength:", "Intensidade:")).strong().size(10.5));
+                    let mut pct = crate::core::tablet::strength_mm_to_percent(self.model_sculpt_strength_mm);
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 1.0..=100.0).step_by(1.0).show_value(false))
+                        .changed()
+                    {
+                        self.model_sculpt_strength_mm = crate::core::tablet::percent_to_strength_mm(pct);
+                    }
+                    ui.label(RichText::new(format!("{:.0}%", pct.round())).strong().size(10.5).color(theme::accent_cyan()));
+                });
                 if crate::core::tablet::draw_brush_tablet_controls(
                     ui,
                     &self.tablet_state,

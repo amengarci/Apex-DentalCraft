@@ -51,6 +51,21 @@ pub fn apply_pressure_curve(raw_pressure: f32, curve_gamma: f32) -> f32 {
     }
 }
 
+/// Convierte intensidad intuitiva en porcentaje (`1.0..=100.0`) a parámetro interno de fuerza (`mm`),
+/// concentrando resolución fina en el rango bajo (`1–35%`) y un flujo natural en el tramo medio (`35–60%`).
+#[inline]
+pub fn percent_to_strength_mm(pct: f32) -> f32 {
+    let u = (pct.clamp(1.0, 100.0) / 100.0).powf(1.65);
+    0.0025 + 0.125 * u
+}
+
+/// Convierte fuerza interna (`mm`) a porcentaje intuitivo (`1.0..=100.0`) para los deslizadores UI.
+#[inline]
+pub fn strength_mm_to_percent(mm: f32) -> f32 {
+    let norm = ((mm - 0.0025).max(0.0) / 0.125).clamp(0.0, 1.0);
+    (norm.powf(1.0 / 1.65) * 100.0).clamp(1.0, 100.0)
+}
+
 /// Modula radio y fuerza del pincel según presión del lápiz cuando `pen_active == true`.
 /// Con ratón tradicional (`pen_active == false`), devuelve los parámetros base sin cambios.
 #[inline]
@@ -67,21 +82,21 @@ pub fn modulate_brush_params(
     }
     if effective_pressure <= 1e-4 {
         let r_hover = if affect_radius {
-            (base_radius_mm * 0.20).max(0.12)
+            (base_radius_mm * 0.25).max(0.10)
         } else {
             base_radius_mm
         };
         return (r_hover, 0.0);
     }
-    let p = effective_pressure.clamp(0.01, 1.0);
+    let p = effective_pressure.clamp(0.002, 1.0);
     let r = if affect_radius {
-        (base_radius_mm * (0.20 + 0.80 * p)).max(0.12)
+        (base_radius_mm * (0.25 + 0.75 * p.powf(0.75))).max(0.10)
     } else {
         base_radius_mm
     };
     let s = if affect_strength {
-        let p_s = 0.32 * p + 0.68 * p * p;
-        (base_strength_mm * (0.018 + 0.982 * p_s)).max(0.0015)
+        let p_s = 0.08 * p + 0.34 * p * p + 0.58 * p * p * p;
+        (base_strength_mm * (0.006 + 0.994 * p_s)).max(0.0005)
     } else {
         base_strength_mm
     };
@@ -185,6 +200,8 @@ pub mod winink_pointer {
         in_contact: bool,
         pen_recent_ticks: u8,
         current_pressure: f32,
+        min_contact_raw: f32,
+        last_pointer_time: Option<std::time::Instant>,
         samples: Vec<(f32, f32, f32)>,
     }
 
@@ -196,6 +213,8 @@ pub mod winink_pointer {
                 in_contact: false,
                 pen_recent_ticks: 0,
                 current_pressure: 0.0,
+                min_contact_raw: 0.10,
+                last_pointer_time: None,
                 samples: Vec::new(),
             }
         }
@@ -270,6 +289,7 @@ pub mod winink_pointer {
                 let mut pen_info = PointerPenInfo::default();
                 if (api.get_pen_info)(pointer_id, &mut pen_info) != 0 {
                     if let Ok(mut st) = state_lock().lock() {
+                        st.last_pointer_time = Some(std::time::Instant::now());
                         if msg == WM_POINTERLEAVE {
                             st.in_range = false;
                             st.in_contact = false;
@@ -285,10 +305,14 @@ pub mod winink_pointer {
                             let flags = pen_info.pointer_info.pointer_flags;
                             let in_range = (flags & POINTER_FLAG_INRANGE) != 0;
                             let in_contact = (flags & POINTER_FLAG_INCONTACT) != 0;
+                            let mut cal_floor = 0.0_f32;
                             let raw_p = if !in_contact {
                                 0.0
                             } else if (pen_info.pen_mask & PEN_MASK_PRESSURE) != 0 {
-                                (pen_info.pressure as f32 / 1024.0).clamp(0.002, 1.0)
+                                let hw_raw = (pen_info.pressure as f32 / 1024.0).clamp(0.001, 1.0);
+                                st.min_contact_raw = st.min_contact_raw.min(hw_raw).clamp(0.001, 0.20);
+                                cal_floor = (st.min_contact_raw * 0.82).clamp(0.0, 0.16);
+                                ((hw_raw - cal_floor) / (1.0 - cal_floor)).clamp(0.002, 1.0)
                             } else {
                                 0.5
                             };
@@ -317,7 +341,9 @@ pub mod winink_pointer {
                                                 let item_p = if (item.pen_mask & PEN_MASK_PRESSURE)
                                                     != 0
                                                 {
-                                                    (item.pressure as f32 / 1024.0)
+                                                    let hw_i = (item.pressure as f32 / 1024.0)
+                                                        .clamp(0.001, 1.0);
+                                                    ((hw_i - cal_floor) / (1.0 - cal_floor))
                                                         .clamp(0.002, 1.0)
                                                 } else {
                                                     raw_p
@@ -351,11 +377,19 @@ pub mod winink_pointer {
                     let extra = (fn_extra)() as usize;
                     if ((extra as u32) & MI_WP_MASK) != MI_WP_SIGNATURE {
                         if let Ok(mut st) = state_lock().lock() {
-                            st.in_range = false;
-                            st.in_contact = false;
-                            st.pen_recent_ticks = 0;
-                            st.current_pressure = 0.0;
-                            st.samples.clear();
+                            let recent_pen = st.in_contact
+                                || st.in_range
+                                || st
+                                    .last_pointer_time
+                                    .map(|t| t.elapsed().as_millis() < 350)
+                                    .unwrap_or(false);
+                            if !recent_pen {
+                                st.in_range = false;
+                                st.in_contact = false;
+                                st.pen_recent_ticks = 0;
+                                st.current_pressure = 0.0;
+                                st.samples.clear();
+                            }
                         }
                     }
                 }
@@ -768,15 +802,19 @@ impl TabletInputManager {
                 (true, self.last_touch_pressure, bname, true)
             } else if let Some((ink_contact, _ink_active, ink_raw, ink_samples)) = winink_poll {
                 self.saw_touch_force = true;
+                let has_samples = !ink_samples.is_empty();
                 if stroke_samples.is_empty() {
                     stroke_samples = ink_samples;
                 }
-                (
-                    true,
-                    if ink_contact { ink_raw } else { 0.0 },
-                    "Windows Ink",
-                    ink_contact,
-                )
+                let in_contact_now = ink_contact || has_samples;
+                let eff_raw = if ink_contact {
+                    ink_raw
+                } else if let Some(last) = stroke_samples.last() {
+                    last.pressure
+                } else {
+                    0.0
+                };
+                (true, eff_raw, "Windows Ink", in_contact_now)
             } else if self.wintab_stroke_active {
                 (true, self.last_wintab_pressure, "WinTab", true)
             } else {
@@ -835,10 +873,12 @@ pub fn draw_brush_tablet_controls(
             crate::theme::text_muted()
         };
         let tag = if snapshot.pen_active {
-            format!(
-                "🖊 {:.0}%",
-                (snapshot.effective_pressure * 100.0).clamp(0.0, 100.0)
-            )
+            let pct = (snapshot.effective_pressure * 100.0).clamp(0.0, 100.0);
+            if pct < 10.0 {
+                format!("🖊 {:.1}%", pct)
+            } else {
+                format!("🖊 {:.0}%", pct)
+            }
         } else {
             "🖊".to_string()
         };
