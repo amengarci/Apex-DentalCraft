@@ -2498,6 +2498,114 @@ mod tests {
     }
 
     #[test]
+    fn test_veneer_blocks_undercuts_and_reports_retentive_margin() {
+        use apex_dentalcraft_lib::core::case_manager::DesignParameters;
+        use apex_dentalcraft_lib::geometry::crown::{CrownDesigner, VENEER_RETENTION_WARN_MM};
+        use apex_dentalcraft_lib::geometry::margin::build_uv_sphere;
+        use apex_dentalcraft_lib::geometry::mesh::{MeshCollider, TriMeshData};
+
+        const S: Vec3 = Vec3::new(4.2, 3.2, 5.2);
+        // Dirección desde el centro del diente: `pol` = ángulo desde vestibular (-Y)
+        let dir = |pol: f32, az: f32| Vec3::new(pol.sin() * az.cos(), -pol.cos(), pol.sin() * az.sin());
+        // Convexidad marcada en el flanco +X: deja un socavado INTERIOR con el margen libre
+        let radius = |d: Vec3, bump: f32| -> f32 {
+            let pol = (-d.y).clamp(-1.0, 1.0).acos().to_degrees();
+            let side = ((d.x - 0.2) / 0.5).clamp(0.0, 1.0);
+            1.0 + bump * side * (-((pol - 38.0) / 5.0).powi(2)).exp()
+        };
+        let build = |bump: f32, wrap_deg: f32| -> (TriMeshData, Vec<Vec3>) {
+            let mut m = build_uv_sphere(Vec3::ZERO, 1.0, 120, 160);
+            for p in &mut m.positions {
+                let d = p.normalize();
+                *p = d * radius(d, bump) * S;
+            }
+            let margin = (0..144)
+                .map(|k| {
+                    let d = dir(wrap_deg.to_radians(), k as f32 / 144.0 * std::f32::consts::TAU);
+                    d * radius(d, bump) * S
+                })
+                .collect();
+            (TriMeshData::new(m.positions, m.indices), margin)
+        };
+        let axis = |tilt_deg: f32| {
+            let t = tilt_deg.to_radians();
+            (Vec3::NEG_Y * t.cos() + Vec3::X * t.sin()).normalize()
+        };
+        // Cuánto se mete el intaglio en el muñón al retirar la carilla por el eje
+        let lock = |mesh: &TriMeshData, prep: &TriMeshData, bump: f32, ax: Vec3| -> f32 {
+            let col = MeshCollider::from_mesh(prep).unwrap();
+            let mut worst = 0.0_f32;
+            for (i, &q) in mesh.positions.iter().enumerate() {
+                if mesh.is_external.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                for k in 1..=100 {
+                    let r = q + ax * (k as f32 * 0.05);
+                    let u = r / S;
+                    if u.length() < radius(u.normalize(), bump) {
+                        worst = worst.max(col.closest_point_and_dist(r).1);
+                    }
+                }
+            }
+            worst
+        };
+        let mut params = DesignParameters::default();
+        params.process_type = "Carilla Estética (Veneer)".to_string();
+        params.lock_insertion_axis = true;
+
+        // A. Socavado interior con margen libre: se bloquea y la carilla completa sale sin trabarse
+        let bump = 0.18_f32;
+        let (prep, margin) = build(bump, 70.0);
+        let ax = axis(-28.0);
+        params.remove_undercuts = false;
+        let (mut raw, _, raw_aud) =
+            CrownDesigner::generate_auxiliary_shells(&prep, &margin, ax, &params).unwrap();
+        raw.is_external.clear();
+        let lock_raw = lock(&raw, &prep, bump, ax);
+        params.remove_undercuts = true;
+        let (mut cem, _, aud) =
+            CrownDesigner::generate_auxiliary_shells(&prep, &margin, ax, &params).unwrap();
+        cem.is_external.clear();
+        let lock_cem = lock(&cem, &prep, bump, ax);
+        assert!(lock_raw > 0.10, "el caso debe ser retentivo sin bloqueo ({lock_raw:.3} mm)");
+        assert!(raw_aud.retention_mm > VENEER_RETENTION_WARN_MM);
+        assert!(lock_cem < 0.03, "con bloqueo la carilla debe salir libre ({lock_cem:.3} mm)");
+        assert!(aud.valid_for_production && aud.blockout_applied && aud.retention_mm < 0.03);
+        assert_eq!(aud.exposed_die_points, 0, "el bloqueo no debe descubrir el muñón");
+
+        let mut tooth = prep.clone();
+        for p in &mut tooth.positions {
+            *p = (*p / S).normalize() * S * 1.35;
+        }
+        let tooth = TriMeshData::new(tooth.positions, tooth.indices);
+        let (veneer, _) =
+            CrownDesigner::generate_crown_from_positioned_tooth(&prep, &margin, &tooth, ax, &params, None)
+                .expect("carilla");
+        let cam = veneer.inspect_cam();
+        let lock_full = lock(&veneer, &prep, bump, ax);
+        assert!(cam.watertight && cam.folded_edges == 0, "estanca y sin pliegues: {cam:?}");
+        assert!(lock_full < 0.03, "la carilla completa debe salir libre ({lock_full:.3} mm)");
+        for &m in margin.iter().step_by(6) {
+            let d = veneer.positions.iter().map(|p| p.distance(m)).fold(f32::INFINITY, f32::min);
+            assert!(d < 0.12, "el margen debe permanecer cerrado (d={d:.3})");
+        }
+
+        // B. Margen retentivo con eje bloqueado: no se disimula, se avisa (sin impedir el diseño)
+        let (prep, margin) = build(0.0, 95.0);
+        let (_, _, aud) =
+            CrownDesigner::generate_auxiliary_shells(&prep, &margin, axis(30.0), &params).unwrap();
+        assert!(aud.valid_for_production);
+        assert!((0.40..0.60).contains(&aud.retention_mm), "retención = {:.3}", aud.retention_mm);
+        assert!(aud.warning_message.contains("RETENTIVA"), "{}", aud.warning_message);
+
+        // C. Mismo caso con el eje libre: el programa encuentra uno sin retención
+        params.lock_insertion_axis = false;
+        let (_, _, aud) =
+            CrownDesigner::generate_auxiliary_shells(&prep, &margin, axis(30.0), &params).unwrap();
+        assert!(aud.auto_adjusted_axis && aud.retention_mm < 0.05, "retención = {:.3}", aud.retention_mm);
+    }
+
+    #[test]
     fn test_smart_proximal_contacts_reaches_target_clearance() {
         use apex_dentalcraft_lib::geometry::margin::build_uv_sphere;
         use apex_dentalcraft_lib::geometry::mesh::TriMeshData;
