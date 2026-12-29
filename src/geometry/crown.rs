@@ -102,6 +102,9 @@ pub struct DieInterfaceAudit {
     pub auto_adjusted_axis: bool,
     /// Si se aplicó cera de bloqueo virtual 3D (Virtual Blockout) sobre un socavado residual del muñón.
     pub blockout_applied: bool,
+    /// Carillas: retención residual (mm) que traba la pieza al retirarla a lo largo del eje, medida
+    /// en sentido lateral. El interior se bloquea con cemento; lo que queda es del propio margen.
+    pub retention_mm: f32,
     pub warning_message: String,
 }
 
@@ -117,10 +120,14 @@ impl Default for DieInterfaceAudit {
             effective_axis: Vec3::Z,
             auto_adjusted_axis: false,
             blockout_applied: false,
+            retention_mm: 0.0,
             warning_message: String::new(),
         }
     }
 }
+
+/// Retención lateral (mm) a partir de la cual una carilla avisa que no asienta con el eje actual.
+pub const VENEER_RETENTION_WARN_MM: f32 = 0.10;
 
 /// Recorta en una sola pasada lineal (< 1.5 ms incluso sobre escaneos intraorales de 360K+ triángulos)
 /// únicamente la región local del muñón alrededor de `margin_pts` (±`pad_mm`), preservando normales
@@ -848,6 +855,10 @@ struct BuiltDieDome {
     exposed_local_pts: Vec<Vec3>,
     /// Indica si la parametrización estereográfica 3D de carilla es simple y válida sin pliegues.
     chart_valid: bool,
+    /// Carillas: mayor socavado interno (mm, lateral) rellenado por el bloqueo según el eje.
+    blockout_mm: f32,
+    /// Carillas: mayor retención lateral (mm) que queda después del bloqueo.
+    retention_mm: f32,
 }
 
 #[inline]
@@ -1899,6 +1910,138 @@ impl VeneerSphericalChart {
     }
 }
 
+/// Distancia lateral (mm) que hay que mover `p` en la dirección horizontal `h` para que deje de
+/// quedar debajo de una convexidad del muñón al retirar la pieza por el eje de inserción (`+Z`).
+/// Devuelve `0` si el punto ya sale libre.
+fn lateral_undercut_exit_mm(col: &MeshCollider, p: Vec3, h: Vec3) -> f32 {
+    const STEP: f32 = 0.05;
+    const MAX: f32 = 3.0;
+    let blocked = |s: f32| col.cast_ray(p + h * s + Vec3::Z * 0.004, Vec3::Z, 30.0).is_some();
+    if !blocked(0.0) {
+        return 0.0;
+    }
+    // Última posición tapada, tolerando huecos pequeños de la malla del parche (< 0.30 mm)
+    let mut lo = 0.0_f32;
+    let mut k = 1usize;
+    while (k as f32) * STEP < MAX && (k as f32) * STEP - lo < 0.30 {
+        if blocked(k as f32 * STEP) {
+            lo = k as f32 * STEP;
+        }
+        k += 1;
+    }
+    let mut hi = lo + STEP;
+    for _ in 0..5 {
+        let mid = 0.5 * (lo + hi);
+        if blocked(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// Bloqueo de socavados en carillas según el eje de inserción (`+Z` local).
+///
+/// El intaglio que queda debajo de una convexidad se desplaza en sentido lateral hasta el ecuador
+/// (más el espacio de cemento), como la cera de bloqueo de laboratorio. El anillo marginal no se toca:
+/// si el propio margen es retentivo (`R` mm), bloquear más que `R` solo lo abriría sin lograr que la
+/// pieza entre, así que esa parte se informa como retención residual en vez de disimularse.
+///
+/// Devuelve `(bloqueo máximo aplicado, retención residual)` en mm.
+#[allow(clippy::too_many_arguments)]
+fn block_out_veneer_undercuts(
+    verts: &mut [Vec3],
+    faces: &[[u32; 3]],
+    adj: &[Vec<usize>],
+    margin_start: usize,
+    margin_local: &[Vec3],
+    patch: &TriMeshData,
+    fwd: Vec3,
+    params: &DesignParameters,
+) -> (f32, f32) {
+    let Some(col) = MeshCollider::from_mesh(patch) else {
+        return (0.0, 0.0);
+    };
+    let n = verts.len();
+    let mut nrm = TriMeshData::new(verts.to_vec(), faces.to_vec()).normals;
+    if nrm.iter().take(margin_start).map(|v| v.dot(fwd)).sum::<f32>() < 0.0 {
+        nrm.iter_mut().for_each(|v| *v = -*v);
+    }
+    for _ in 0..3 {
+        let prev = nrm.clone();
+        for i in 0..n {
+            let sum: Vec3 = adj[i].iter().map(|&k| prev[k]).sum();
+            nrm[i] = (prev[i] + sum).normalize_or(prev[i]);
+        }
+    }
+    let ctr = margin_local.iter().copied().sum::<Vec3>() / margin_local.len().max(1) as f32;
+    let lateral: Vec<Vec3> = (0..n)
+        .map(|i| {
+            let r = verts[i] - ctr;
+            Vec3::new(nrm[i].x, nrm[i].y, 0.0)
+                .normalize_or(Vec3::new(r.x, r.y, 0.0).normalize_or(Vec3::X))
+        })
+        .collect();
+
+    // Retención propia de cada punto del margen
+    let mut m_ret: Vec<f32> = (0..margin_local.len())
+        .map(|j| {
+            let h = lateral[margin_start + j];
+            let e = lateral_undercut_exit_mm(&col, margin_local[j] + h * 0.02, h);
+            if e > 0.0 { e + 0.02 } else { 0.0 }
+        })
+        .collect();
+    let margin_max = m_ret.iter().copied().fold(0.0_f32, f32::max);
+    let m_len = m_ret.len();
+    for _ in 0..4 {
+        let prev = m_ret.clone();
+        for j in 0..m_len {
+            m_ret[j] = prev[j].max(0.5 * (prev[(j + m_len - 1) % m_len] + prev[(j + 1) % m_len]));
+        }
+    }
+
+    let mut max_shift = 0.0_f32;
+    let mut shift = vec![0.0_f32; n];
+    let mut residual = margin_max;
+    for i in 0..margin_start {
+        let p = verts[i];
+        let h = lateral[i];
+        let exit = lateral_undercut_exit_mm(&col, p, h);
+        if exit <= 0.0 {
+            continue;
+        }
+        if !params.remove_undercuts {
+            residual = residual.max(exit);
+            continue;
+        }
+        let (d_m, _, seg, _) = closest_point_and_seg_on_margin_3d(margin_local, p);
+        let clearance = 0.85 * evaluate_three_zone_cement_gap(d_m, params);
+        shift[i] = (exit + clearance - m_ret[seg % m_len]).max(0.0);
+        max_shift = max_shift.max(shift[i]);
+    }
+    if max_shift < 0.01 {
+        return (0.0, residual);
+    }
+    // Transición suave alrededor de la zona bloqueada, sin reducir nunca el bloqueo necesario
+    for _ in 0..4 {
+        let prev = shift.clone();
+        for i in 0..margin_start {
+            if !adj[i].is_empty() {
+                let avg = adj[i].iter().map(|&k| prev[k]).sum::<f32>() / adj[i].len() as f32;
+                shift[i] = prev[i].max(avg * 0.85);
+            }
+        }
+    }
+    for i in 0..margin_start {
+        verts[i] += lateral[i] * shift[i];
+    }
+    for i in 0..margin_start {
+        residual = residual.max(lateral_undercut_exit_mm(&col, verts[i], lateral[i]));
+    }
+    (max_shift, residual)
+}
+
 /// Constructor de intaglio 3D esférico-estereográfico para Carillas estéticas:
 /// captura el 100% del parche preparado hasta el bucle de margen 3D (incluso protuberancias
 /// labiales/cervicales sobresalientes o envueltas incisales/proximales curvas), aplica
@@ -2354,6 +2497,22 @@ fn build_veneer_die_dome_local(
         }
     }
 
+    // 6b. Bloqueo de socavados según el eje de inserción: sin esto el intaglio copia la zona retentiva
+    // y la carilla, aunque cubra todo el muñón, no puede asentar.
+    let (blockout_mm, retention_mm) = match patch_res {
+        Some((ref patch, _, _)) => block_out_veneer_undercuts(
+            &mut verts,
+            &faces,
+            &adj,
+            margin_start_idx,
+            margin_local,
+            patch,
+            chart.cf,
+            params,
+        ),
+        None => (0.0, 0.0),
+    };
+
     let dome_local = TriMeshData::new(verts, faces);
     let mut outward_normals = dome_local.normals.clone();
     let cf_sum: f32 = outward_normals
@@ -2444,6 +2603,8 @@ fn build_veneer_die_dome_local(
         max_penetration_mm: max_pen,
         exposed_local_pts,
         chart_valid: chart.valid,
+        blockout_mm,
+        retention_mm,
     }
 }
 
@@ -3240,6 +3401,8 @@ fn build_open_or_cavity_die_dome_local(
         max_penetration_mm: max_pen,
         exposed_local_pts,
         chart_valid: true,
+        blockout_mm: 0.0,
+        retention_mm: 0.0,
     }
 }
 
@@ -4457,6 +4620,8 @@ fn build_verified_die_dome_local(
         max_penetration_mm: max_pen,
         exposed_local_pts,
         chart_valid: true,
+        blockout_mm: 0.0,
+        retention_mm: 0.0,
     }
 }
 
@@ -4901,6 +5066,7 @@ fn solve_best_die_interface(
                 && (best.5
                     || best.6 < 0.65
                     || !best.0.chart_valid
+                    || best.0.retention_mm > VENEER_RETENTION_WARN_MM
                     || veneer_patch_ax
                         .map(|pax| best.3.dot(pax) < 0.90)
                         .unwrap_or(false))));
@@ -4923,6 +5089,9 @@ fn solve_best_die_interface(
                 if cs != bs {
                     return cs < bs;
                 }
+                if (cand.0.retention_mm - cur.0.retention_mm).abs() > 0.03 {
+                    return cand.0.retention_mm < cur.0.retention_mm;
+                }
                 if (cand.0.max_penetration_mm - cur.0.max_penetration_mm).abs() > 0.008 {
                     return cand.0.max_penetration_mm < cur.0.max_penetration_mm;
                 }
@@ -4937,7 +5106,10 @@ fn solve_best_die_interface(
                     }
                 }
             }
-            if best.0.exposed_die_points > 0 || !axis_valid(&best) {
+            if best.0.exposed_die_points > 0
+                || !axis_valid(&best)
+                || best.0.retention_mm > VENEER_RETENTION_WARN_MM
+            {
                 let (bu, bv, ba) = build_orthonormal_basis(patch_ax);
                 for &tilt_deg in &[10.0_f32, 20.0_f32] {
                     let tr = tilt_deg.to_radians();
@@ -4949,13 +5121,19 @@ fn solve_best_die_interface(
                             if is_better(&cand, &best) {
                                 best = cand;
                                 auto_adjusted = true;
-                                if best.0.exposed_die_points == 0 && best.0.chart_valid {
+                                if best.0.exposed_die_points == 0
+                                    && best.0.chart_valid
+                                    && best.0.retention_mm <= VENEER_RETENTION_WARN_MM
+                                {
                                     break;
                                 }
                             }
                         }
                     }
-                    if best.0.exposed_die_points == 0 && best.0.chart_valid {
+                    if best.0.exposed_die_points == 0
+                                    && best.0.chart_valid
+                                    && best.0.retention_mm <= VENEER_RETENTION_WARN_MM
+                                {
                         break;
                     }
                 }
@@ -5018,7 +5196,11 @@ fn solve_best_die_interface(
         .iter()
         .map(|&p| local_to_world(p, origin, u, v, a))
         .collect();
-    let blockout_applied = params.remove_undercuts && overhang_cnt > 0 && built.exposed_die_points < 3;
+    let blockout_applied = if is_veneer {
+        built.blockout_mm > 0.03
+    } else {
+        params.remove_undercuts && overhang_cnt > 0 && built.exposed_die_points < 3
+    };
     let mut audit = DieInterfaceAudit {
         valid_for_production: true,
         margin_self_intersecting: if is_veneer { !margin_ok } else { self_int },
@@ -5029,6 +5211,7 @@ fn solve_best_die_interface(
         effective_axis: a,
         auto_adjusted_axis: auto_adjusted,
         blockout_applied,
+        retention_mm: built.retention_mm,
         warning_message: String::new(),
     };
 
@@ -5046,6 +5229,17 @@ fn solve_best_die_interface(
         audit.warning_message = format!(
             "⚠ MARGEN BAJO SOCAVADO ({} tramos) con bloqueo desactivado: activa 'Eliminar Socavados' o usa 'Auto-Eje del Muñón'.",
             overhang_cnt
+        );
+    } else if is_veneer && built.retention_mm > VENEER_RETENTION_WARN_MM {
+        // Solo avisa: el diseñador decide si cambia el eje, baja el margen o corrige la preparación.
+        audit.warning_message = format!(
+            "⚠ CARILLA RETENTIVA: con este eje de inserción se traba {:.2} mm y no asienta. Ajusta el eje, el margen o la preparación.",
+            built.retention_mm
+        );
+    } else if is_veneer && blockout_applied {
+        audit.warning_message = format!(
+            "ℹ Bloqueo de socavados aplicado en la carilla (hasta {:.2} mm de cemento extra).",
+            built.blockout_mm
         );
     } else if blockout_applied {
         audit.warning_message = format!(

@@ -4955,6 +4955,22 @@ impl DesignPanelState {
                             )
                             .wrap(),
                         );
+                    } else if self.die_audit.retention_mm
+                        > crate::geometry::crown::VENEER_RETENTION_WARN_MM
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} ({:.2} mm)",
+                                    tr("⚠ Carilla retentiva: no asienta con este eje. Ajusta eje, margen o preparación", "⚠ Retentive veneer: will not seat along this axis. Adjust axis, margin or prep", "⚠ Faceta retentiva: não assenta com este eixo. Ajuste eixo, término ou preparo"),
+                                    self.die_audit.retention_mm
+                                ))
+                                .strong()
+                                .size(9.8)
+                                .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                            )
+                            .wrap(),
+                        );
                     } else if self.die_audit.auto_adjusted_axis && self.die_audit.blockout_applied {
                         ui.add(
                             egui::Label::new(
