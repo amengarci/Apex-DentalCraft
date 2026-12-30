@@ -264,7 +264,7 @@ pub struct DesignParameters {
 impl Default for DesignParameters {
     fn default() -> Self {
         Self {
-            library_id: "LIBRERIA APEX DETAILED".to_string(),
+            library_id: crate::core::library_manager::DEFAULT_LIBRARY_ID.to_string(),
             custom_tooth_file: String::new(),
             material_preset: APEX_MATERIAL_PRESETS[0].name.to_string(),
             process_type: APEX_PROCESS_TYPES[0].to_string(),
