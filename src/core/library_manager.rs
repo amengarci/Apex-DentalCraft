@@ -40,6 +40,9 @@ fn is_valid_fdi(n: i32) -> bool {
     ALL_FDI_TEETH.contains(&n)
 }
 
+/// Biblioteca que usa un caso nuevo: el nombre de la carpeta en `libraries/`.
+pub const DEFAULT_LIBRARY_ID: &str = "APEX DETAILED";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct LibraryMetaJson {
     name: Option<String>,
@@ -585,13 +588,32 @@ impl ToothLibraryManager {
         None
     }
 
+    /// Resuelve el identificador guardado en un caso al de una biblioteca instalada.
+    /// Acepta el nombre exacto o el mismo nombre con/sin el prefijo `LIBRERIA` y sin distinguir
+    /// mayúsculas (`LIBRERIA APEX DETAILED` = `APEX DETAILED`). `None` si no está instalada.
+    pub fn resolve_library_id(&self, library_id: &str) -> Option<&str> {
+        if let Some((k, _)) = self.libraries.get_key_value(library_id) {
+            return Some(k);
+        }
+        let norm = |s: &str| -> String {
+            let up = s.trim().to_uppercase();
+            up.strip_prefix("LIBRERIA ").unwrap_or(&up).trim().to_string()
+        };
+        let wanted = norm(library_id);
+        self.libraries.keys().find(|k| norm(k) == wanted).map(|k| k.as_str())
+    }
+
     pub fn load_tooth_mesh(&self, library_id: &str, fdi_tooth: i32) -> TriMeshData {
+        let library_id = self.resolve_library_id(library_id).unwrap_or(library_id);
         if let Some(lib) = self.libraries.get(library_id) {
             if let Some(m) = Self::load_from_single_library(lib, fdi_tooth) {
                 return m;
             }
         }
-        for fallback_id in ["LIBRERIA APEX DETAILED", "BodyParts3D_Humana_FDI"] {
+        for fallback in [DEFAULT_LIBRARY_ID, "BodyParts3D_Humana_FDI"] {
+            let Some(fallback_id) = self.resolve_library_id(fallback) else {
+                continue;
+            };
             if fallback_id == library_id {
                 continue;
             }

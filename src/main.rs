@@ -2147,9 +2147,33 @@ mod tests {
     }
 
     #[test]
+    fn test_default_library_loads_sculpted_teeth_not_procedural() {
+        use apex_dentalcraft_lib::core::case_manager::DesignParameters;
+        use apex_dentalcraft_lib::core::library_manager::ToothLibraryManager;
+
+        let lib = ToothLibraryManager::new();
+        let default_id = DesignParameters::default().library_id;
+        assert_eq!(lib.resolve_library_id(&default_id), Some("APEX DETAILED"));
+        // Casos guardados con el nombre anterior
+        assert_eq!(lib.resolve_library_id("LIBRERIA APEX DETAILED"), Some("APEX DETAILED"));
+        assert_eq!(lib.resolve_library_id("No Existe"), None);
+        for fdi in [11, 16, 23, 36, 47] {
+            let real = lib.load_tooth_mesh(&default_id, fdi);
+            let old = lib.load_tooth_mesh("LIBRERIA APEX DETAILED", fdi);
+            let procedural = ToothLibraryManager::generate_procedural_tooth_crown(fdi);
+            assert_eq!(real.positions, old.positions, "#{fdi}: ambos nombres cargan el mismo diente");
+            assert_ne!(
+                real.positions.len(),
+                procedural.positions.len(),
+                "#{fdi}: la biblioteca por defecto no debe caer al diente procedural"
+            );
+        }
+    }
+
+    #[test]
     fn test_isotropic_library_insertion_and_default_apex_detailed() {
         let params = DesignParameters::default();
-        assert_eq!(params.library_id, "LIBRERIA APEX DETAILED");
+        assert_eq!(params.library_id, "APEX DETAILED");
 
         let lib = ToothLibraryManager::new();
         let raw = lib.load_tooth_mesh(&params.library_id, 23);
@@ -4754,7 +4778,7 @@ mod tests {
         for lib_id in ["LIBRERIA APEX DETAILED", "BodyParts3D_Humana_FDI"] {
             // Estas bibliotecas no se distribuyen en el repositorio: si faltan, se salta esta
             // biblioteca en vez de comparar el diente procedural de respaldo (que es simétrico).
-            if !lib.libraries.contains_key(lib_id) {
+            if lib.resolve_library_id(lib_id).is_none() {
                 eprintln!("[omitido] biblioteca '{lib_id}' no instalada; se salta la prueba de quiralidad para ella");
                 continue;
             }

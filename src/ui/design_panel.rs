@@ -4783,7 +4783,10 @@ impl DesignPanelState {
 
                 // Selector de Librería Dental
                 let libs = library_manager.list_libraries();
-                let mut cur_lib = case.design_params.library_id.clone();
+                let mut cur_lib = library_manager
+                    .resolve_library_id(&case.design_params.library_id)
+                    .unwrap_or(&case.design_params.library_id)
+                    .to_string();
                 let mut lib_changed = false;
                 let cur_lib_name = libs
                     .iter()
